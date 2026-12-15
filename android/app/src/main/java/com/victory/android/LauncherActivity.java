@@ -281,7 +281,9 @@ public final class LauncherActivity extends Activity {
         boolean ready = title.isFile();
         TextView play = Ui.primaryButton(this, ready ? "\u25B8  Play" : "Title missing",
             view -> play());
+        // A disabled view still looks green: say it is not the action right now.
         play.setEnabled(ready);
+        play.setAlpha(ready ? 1f : 0.45f);
         card.addView(play);
         TextView note = Ui.caption(this,
             "Runs in-process via FEXCore & Vulkan. HUD samples 2x/sec.");
