@@ -209,15 +209,28 @@ impl Raster {
         Ok(Raster {
             fill: fill_mode(desc.fill)?,
             cull: cull_mode(desc.cull)?,
-            front_face: match (desc.front_counter_clockwise, flip) {
-                (true, false) => vk::FrontFace::COUNTER_CLOCKWISE,
-                (false, false) => vk::FrontFace::CLOCKWISE,
-                (true, true) => vk::FrontFace::CLOCKWISE,
-                (false, true) => vk::FrontFace::COUNTER_CLOCKWISE,
-            },
+            front_face: front_face(desc.front_counter_clockwise, flip),
             depth_clip: desc.depth_clip,
             line_width: 1.0,
         })
+    }
+}
+
+/// The Vulkan front face a console's `FrontCounterClockwise` flag names here.
+///
+/// The y change is the viewport's: `TitleViewport::vulkan` and this host's own full-extent
+/// viewport both negate the height, which puts a console's y-up clip space back where D3D12
+/// draws it. With the geometry in the same place on the attachment, the winding the rasterizer
+/// measures is the one D3D12 measured, so the flag passes through and a `BACK` state still culls
+/// the side it means -- the same translation vkd3d-proton makes (`frontFace = FrontCounterClockwise
+/// ? COUNTER_CLOCKWISE : CLOCKWISE` beside the same negated height). Flipping here as well turns
+/// the frame inside out; `VICTORY_FRONT_FACE=flip` is that arm, kept because two windows differ
+/// in it and nothing else.
+fn front_face(front_counter_clockwise: bool, flip: bool) -> vk::FrontFace {
+    if front_counter_clockwise != flip {
+        vk::FrontFace::COUNTER_CLOCKWISE
+    } else {
+        vk::FrontFace::CLOCKWISE
     }
 }
 
@@ -707,19 +720,30 @@ mod tests {
     }
 
     #[test]
-    fn the_front_face_flips_because_vulkan_s_clip_space_is_y_down() {
-        let clockwise = Raster::d3d12(D3d12Raster {
+    fn the_front_face_passes_through_because_the_viewport_carries_the_y_flip() {
+        // Both arms of the switch, so the A/B is stated rather than assumed: the console's
+        // counter-clockwise flag is Vulkan's counter-clockwise face, and the flip reverses it.
+        assert_eq!(super::front_face(true, false), vk::FrontFace::COUNTER_CLOCKWISE);
+        assert_eq!(super::front_face(false, false), vk::FrontFace::CLOCKWISE);
+        assert_eq!(super::front_face(true, true), vk::FrontFace::CLOCKWISE);
+        assert_eq!(super::front_face(false, true), vk::FrontFace::COUNTER_CLOCKWISE);
+        // A window may have the switch set, so the rasterizer is checked against the switch it
+        // can actually see rather than against an unset environment.
+        let flip = std::env::var_os("VICTORY_FRONT_FACE")
+            .is_some_and(|value| value == std::ffi::OsStr::new("flip"));
+
+        let counter = Raster::d3d12(D3d12Raster {
             front_counter_clockwise: true,
             ..D3d12Raster::SOLID
         })
-        .expect("a clockwise-front rasterizer");
-        assert_eq!(clockwise.front_face, vk::FrontFace::CLOCKWISE);
-        assert_eq!(clockwise.cull, vk::CullModeFlags::BACK);
-
-        let counter = Raster::d3d12(D3d12Raster::SOLID).expect("the default rasterizer");
-        assert_eq!(counter.front_face, vk::FrontFace::COUNTER_CLOCKWISE);
+        .expect("a counter-clockwise-front rasterizer");
+        assert_eq!(counter.front_face, super::front_face(true, flip));
         assert_eq!(counter.cull, vk::CullModeFlags::BACK);
-        assert!(counter.depth_clip);
+
+        let clockwise = Raster::d3d12(D3d12Raster::SOLID).expect("the default rasterizer");
+        assert_eq!(clockwise.front_face, super::front_face(false, flip));
+        assert_eq!(clockwise.cull, vk::CullModeFlags::BACK);
+        assert!(clockwise.depth_clip);
 
         let unculled = Raster::d3d12(D3d12Raster {
             cull: 1,
