@@ -1069,9 +1069,22 @@ public final class LauncherActivity extends Activity {
         return busy.length() == 0 ? "unavailable" : busy.toString();
     }
 
+    /**
+     * When this process started, as an epoch time.
+     *
+     * <p>{@code Process.getStartElapsedRealtime()} is on the same monotonic clock as
+     * {@code SystemClock.elapsedRealtime()}, so the difference is how long this process
+     * has been up, and the wall clock minus that is when it began. The record's own
+     * timestamps are wall clock, so this is the form they can be compared in.
+     */
+    private static long processStartedMillis() {
+        long uptime = android.os.SystemClock.elapsedRealtime()
+            - android.os.Process.getStartElapsedRealtime();
+        return System.currentTimeMillis() - uptime;
+    }
+
     /** The last run, re-read every second so a live run's frame count climbs. */
-    private View lastRunLiveCard() {
-        LinearLayout card = Ui.card(this, "The last run");
+    private View lastRunLiveCard() {        LinearLayout card = Ui.card(this, "The last run");
         Ui.Row started = Ui.row(this, Ui.FAINT, "Started", "--", Ui.TEXT);
         Ui.Row frames = Ui.row(this, Ui.FAINT, "Frames presented", "--", Ui.TEXT);
         Ui.Row state = Ui.row(this, Ui.FAINT, "State", "--", Ui.TEXT);
@@ -1094,7 +1107,8 @@ public final class LauncherActivity extends Activity {
             started.value(Util.stamp(record.started), Ui.TEXT);
             frames.value(record.frames > 0 ? Long.toString(record.frames) : "none",
                 record.frames > 0 ? Ui.TEXT : Ui.DIM);
-            Figures.RunState runState = Figures.runState(persisted, sample.framesAvailable);
+            Figures.RunState runState = Figures.runState(persisted, record.started,
+                processStartedMillis());
             switch (runState) {
                 case RUNNING -> state.dot(Ui.ACCENT).value("running", Ui.ACCENT);
                 case ENDED -> state.dot(Ui.ACCENT).value("ended", Ui.ACCENT);

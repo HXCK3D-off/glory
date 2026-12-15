@@ -75,31 +75,39 @@ final class Figures {
     enum RunState {
         /** No run is recorded at all. */
         NONE,
-        /** The record says running and this process is presenting, so it is alive. */
+        /** The record says running and this process started the run, so it is alive. */
         RUNNING,
         /** The game activity wrote its ending. */
         ENDED,
-        /** The record says running and nothing here has presented: nothing finished it. */
+        /** The record says running but this process began after it did: nothing finished it. */
         INTERRUPTED
     }
+
+    /**
+     * How far apart a run's start and this process's start may be and still be the same
+     * run: two clocks, one written to a file, one derived from the process's uptime.
+     */
+    private static final long PROCESS_SLACK_MILLIS = 2000;
 
     /**
      * The last run's state, told apart from the marker a dead process leaves behind.
      *
      * <p>{@code run.state} is written by the game activity when it finishes, so a crash,
-     * a force-stop or a reboot leaves it at {@code running} for ever. The frame counters
-     * live in this process, though: a title that is really still running behind the
-     * launcher has presented at least once here, and a marker left by a killed process
-     * cannot have. That is the only witness the launcher has, and it is enough to stop
-     * reporting a dead run as a live one.
+     * a force-stop or a reboot leaves it at {@code running} for ever. The run was started
+     * by this process, though, so a record written before this process existed cannot
+     * describe a run that is still alive — that is the witness, and it is the only one
+     * that is right in both directions. The presents counter is not: this title loads for
+     * minutes before its first frame, so a live run that has not presented yet would be
+     * called killed, and so would a live run whose host library failed to load.
      */
-    static RunState runState(String persisted, boolean presentedHere) {
-        if ("running".equals(persisted)) {
-            return presentedHere ? RunState.RUNNING : RunState.INTERRUPTED;
-        }
+    static RunState runState(String persisted, long runStartedMillis, long processStartedMillis) {
         if ("ended".equals(persisted)) {
             return RunState.ENDED;
         }
-        return RunState.NONE;
+        if (!"running".equals(persisted)) {
+            return RunState.NONE;
+        }
+        return runStartedMillis >= processStartedMillis - PROCESS_SLACK_MILLIS
+            ? RunState.RUNNING : RunState.INTERRUPTED;
     }
 }

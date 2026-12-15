@@ -78,13 +78,26 @@ public final class FiguresTest {
 
     @Test
     public void aKilledRunIsNotReportedAsRunning() {
+        long now = 1_800_000_000_000L;
         // The game activity writes the ending; a crash, a force-stop or a reboot leaves
-        // `run.state=running` behind, and this process then has presented nothing.
-        assertEquals(Figures.RunState.INTERRUPTED, Figures.runState("running", false));
-        assertEquals(Figures.RunState.RUNNING, Figures.runState("running", true));
-        assertEquals(Figures.RunState.ENDED, Figures.runState("ended", false));
-        assertEquals(Figures.RunState.ENDED, Figures.runState("ended", true));
-        assertEquals(Figures.RunState.NONE, Figures.runState(null, false));
-        assertEquals(Figures.RunState.NONE, Figures.runState(null, true));
+        // `run.state=running` behind. A process that began after the run did cannot be
+        // running it.
+        assertEquals(Figures.RunState.INTERRUPTED, Figures.runState("running", now, now + 60_000));
+        assertEquals(Figures.RunState.ENDED, Figures.runState("ended", now, now + 60_000));
+        assertEquals(Figures.RunState.NONE, Figures.runState(null, 0, now));
+        // A record whose start time is missing cannot be a live run.
+        assertEquals(Figures.RunState.INTERRUPTED, Figures.runState("running", 0, now));
+    }
+
+    @Test
+    public void aTitleStillLoadingIsStillRunning() {
+        long now = 1_800_000_000_000L;
+        // This title loads for minutes before its first frame, so "no present yet" is not
+        // evidence of a dead run: a run this process started is alive until something
+        // writes its ending.
+        assertEquals(Figures.RunState.RUNNING, Figures.runState("running", now, now - 90_000));
+        // The same instant, allowing for the two clocks the two numbers come from.
+        assertEquals(Figures.RunState.RUNNING, Figures.runState("running", now, now));
+        assertEquals(Figures.RunState.RUNNING, Figures.runState("running", now, now + 1_000));
     }
 }
