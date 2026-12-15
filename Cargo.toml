@@ -54,7 +54,7 @@ ash = "0.38.0"
 log = "0.4.35"
 # WGSL to SPIR-V in-process, for the host's own pipeline; no shader toolchain
 # and no C++ in the APK.
-naga = { version = "30.0.2", default-features = false, features = ["wgsl-in", "spv-out"] }
+naga = { version = "30.0.2", default-features = false, features = ["wgsl-in", "spv-in", "spv-out"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

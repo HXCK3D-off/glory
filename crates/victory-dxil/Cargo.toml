@@ -17,6 +17,8 @@ dxil-spirv-sys = "0.1.0"
 naga = { workspace = true, features = ["wgsl-in", "spv-out"] }
 # The baked console modules are filed under the blake3 of the container they came from.
 blake3.workspace = true
+# One line per module whose typed descriptor aliasing was collapsed, or declined.
+tracing.workspace = true
 
 [dev-dependencies]
 # Validates the modules this crate emits, from the other side of the fence.

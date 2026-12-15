@@ -14,11 +14,13 @@ use std::slice;
 
 use anyhow::{Context, Result, anyhow, bail};
 
+mod aliases;
 mod console;
 mod standin;
 
+pub use aliases::unify_typed_aliases;
 pub use console::{key as console_key, module as console_module, module_named as console_module_named};
-pub use standin::{stand_in, state_colour, window_probe};
+pub use standin::{compute_probe, stand_in, state_colour, window_probe};
 use dxil_spirv_sys as ffi;
 
 /// The shader the host draws with, as DXIL.
@@ -174,12 +176,16 @@ pub fn translate(container: &[u8]) -> Result<Translation> {
                 compiled.size
             );
         }
-        let words = slice::from_raw_parts(
+        let mut words = slice::from_raw_parts(
             compiled.data.cast::<u32>(),
             compiled.size / std::mem::size_of::<u32>(),
         )
         .to_vec();
 
+        // One descriptor binding named through several typed views is valid SPIR-V and invalid
+        // Vulkan; the pass collapses it to the one variable the driver will accept, and leaves
+        // a module it cannot rewrite exactly as the converter emitted it.
+        let _ = unify_typed_aliases(&mut words);
         let entry = entry_point_name(&words)?;
         Ok(Translation {
             stage,

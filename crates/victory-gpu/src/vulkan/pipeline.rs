@@ -195,23 +195,42 @@ impl Raster {
 
     /// A `D3D12_RASTERIZER_DESC`'s numbers, translated.
     ///
-    /// The front face flips because a console's clip space has y up and
-    /// Vulkan's has it down. The host keeps the flip rather than a negative
-    /// viewport height, so which side a triangle shows is decided here; cull
-    /// modes pass through unchanged, since both APIs cull the side that is not
-    /// the front one.
+    /// Which way a triangle shows is decided by the viewport: `TitleViewport::vulkan` negates
+    /// the height, which is what turns a console's y-up clip space into Vulkan's y-down one, so
+    /// `FrontCounterClockwise` passes through unchanged. Flipping it here as well would apply
+    /// the change twice and cull every triangle a `BACK` state draws.
+    ///
+    /// `VICTORY_FRONT_FACE=flip` restores the old behaviour, which flipped here on the
+    /// assumption that the viewport height stayed signed. Two arms of one window differ in
+    /// this and nothing else.
     pub fn d3d12(desc: D3d12Raster) -> Result<Raster> {
+        let flip = std::env::var_os("VICTORY_FRONT_FACE")
+            .is_some_and(|value| value == std::ffi::OsStr::new("flip"));
         Ok(Raster {
             fill: fill_mode(desc.fill)?,
             cull: cull_mode(desc.cull)?,
-            front_face: if desc.front_counter_clockwise {
-                vk::FrontFace::CLOCKWISE
-            } else {
-                vk::FrontFace::COUNTER_CLOCKWISE
-            },
+            front_face: front_face(desc.front_counter_clockwise, flip),
             depth_clip: desc.depth_clip,
             line_width: 1.0,
         })
+    }
+}
+
+/// The Vulkan front face a console's `FrontCounterClockwise` flag names here.
+///
+/// The y change is the viewport's: `TitleViewport::vulkan` and this host's own full-extent
+/// viewport both negate the height, which puts a console's y-up clip space back where D3D12
+/// draws it. With the geometry in the same place on the attachment, the winding the rasterizer
+/// measures is the one D3D12 measured, so the flag passes through and a `BACK` state still culls
+/// the side it means -- the same translation vkd3d-proton makes (`frontFace = FrontCounterClockwise
+/// ? COUNTER_CLOCKWISE : CLOCKWISE` beside the same negated height). Flipping here as well turns
+/// the frame inside out; `VICTORY_FRONT_FACE=flip` is that arm, kept because two windows differ
+/// in it and nothing else.
+fn front_face(front_counter_clockwise: bool, flip: bool) -> vk::FrontFace {
+    if front_counter_clockwise != flip {
+        vk::FrontFace::COUNTER_CLOCKWISE
+    } else {
+        vk::FrontFace::CLOCKWISE
     }
 }
 
@@ -447,6 +466,35 @@ pub unsafe fn create(device: &ash::Device, graphics: &Graphics<'_>) -> Result<vk
         .ok_or_else(|| anyhow!("the driver created no graphics pipeline"))
 }
 
+/// The compute pipeline of one state: the same `Stage` a graphics pipeline takes for its vertex or
+/// fragment module, and the layout the descriptors were already made against.
+pub struct Compute<'a> {
+    /// The pipeline layout the state's descriptor sets and push constants were built for.
+    pub layout: vk::PipelineLayout,
+    /// The compute module, already made into a `VkShaderModule`.
+    pub stage: &'a Stage,
+}
+
+/// Creates a compute pipeline: the one call the graphics path has no analogue for, because a
+/// compute pipeline has no render pass, no vertex input and no fixed-function state at all.
+pub unsafe fn create_compute(device: &ash::Device, compute: &Compute<'_>) -> Result<vk::Pipeline> {
+    let stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(compute.stage.module)
+        .name(&compute.stage.entry);
+    let create = vk::ComputePipelineCreateInfo::default()
+        .stage(stage)
+        .layout(compute.layout);
+    let pipelines = unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &[create], None) }
+        .map_err(|(_, error)| {
+            anyhow!("creating the compute pipeline: {error} (VkResult {})", error.as_raw())
+        })?;
+    pipelines
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("the driver created no compute pipeline"))
+}
+
 /// A `D3D12_BLEND` value as Vulkan's blend factor. The two enums agree on what
 /// the factors mean and disagree on their numbers, and Vulkan has no factor
 /// that takes a constant's alpha alone, which is where this can fail.
@@ -672,19 +720,30 @@ mod tests {
     }
 
     #[test]
-    fn the_front_face_flips_because_vulkan_s_clip_space_is_y_down() {
-        let clockwise = Raster::d3d12(D3d12Raster {
+    fn the_front_face_passes_through_because_the_viewport_carries_the_y_flip() {
+        // Both arms of the switch, so the A/B is stated rather than assumed: the console's
+        // counter-clockwise flag is Vulkan's counter-clockwise face, and the flip reverses it.
+        assert_eq!(super::front_face(true, false), vk::FrontFace::COUNTER_CLOCKWISE);
+        assert_eq!(super::front_face(false, false), vk::FrontFace::CLOCKWISE);
+        assert_eq!(super::front_face(true, true), vk::FrontFace::CLOCKWISE);
+        assert_eq!(super::front_face(false, true), vk::FrontFace::COUNTER_CLOCKWISE);
+        // A window may have the switch set, so the rasterizer is checked against the switch it
+        // can actually see rather than against an unset environment.
+        let flip = std::env::var_os("VICTORY_FRONT_FACE")
+            .is_some_and(|value| value == std::ffi::OsStr::new("flip"));
+
+        let counter = Raster::d3d12(D3d12Raster {
             front_counter_clockwise: true,
             ..D3d12Raster::SOLID
         })
-        .expect("a clockwise-front rasterizer");
-        assert_eq!(clockwise.front_face, vk::FrontFace::CLOCKWISE);
-        assert_eq!(clockwise.cull, vk::CullModeFlags::BACK);
-
-        let counter = Raster::d3d12(D3d12Raster::SOLID).expect("the default rasterizer");
-        assert_eq!(counter.front_face, vk::FrontFace::COUNTER_CLOCKWISE);
+        .expect("a counter-clockwise-front rasterizer");
+        assert_eq!(counter.front_face, super::front_face(true, flip));
         assert_eq!(counter.cull, vk::CullModeFlags::BACK);
-        assert!(counter.depth_clip);
+
+        let clockwise = Raster::d3d12(D3d12Raster::SOLID).expect("the default rasterizer");
+        assert_eq!(clockwise.front_face, super::front_face(false, flip));
+        assert_eq!(clockwise.cull, vk::CullModeFlags::BACK);
+        assert!(clockwise.depth_clip);
 
         let unculled = Raster::d3d12(D3d12Raster {
             cull: 1,

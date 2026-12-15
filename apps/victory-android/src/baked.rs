@@ -66,8 +66,59 @@ pub fn lookup(container: &[u8]) -> Option<(Vec<u32>, String)> {
                     "still no baked program for these containers"
                 );
             }
+            dump_container(container);
             None
         }
+    }
+}
+
+/// The folder a container is dropped in for a later bake: the same `dxil` folder
+/// `GDK_DUMP_STAGE` writes to under the data directory.
+fn dump_dir() -> PathBuf {
+    let root = std::env::var("VICTORY_DATA_DIR").unwrap_or_else(|_| "/data/local/tmp".to_owned());
+    PathBuf::from(root).join("dxil")
+}
+
+/// Writes the bytes a miss was asked about, once per container key and at most
+/// eight times, so a scene that cannot bake two states hands over exactly the two
+/// containers to bake next.
+///
+/// Gated on `VICTORY_DUMP_CONTAINER`, and inert when unset: no directory is made,
+/// no path is formatted, nothing is allocated.
+fn dump_container(container: &[u8]) {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ASKED.get_or_init(|| std::env::var_os("VICTORY_DUMP_CONTAINER").is_some()) {
+        return;
+    }
+    let key = victory_dxil::console_key(container);
+    static WRITTEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let Ok(mut written) = WRITTEN.lock() else {
+        return;
+    };
+    if written.len() >= 8 || written.iter().any(|seen| *seen == key) {
+        return;
+    }
+    let dir = dump_dir();
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        tracing::warn!(error = %error, dir = %dir.display(), "VICTORY_DUMP_CONTAINER cannot make its directory");
+        return;
+    }
+    let path = dir.join(format!("container-{key}.dxbc"));
+    match std::fs::write(&path, container) {
+        Ok(()) => {
+            written.push(key.clone());
+            tracing::info!(
+                path = %path.display(),
+                bytes = container.len(),
+                key = %key,
+                "VICTORY_DUMP_CONTAINER wrote the container a bake missed"
+            );
+        }
+        Err(error) => tracing::warn!(
+            error = %error,
+            path = %path.display(),
+            "VICTORY_DUMP_CONTAINER could not write a container"
+        ),
     }
 }
 
@@ -81,8 +132,24 @@ pub fn lookup(container: &[u8]) -> Option<(Vec<u32>, String)> {
 /// hit per block), so it is the identity a bake can file a module under and a run
 /// can look one up by. The stage comes back with the module because the slot a
 /// slice sits in does not name its stage.
-pub fn identity(block: &[u8]) -> Option<(bool, Vec<u32>, String)> {
+pub fn identity(block: &[u8]) -> Option<(victory_dxil::Stage, Vec<u32>, String)> {
     if block.len() < 24 {
+        return None;
+    }
+    // A block that begins `DXBC` is a container's own header, not the `FSSM` tail
+    // that names a container: a container is filed under its blake3 and asks through
+    // `lookup`. Asking here files it under its header bytes and misses a module the
+    // cache holds, which reads in a log as "never baked" when it was baked.
+    if block.starts_with(b"DXBC") {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+            let header: String = block[..24].iter().map(|byte| format!("{byte:02x}")).collect();
+            tracing::info!(
+                asked = %header,
+                bytes = block.len(),
+                "baked lookup: a container asked by its identity block; it is filed under its blake3"
+            );
+        }
         return None;
     }
     let name: String = block[..24].iter().map(|byte| format!("{byte:02x}")).collect();
@@ -109,11 +176,10 @@ pub fn identity(block: &[u8]) -> Option<(bool, Vec<u32>, String)> {
         }
     }
     match found {
-        Ok(translation) => Some((
-            translation.stage == victory_dxil::Stage::Vertex,
-            translation.words,
-            translation.entry,
-        )),
+        // The stage, whole: a compute module filed under a record's identity block is a
+        // compute program, and flattening it to "is this the vertex stage" would have this
+        // host bind it where the pixel stage belongs.
+        Ok(translation) => Some((translation.stage, translation.words, translation.entry)),
         Err(_) => None,
     }
 }

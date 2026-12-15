@@ -79,6 +79,30 @@ fn ps_main(input: VertexOutput) -> @location(0) vec4<f32> {{
     assemble(stage, &source, entry)
 }
 
+/// The compute program this host runs in place of the title's own pass.
+///
+/// One storage array at set 0 binding 0, a workgroup of 64, and a value written for every
+/// invocation below `limit`: the pattern is the invocation index multiplied by a large odd
+/// constant, so a word that came back wrong is wrong in a way a reader can name rather than
+/// "not zero". It proves compute pipeline creation, the descriptor binding, the dispatch and
+/// the way a dispatch's writes come back to this process -- nothing about the title's pass.
+pub fn compute_probe(limit: u32) -> Result<Translation> {
+    let source = format!(
+        r#"
+@group(0) @binding(0) var<storage, read_write> out_words: array<u32>;
+
+@compute @workgroup_size(64)
+fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {{
+  let at = id.x;
+  if (at < {limit}u) {{
+    out_words[at] = at * 2654435761u + 1u;
+  }}
+}}
+"#
+    );
+    assemble(Stage::Compute, &source, "cs_main")
+}
+
 /// The vertex program that reads the window, written by hand instead of
 /// translated from the title's code.
 ///

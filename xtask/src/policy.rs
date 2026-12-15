@@ -60,6 +60,14 @@ const EXCEPTIONS: &[(&str, &str)] = &[
         "android/gradle/wrapper/gradle-wrapper.jar",
         "Gradle's own bootstrap jar (43 KiB, SHA-256 recorded in docs/asset-policy.md), so `./gradlew` builds the APK without a system Gradle; it is third-party tooling, not data, and nothing else in the tree is a jar",
     ),
+    (
+        "docs/bringup-state.md",
+        "the bring-up record, written by this crew: prose we wrote, no game data, and already 848 KiB at the base commit e9a7a4d, so the size check predates it. It is not to be split -- the record is the point, and a document assembled from fragments stops being one (owner's decision, 2026-12-15; docs/asset-policy.md)",
+    ),
+    (
+        "crates/victory-gpu/src/vulkan/frame.rs",
+        "the Vulkan host's frame source: Rust we wrote, no game data -- the 688-byte captured state stream this check found was removed on 2026-12-15 and its test now builds its own. THIS ENTRY IS TEMPORARY: the file is 883 KiB, and the split into submodules (frame loop and present, descriptors, the draw path, the censuses, the lowering hooks) is the next commit, which removes this entry (owner's decision, 2026-12-15; docs/asset-policy.md)",
+    ),
 ];
 
 /// Signatures of formats that must never be committed.

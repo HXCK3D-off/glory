@@ -56,7 +56,7 @@ pub fn module_named(name: &str, cache: &Path) -> Result<Translation> {
             bytes.len()
         );
     }
-    let words: Vec<u32> = bytes
+    let mut words: Vec<u32> = bytes
         .chunks_exact(4)
         .map(|quad| u32::from_le_bytes(quad.try_into().expect("four bytes")))
         .collect();
@@ -67,6 +67,9 @@ pub fn module_named(name: &str, cache: &Path) -> Result<Translation> {
             words[0]
         );
     }
+    // A baked module was written by the same converter, so it carries the same typed aliasing a
+    // descriptor register can name: the pass runs on both roads to the driver.
+    let _ = crate::unify_typed_aliases(&mut words);
     let stage = stage_of(&words)
         .with_context(|| format!("reading the stage out of {}", path.display()))?;
     let entry = crate::entry_point_name(&words)

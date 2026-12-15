@@ -15,6 +15,7 @@ pub mod io;
 pub mod ir;
 pub mod native;
 pub mod resource;
+pub mod shape;
 pub mod spill;
 pub mod structure;
 
@@ -22,6 +23,10 @@ pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
 pub use native::{
     HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,
+};
+pub use shape::{
+    ContainerShape, DxilShape, Payload, carries_console_code, container_digest,
+    describe_container, program_kind, shape, signature_head,
 };
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
