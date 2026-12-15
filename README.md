@@ -1,3 +1,5 @@
+<img src="docs/glory-icon.svg" width="96" align="left" alt="Glory" hspace="14" vspace="2" />
+
 # Glory — a GDK compatibility layer for Android
 
 Glory is an Android host, a Vulkan backend, and a high-level emulation layer for titles
@@ -7,6 +9,9 @@ the GPU half draws the title's own shaders on the phone, the CPU half now
 executes the title's own x86-64 code on the phone, and the GDK surface between
 them — the calls the title makes into its platform — is where most of the
 remaining work is.
+
+The project lives at [HXCK3D-off/glory](https://github.com/HXCK3D-off/glory); it
+was `xbox-gdk-android` until 2026-12-15, and GitHub redirects the old URLs.
 
 It runs the title. The title maps, imports bind, it loads every file it asks for
 (398 MB across 61 opens on a 120 MB image), creates sixteen threads and settles

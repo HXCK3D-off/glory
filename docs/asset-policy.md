@@ -72,6 +72,13 @@ user's dump), `test_titles`, and `cache_dir` for everything derived
    type, be under 640 KiB, contain no binary data or known binary
    signatures, and hold no long hex/base64 runs. Exceptions need an entry
    with a reason in `xtask/src/policy.rs`.
+
+   The allowed types are source, not data: Rust, TOML, Markdown, text, YAML,
+   JSON, HLSL, the Android project's Gradle/Java/XML, the scripts, and **SVG**
+   (`svg`, added 2026-12-15 with the app icon). SVG is on the list because it is
+   text, it passes every other check, and it is the only way to keep our own
+   artwork in the tree as a vector rather than a bitmap — the app icon
+   (`docs/glory-icon.svg`) and the README's copy of it.
 3. At runtime, everything that writes derived data calls
    `victory_core::ensure_outside_repo`.
 4. Tests that need real files take their paths from environment variables
