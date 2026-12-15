@@ -28,7 +28,7 @@ public final class Diagnostics {
     public static String text(Context context, Store store) {
         Meters.Sample sample = new Meters().sample();
         StringBuilder out = new StringBuilder();
-        out.append("victory launcher report\n");
+        out.append("glory launcher report\n");
         out.append("written ").append(Util.stamp(System.currentTimeMillis())).append('\n');
         out.append("build ").append(BuildConfig.BUILD_STAMP)
             .append(", version ").append(version(context)).append("\n\n");

@@ -1,0 +1,145 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    The Glory lockup: the three-stroke emblem, the wordmark drawn as strokes, and the
+    y-tail sweeping under it. A VectorDrawable rather than a bitmap because the
+    repository's asset policy holds only text, and because the same file renders at
+    44 dp in the header and at any size a later screen wants.
+
+    The SVG the person supplied has a blurred neon pass on every stroke; a vector has
+    no blur filter, so each stroke is drawn twice: a wide, faint copy underneath for
+    the glow and the crisp one over it.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="300dp"
+    android:height="130dp"
+    android:viewportWidth="1200"
+    android:viewportHeight="520">
+
+    <!-- the glow: same geometry, wider and faint -->
+    <path
+        android:pathData="M 142,120 C 174,208 214,226 254,226 C 294,226 334,208 366,120"
+        android:strokeWidth="34"
+        android:strokeAlpha="0.20"
+        android:strokeLineCap="round"
+        android:strokeColor="#52B043" />
+    <path
+        android:pathData="M 120,256 L 388,256"
+        android:strokeWidth="24"
+        android:strokeAlpha="0.22"
+        android:strokeLineCap="round"
+        android:strokeColor="#52B043" />
+    <path
+        android:pathData="M 142,392 C 174,304 214,286 254,286 C 294,286 334,304 366,392"
+        android:strokeWidth="34"
+        android:strokeAlpha="0.18"
+        android:strokeLineCap="round"
+        android:strokeColor="#289628" />
+    <path
+        android:pathData="M 1008,232 L 1008,334 C 1008,376 974,394 912,394 C 804,394 676,382 560,372"
+        android:strokeWidth="26"
+        android:strokeAlpha="0.16"
+        android:strokeLineCap="round"
+        android:strokeColor="#52B043" />
+
+    <!-- the emblem: top arc, horizon bar, bottom arch -->
+    <path
+        android:pathData="M 142,120 C 174,208 214,226 254,226 C 294,226 334,208 366,120"
+        android:strokeWidth="18"
+        android:strokeLineCap="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="142"
+                android:startY="120"
+                android:endX="366"
+                android:endY="226"
+                android:startColor="#8AF079"
+                android:centerColor="#52B043"
+                android:endColor="#289628" />
+        </aapt:attr>
+    </path>
+    <path
+        android:pathData="M 120,256 L 388,256"
+        android:strokeWidth="11"
+        android:strokeLineCap="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="120"
+                android:startY="256"
+                android:endX="388"
+                android:endY="256"
+                android:startColor="#80107C10"
+                android:centerColor="#B8FFAD"
+                android:endColor="#80107C10" />
+        </aapt:attr>
+    </path>
+    <path
+        android:pathData="M 142,392 C 174,304 214,286 254,286 C 294,286 334,304 366,392"
+        android:strokeWidth="18"
+        android:strokeLineCap="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="142"
+                android:startY="392"
+                android:endX="366"
+                android:endY="286"
+                android:startColor="#107C10"
+                android:centerColor="#1E8E1E"
+                android:endColor="#52B043" />
+        </aapt:attr>
+    </path>
+
+    <!-- the wordmark, drawn as strokes: G l o r y -->
+    <path
+        android:pathData="M 556,196 C 536,170 498,162 468,178 C 434,196 420,234 424,272 C 428,310 458,334 500,334 C 540,334 568,308 568,268 L 568,256 L 498,256"
+        android:strokeWidth="17"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeColor="#F2F7F9" />
+    <path
+        android:pathData="M 616,164 L 616,330"
+        android:strokeWidth="17"
+        android:strokeLineCap="round"
+        android:strokeColor="#F2F7F9" />
+    <path
+        android:pathData="M 664,280 a 48,50 0 1,0 96,0 a 48,50 0 1,0 -96,0"
+        android:strokeWidth="17"
+        android:strokeLineCap="round"
+        android:strokeColor="#F2F7F9" />
+    <path
+        android:pathData="M 806,330 L 806,232"
+        android:strokeWidth="17"
+        android:strokeLineCap="round"
+        android:strokeColor="#F2F7F9" />
+    <path
+        android:pathData="M 806,272 C 812,238 836,226 858,230 C 870,232 878,242 882,254"
+        android:strokeWidth="17"
+        android:strokeLineCap="round"
+        android:strokeColor="#F2F7F9" />
+    <path
+        android:pathData="M 914,232 L 914,286 C 914,320 938,334 966,330 C 990,326 1008,306 1008,278"
+        android:strokeWidth="17"
+        android:strokeLineCap="round"
+        android:strokeColor="#F2F7F9" />
+
+    <!-- the y's right stem, flowing into the green underline -->
+    <path
+        android:pathData="M 1008,232 L 1008,334 C 1008,376 974,394 912,394 C 804,394 676,382 560,372"
+        android:strokeWidth="16"
+        android:strokeLineCap="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="1008"
+                android:startY="300"
+                android:endX="560"
+                android:endY="380"
+                android:startColor="#FFFFFF"
+                android:centerColor="#7EE86C"
+                android:endColor="#52B043" />
+        </aapt:attr>
+    </path>
+</vector>

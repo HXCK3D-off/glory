@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    The app icon's background: the supplied icon's obsidian gradient with its ambient
+    green centre glow. A launcher draws its own mask, so this is a full-bleed square and
+    the round and squircle shapes come from the system.
+-->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:type="linear"
+                android:angle="315"
+                android:startColor="#192124"
+                android:centerColor="#0F1416"
+                android:endColor="#090C0D" />
+        </shape>
+    </item>
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:type="radial"
+                android:gradientRadius="62%p"
+                android:startColor="#4D52B043"
+                android:centerColor="#14107C10"
+                android:endColor="#00090C0D" />
+        </shape>
+    </item>
+</layer-list>
