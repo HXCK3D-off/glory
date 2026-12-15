@@ -3684,31 +3684,35 @@ impl Executor {
     /// Which query, if any, this draw gets: the same bounded sample the trace uses -- eight
     /// draws per frame, one per distinct state, three frames, twenty-four queries. `None`
     /// means this draw is outside the sample and nothing is asked about it.
-    fn cover_take(lists_in_batch: u32, key: u64) -> Option<u32> {
-        static FRAMES: AtomicU64 = AtomicU64::new(0);
+    fn cover_take(frame: u64, key: u64) -> Option<u32> {
+        // The frame is the batch's own counter, not a guess from the list index: a draw that
+        // advanced it per draw cleared the per-frame states each time and handed every draw in
+        // the first list index 0, which the results fetch then read as one query written twice.
+        static SAMPLED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
         static STATES: std::sync::Mutex<(u64, Vec<u64>)> = std::sync::Mutex::new((0, Vec::new()));
-        let frame = if lists_in_batch == 0 || FRAMES.load(Ordering::Relaxed) == 0 {
-            FRAMES.fetch_add(1, Ordering::Relaxed) + 1
-        } else {
-            FRAMES.load(Ordering::Relaxed)
-        };
-        if frame > COVER_FRAMES {
-            return None;
+        {
+            let mut chosen = SAMPLED.lock().ok()?;
+            if !chosen.contains(&frame) {
+                if chosen.len() >= COVER_FRAMES as usize {
+                    return None;
+                }
+                chosen.push(frame);
+            }
         }
-        let mut seen = STATES.lock().ok()?;
-        if seen.0 != frame {
-            seen.0 = frame;
-            seen.1.clear();
-        }
+            let mut seen = STATES.lock().ok()?;
+            if seen.0 != frame {
+                seen.0 = frame;
+                seen.1.clear();
+            }
         // Every draw gets its own query, not one per state: the question is what
         // each of the frame's three draws writes, and a state-keyed dedupe answered
         // it for the first draw of each state and silently dropped the rest.
-        let _ = key;
-        if seen.1.len() >= COVER_DRAWS {
-            return None;
-        }
-        seen.1.push(key);
-        Some(seen.1.len() as u32 - 1)
+            let _ = key;
+            if seen.1.len() >= COVER_DRAWS as usize {
+                return None;
+            }
+            seen.1.push(key);
+            Some(seen.1.len() as u32 - 1)
     }
 
     /// The answers of the previous frame's queries, printed where the fence has been waited:
@@ -7386,16 +7390,36 @@ impl Executor {
             let flat_pass = self.pipelines.get(&key).is_some_and(|built| {
                 built.stand_in && built.sets.is_empty() && !built.blit
             });
-            if (self
-                .pipelines
-                .get(&key)
-                .is_some_and(|built| built.wrapper_shaped)
-                || flat_pass)
+            // A draw becomes a clear only when this host can prove it is one: shaped like the
+            // wrapper, a decoded constant colour, and vertices the module itself makes -- a
+            // three-vertex draw that takes its vertices from a buffer is an ordinary triangle,
+            // and dropping it replaced a real draw with a clear of the whole target.
+            let wrapper = self.pipelines.get(&key);
+            let shaped = wrapper.is_some_and(|built| built.wrapper_shaped) || flat_pass;
+            let decoded = wrapper.and_then(|built| built.wrapper_fill);
+            let generated_vertices = wrapper.is_some_and(|built| !built.input);
+            let proven = shaped
+                && decoded.is_some()
+                && generated_vertices
                 && !pending.indexed
                 && pending.parameters[0] == 3
-                && (report.draws > 0 || draws_before > 0)
-            {
-                let decoded = self.pipelines.get(&key).and_then(|built| built.wrapper_fill);
+                && (report.draws > 0 || draws_before > 0);
+            if shaped && !proven {
+                static UNPROVEN: AtomicU64 = AtomicU64::new(0);
+                if UNPROVEN.fetch_add(1, Ordering::Relaxed) < 32 {
+                    tracing::info!(
+                        state = format_args!("0x{key:x}"),
+                        target = format_args!("0x{resource:x}"),
+                        vertices = pending.parameters[0],
+                        indexed = pending.indexed,
+                        fill = decoded.is_some(),
+                        generated_vertices,
+                        draws_before,
+            "wrapper: unproven — the state is wrapper-shaped and this draw is kept, not replaced by a clear"
+                    );
+                }
+            }
+            if proven {
                 let colour = decoded.unwrap_or([0.0, 0.0, 0.0, 1.0]);
                 wrapper_colour = Some(colour);
                 static WRAPPER_LINES: AtomicU64 = AtomicU64::new(0);
@@ -9215,7 +9239,7 @@ impl Executor {
             // immediately after it, inside its own pass, so the count is this draw's samples
             // and not its neighbours'.
             let cover_query = if draw_cover() {
-                Self::cover_take(self.batch_lists, key).filter(|_| self.cover_pool.is_some())
+                Self::cover_take(self.frames, key).filter(|_| self.cover_pool.is_some())
             } else {
                 None
             };
@@ -12798,10 +12822,18 @@ impl Executor {
                         .count()
                 };
                 let declared_images = reflections.iter().map(sampled_images).max().unwrap_or(0);
-                if declared_images >= 1 {
+                // Only a module that declares exactly one sampled image can be re-typed without
+                // guessing which binding the root SRV fills. The shader keeps its own OpTypeImage,
+                // so a descriptor built as UNIFORM_TEXEL_BUFFER against a declaration that says
+                // SAMPLED_IMAGE is an invalid pipeline; with more than one image declared, nothing
+                // is re-typed and the line below says which state it was.
+                if declared_images == 1 {
                     let mut declared = 0u32;
                     let mut flipped = 0u64;
                     for module in reflections.iter_mut() {
+                        if sampled_images(module) != 1 {
+                            continue;
+                        }
                         for binding in module.bindings.iter_mut() {
                             if matches!(binding.kind, super::reflect::Kind::SampledImage) {
                                 binding.kind = super::reflect::Kind::SampledTexelBuffer;
@@ -12826,7 +12858,8 @@ impl Executor {
                         tracing::warn!(
                             resource = format_args!("0x{buffer_resource:x}"),
                             sampled_images = declared_images,
-                            "texel-slot: the sampled slot names a buffer and the module declares no sampled image to re-type, so the descriptors it fills are left as declared"
+                            retyped = if declared_images == 0 { "no-declaration" } else { "more-than-one: the slot cannot be identified" },
+                            "texel-slot: the sampled slot names a buffer and the module does not declare exactly one sampled image, so the descriptors it fills are left as declared"
                         );
                     }
                 }
