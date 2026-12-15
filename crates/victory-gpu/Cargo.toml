@@ -9,6 +9,9 @@ publish.workspace = true
 
 [dependencies]
 blake3.workspace = true
+# `gettid` for the refusal line: a fault reported on thread 17419 has to be matched to the
+# thread that builds the pipeline by the kernel's own id, not by a guess from the log order.
+libc = "0.2.191"
 zlib-rs.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
@@ -18,15 +21,15 @@ victory-shader.workspace = true
 # Default features load the Vulkan loader at run time, so the crate builds and
 # its tests link on a host with no SDK installed.
 ash.workspace = true
+# A WGSL front end, for the stand-in a state is drawn with when its own program
+# cannot be translated: its input interface has to be the vertex stage's outputs.
+naga = { workspace = true, features = ["spv-out", "wgsl-in"] }
 
 [build-dependencies]
 blake3.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-# A WGSL front end, to test reflection against modules it compiles rather than
-# against bytes written out by hand.
-naga = { workspace = true, features = ["spv-out"] }
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).

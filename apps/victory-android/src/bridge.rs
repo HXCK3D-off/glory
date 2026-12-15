@@ -77,6 +77,9 @@ struct VictoryLoaderHost {
     /// turn into a program, so the title learns at the call what D3D12 tells it at
     /// the call instead of at its first draw.
     pipeline_kind: Option<unsafe extern "C" fn(*mut c_void, u64, *const u8, u32, u32) -> u32>,
+    /// A shader-visible descriptor heap: its span of placed memory and how many descriptors it holds. Last in the C
+    /// structure as well, because the two layouts are one ABI.
+    descriptor_heap: Option<unsafe extern "C" fn(*mut c_void, u64, u64, u64, u32)>,
 }
 
 /// The marker in the high word of [`CLEAR_RGBA`] that says the low word holds a
@@ -134,6 +137,7 @@ unsafe extern "C" {
         args: *mut u64,
         from: *mut u64,
         capacity: u32,
+        present: *mut u64,
     ) -> u32;
     /// What the handoff has done: how many lists the title closed with work in
     /// them, how many the host has taken and run, and how many are waiting now.
@@ -142,8 +146,35 @@ unsafe extern "C" {
     /// a miss: taking a signal here would land in the loader's fault handler,
     /// which is written for the guest and retries the same instruction.
     fn victory_loader_read_guest(at: u64, out: *mut u8, size: u64) -> u32;
+    /// What a console VA resolves to in this process: the host address of the range that answers, its size
+    /// in bytes, and which kind answered (1 the title's own mapped range, 2 a placed resource, 0 nothing).
+    fn victory_loader_translate(address: u64, host: *mut u64, bytes: *mut u64, kind: *mut u64) -> u32;
+    /// Writes the guest's memory from the process that owns it. The loader checks the destination against the
+    /// mappings and refuses one it may not write, so a bad destination is a miss here too, never a fault.
+    fn victory_loader_write_guest(at: u64, from: *const u8, size: u64) -> u32;
+    fn victory_loader_write_guest_reason(at: u64, from: *const u8, size: u64) -> u32;
+    /// Which door created a resource and where the title called from: 0 when the loader recorded no site.
+    fn victory_loader_resource_site(handle: u64, door: *mut u32, rva: *mut u64) -> u32;
+    /// The `Format` and `ViewDimension` the title declared for the view it wrote at this slot,
+    /// packed as `format | dimension << 32`, or ~0 when the loader never wrote that slot.
+    fn victory_loader_srv_format(handle: u64) -> u64;
     /// The resource the last present named: the image the display gets.
     fn victory_loader_presented() -> u64;
+}
+
+/// What the title said a view at this slot is: `(format, dimension)`, or `None` when this loader
+/// never wrote the slot. The title's own word beats any inference from the shader, and `None` is a
+/// different answer from a format of zero.
+pub fn srv_format_raw(handle: u64) -> u64 {
+    unsafe { victory_loader_srv_format(handle) }
+}
+
+pub fn srv_format(handle: u64) -> Option<(u32, u32)> {
+    let packed = unsafe { victory_loader_srv_format(handle) };
+    if packed == u64::MAX {
+        return None;
+    }
+    Some((packed as u32, (packed >> 32) as u32))
 }
 
 /// The resource the display is showing, or zero when no present has landed.
@@ -152,11 +183,50 @@ pub fn presented() -> u64 {
 }
 
 /// Reads guest memory without faulting; false when the bytes are not there.
+/// A console VA translated through the loader's own tables: `(host, bytes, kind)` or `None` when nothing
+/// backs it. The shader reads its arena through console addresses; nothing in the guest is mapped at those
+/// addresses, so a host read of them is a read of nothing and says zero.
+pub fn translate_guest(address: u64) -> Option<(u64, u64, u64)> {
+    let (mut host, mut bytes, mut kind) = (0u64, 0u64, 0u64);
+    let answered = unsafe { victory_loader_translate(address, &mut host, &mut bytes, &mut kind) } != 0;
+    if answered { Some((host, bytes, kind)) } else { None }
+}
+
 pub fn read_guest(at: u64, out: &mut [u8]) -> bool {
     if at == 0 || out.is_empty() {
         return false;
     }
     unsafe { victory_loader_read_guest(at, out.as_mut_ptr(), out.len() as u64) != 0 }
+}
+
+/// Writes guest memory without faulting; false when the destination is not a page this process may write. This is the
+/// console's own writer path: the title's `Write32BitValueBottomOfPipeX` and its 64-bit sibling land here when the
+/// executor replays them.
+/// A write into guest memory that says why it failed: `Ok(())`, or the loader's own code (`1` outside, `2` not
+/// writable, `3` too large, `4` null). The console's writers keep `write_guest`; this is for a port instrument that has
+/// to report a refusal instead of a bare false.
+pub fn write_guest_reason(at: u64, bytes: &[u8]) -> Result<(), u32> {
+    if at == 0 {
+        return Err(1);
+    }
+    let outcome = unsafe { victory_loader_write_guest_reason(at, bytes.as_ptr(), bytes.len() as u64) };
+    if outcome == 0 { Ok(()) } else { Err(outcome) }
+}
+
+pub fn write_guest(at: u64, bytes: &[u8]) -> bool {
+    if at == 0 || bytes.is_empty() || bytes.len() > 8 {
+        return false;
+    }
+    unsafe { victory_loader_write_guest(at, bytes.as_ptr(), bytes.len() as u64) != 0 }
+}
+
+/// Which door created a resource, and the image-relative address the title called from, when the loader recorded
+/// one. A description says what a resource is; this says how it got here, and the two answer different questions
+/// about a page that reads zero.
+pub fn resource_site(handle: u64) -> Option<(u32, u64)> {
+    let (mut door, mut rva) = (0u32, 0u64);
+    let found = unsafe { victory_loader_resource_site(handle, &mut door, &mut rva) } != 0;
+    found.then_some((door, rva))
 }
 
 /// The handoff's counters, so a status line says whether the title has closed a
@@ -194,12 +264,14 @@ pub fn take_frame() -> Option<victory_gpu::vulkan::frame::List> {
     BUFFERS.with(|buffers| {
         let mut buffers = buffers.borrow_mut();
         let (slots, args, from) = &mut *buffers;
+        let mut present = 0u64;
         let count = unsafe {
             victory_loader_take_frame(
                 slots.as_mut_ptr(),
                 args.as_mut_ptr(),
                 from.as_mut_ptr(),
                 FRAME_CAPACITY as u32,
+                &mut present,
             )
         };
         TAKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -215,6 +287,7 @@ pub fn take_frame() -> Option<victory_gpu::vulkan::frame::List> {
             pairs.push(six);
         }
         Some(victory_gpu::vulkan::frame::List {
+            present,
             slots: slots[..count].to_vec(),
             args: pairs,
             from: from[..count].to_vec(),
@@ -262,6 +335,10 @@ pub fn take_pipelines() -> Vec<(u64, PipelineState)> {
         return Vec::new();
     }
     queue.drain(..).collect()
+}
+
+unsafe extern "C" fn on_descriptor_heap(_user: *mut c_void, handle: u64, base: u64, descriptors: u64, flags: u32) {
+    victory_gpu::vulkan::frame::note_descriptor_heap(handle, base, descriptors, flags);
 }
 
 unsafe extern "C" fn on_resource(
@@ -320,10 +397,30 @@ fn record_pipeline(handle: u64, description: *const u8, bytes: u32, kind: Pipeli
         return;
     }
     let text = unsafe { std::slice::from_raw_parts(description, bytes as usize) }.to_vec();
+    // The layout is copied here, inside the title's own create call, because the array it points at is only promised
+    // for the duration of that call. This is the one place in the port where "read it now or lose it" is literal.
+    let reader = read_guest as fn(u64, &mut [u8]) -> bool;
+    let layout = victory_gpu::vulkan::frame::snapshot_layout(&text, kind, &reader).unwrap_or_default();
+    if !layout.is_empty() {
+        static SNAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        const CAP: u64 = 8;
+        let seen = SNAPPED.fetch_add(1, Ordering::Relaxed);
+        if seen < CAP {
+            tracing::info!(
+                state = format_args!("0x{handle:x}"),
+                elements = layout.len() / 32,
+                bytes = layout.len(),
+                kind = ?kind,
+                "layout-snapshot: the input layout copied while the title's call was still on the stack"
+            );
+        } else if seen == CAP {
+            tracing::info!(cap = CAP, "layout-snapshot: further lines capped");
+        }
+    }
     pending_pipelines()
         .lock()
         .unwrap()
-        .push((handle, PipelineState { bytes: text, kind }));
+        .push((handle, PipelineState { bytes: text, kind, layout }));
     TABLE_VERSION.fetch_add(1, Ordering::Release);
 }
 
@@ -414,6 +511,7 @@ pub fn start(dir: &Path) {
         log_line: Some(on_log),
         clear: Some(on_clear),
         resource: Some(on_resource),
+        descriptor_heap: Some(on_descriptor_heap),
         pipeline: Some(on_pipeline),
         pipeline_kind: Some(on_pipeline_kind),
     };

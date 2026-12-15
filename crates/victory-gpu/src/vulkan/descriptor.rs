@@ -67,6 +67,28 @@ pub fn layouts(
     modules: &[&reflect::Module],
     stages: vk::ShaderStageFlags,
 ) -> Result<Layouts> {
+    layouts_with(device, modules, stages, false)
+}
+
+/// The same sets with every binding at a fixed count of one and no `PARTIALLY_BOUND` flag, which is
+/// what a module that declares no runtime array would produce. `VICTORY_FIXED_COUNT_LAYOUT=1` builds
+/// the refused state's pipeline against this to ask whether the runtime-array form is the trigger —
+/// unlike the bare layout, this one holds every binding the shader declares, so a refusal here is
+/// about the shape of the set and not about a descriptor the shader uses and the layout lacks.
+pub fn fixed(
+    device: &ash::Device,
+    modules: &[&reflect::Module],
+    stages: vk::ShaderStageFlags,
+) -> Result<Layouts> {
+    layouts_with(device, modules, stages, true)
+}
+
+fn layouts_with(
+    device: &ash::Device,
+    modules: &[&reflect::Module],
+    stages: vk::ShaderStageFlags,
+    fixed_count: bool,
+) -> Result<Layouts> {
     let set_count = modules
         .iter()
         .map(|module| module.sets())
@@ -95,7 +117,7 @@ pub fn layouts(
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(binding.binding)
                     .descriptor_type(binding.kind.descriptor_type())
-                    .descriptor_count(binding.reserve())
+                    .descriptor_count(if fixed_count { 1 } else { binding.reserve() })
                     .stage_flags(stages)
             })
             .collect();
@@ -119,7 +141,7 @@ pub fn layouts(
         let mut binding_flags: Vec<vk::DescriptorBindingFlags> = Vec::new();
         let mut flags_info: Option<vk::DescriptorSetLayoutBindingFlagsCreateInfo<'_>> = None;
         let mut create = vk::DescriptorSetLayoutCreateInfo::default().bindings(&descriptors);
-        if unbounded > 0 {
+        if unbounded > 0 && !fixed_count {
             binding_flags = bindings
                 .iter()
                 .map(|binding| {

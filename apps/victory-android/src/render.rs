@@ -27,6 +27,19 @@ use victory_gpu::vulkan::{self, Blend, D3d12Blend, Graphics, Layouts, Stage, Sta
 
 use crate::shader;
 
+/// The stage the executor cares about, from the stage the bake reported.
+fn program_stage(stage: victory_dxil::Stage) -> victory_gpu::vulkan::frame::ProgramStage {
+    use victory_gpu::vulkan::frame::ProgramStage;
+    match stage {
+        victory_dxil::Stage::Vertex => ProgramStage::Vertex,
+        victory_dxil::Stage::Pixel => ProgramStage::Pixel,
+        victory_dxil::Stage::Compute => ProgramStage::Compute,
+        _ => ProgramStage::Other,
+    }
+}
+
+
+
 /// The API the instance asks for. Vulkan 1.1 is the floor on Android 10 and
 /// up; everything above it stays optional.
 // The modules are SPIR-V 1.5, which is Vulkan 1.2 semantics; an instance created for 1.1 cannot use
@@ -147,6 +160,20 @@ struct WindowScan {
     /// "the address is in the guest arena" is checked against, rather than
     /// guessed at.
     mapped: Vec<(u64, u64)>,
+}
+
+/// The resource whose guest range covers `at`, as `(handle, base, bytes)`: the object a GPU write would have landed
+/// in, when the page a window is to hold belongs to one.
+fn resource_of(
+    resources: &std::collections::HashMap<u64, victory_gpu::vulkan::frame::Resource>,
+    at: u64,
+) -> Option<(u64, u64, u64)> {
+    resources
+        .iter()
+        .find(|(_, entry)| {
+            entry.bytes != 0 && at >= entry.address && at < entry.address.saturating_add(entry.bytes)
+        })
+        .map(|(id, entry)| (*id, entry.address, entry.bytes))
 }
 
 impl WindowScan {
@@ -380,6 +407,77 @@ fn dump_module(words: &[u32]) {
     }
 }
 
+/// The containers whose own description this host has printed, capped: a scene
+/// binds a handful, and a line per container is the whole point.
+const DESCRIBED_CAP: usize = 8;
+static DESCRIBED: std::sync::Mutex<Vec<[u8; 16]>> = std::sync::Mutex::new(Vec::new());
+
+fn digest_hex(digest: &[u8; 16]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// One line per distinct container, before anything is asked of the converter.
+///
+/// `dxil_spv_parse_dxil_blob` answers one code for six different checks, so a
+/// container has to describe itself for a refusal to say which one fired: this
+/// prints the part table and the program header the container declares, and
+/// nothing of its payload.
+fn note_container(bytes: &[u8]) -> Option<[u8; 16]> {
+    let digest = victory_shader::container_digest(bytes)?;
+    let mut seen = DESCRIBED.lock().ok()?;
+    if seen.contains(&digest) || seen.len() >= DESCRIBED_CAP {
+        return Some(digest);
+    }
+    seen.push(digest);
+    drop(seen);
+    if let Some(line) = victory_shader::describe_container(bytes) {
+        tracing::info!("{line}");
+    }
+    Some(digest)
+}
+
+/// A stage's words, its entry point, and whether the bake cache supplied them.
+///
+/// The title's containers carry console machine code where `dxc` writes bitcode -
+/// the `DXIL` part declares four bytes, `NOBC`, in the bitcode's place - so the
+/// converter cannot read them as they are. `victory_shader::emit` lifts the console
+/// code to a DXIL container first and the converter reads that; a container whose
+/// bitcode is real still goes straight to the converter.
+fn translate_console_or_dxil(bytes: &[u8]) -> Result<(Vec<u32>, String, bool)> {
+    if let Some(baked) = crate::baked::lookup(bytes) {
+        return Ok((baked.0, baked.1, true));
+    }
+    let described = note_container(bytes);
+    let refusal = |error: anyhow::Error| match victory_shader::describe_container(bytes) {
+        Some(line) => error.context(line),
+        None => error,
+    };
+    if victory_shader::carries_console_code(bytes) {
+        let host = victory_shader::emit::translate(bytes)
+            .map_err(|error| anyhow!("lifting the console code: {error}"))
+            .map_err(refusal)?;
+        // A refusal here is about the container this host just made, so the line has to
+        // describe that one and not the console container it came from: the two share no
+        // digest, and "code -2" alone cannot say whether the lift or the converter failed.
+        let translation = victory_dxil::translate(&host.dxil)
+            .map_err(|error| anyhow!("converting the lifted DXIL: {error:#}"))
+            .map_err(|error| match victory_shader::describe_container(&host.dxil) {
+                Some(line) => error.context(format!("the lifted module: {line}")),
+                None => error,
+            })
+            .map_err(refusal)?;
+        tracing::info!(
+            "dxil: emitted from console code digest={} words={} entry={}",
+            described.map(|digest| digest_hex(&digest)).unwrap_or_else(|| "none".to_owned()),
+            translation.words.len(),
+            translation.entry
+        );
+        return Ok((translation.words, translation.entry, false));
+    }
+    let translation = victory_dxil::translate(bytes).map_err(refusal)?;
+    Ok((translation.words, translation.entry, false))
+}
+
 /// This process's own mappings. The guest's addresses are the host's -- one
 /// address space -- so an address inside one of these is an address the arena
 /// could hold, and one outside every one of them is not. `writable` narrows it
@@ -433,6 +531,16 @@ struct Tables {
 /// close against the loader's own offered/taken counters.
 #[derive(Default)]
 struct Census {
+    /// The vertex-fed draw and everything else, as `frame.rs` tells them apart.
+    white: victory_gpu::vulkan::frame::DrawTally,
+    other: victory_gpu::vulkan::frame::DrawTally,
+    /// How far the title got: the last command slot it issued, the highest slot index it ever used, and the list
+    /// counts at which each last changed. A window that parks after five lists says what the title was doing instead
+    /// of only how little it did.
+    last_slot: u32,
+    last_slot_at_lists: u64,
+    highest_slot: u32,
+    highest_slot_at_lists: u64,
     /// Lists taken and run, and the four shapes they come in.
     lists: u64,
     lists_empty: u64,
@@ -448,6 +556,7 @@ struct Census {
     no_pipeline: u64,
     no_target: u64,
     zero_count: u64,
+    upload_failed: u64,
     /// Lists that reached their target and were cleared: every one of them by
     /// this host, and only some of them because the title recorded a clear.
     cleared_by_host: u64,
@@ -470,6 +579,12 @@ struct Census {
     presented_ends_in_clear: u64,
     presented_absent: u64,
     presented_draws: u64,
+    /// The title's clears this run held past the display because they arrived after
+    /// the draws into the image they clear.
+    deferred_clears: u64,
+    /// Batches the drain ended at a present, counted rather than printed: a print cap
+    /// once read as a measurement and nearly cost a night.
+    batches_cut: u64,
     /// Refused draws by the state handle they name, and states that failed to
     /// build, by handle.
     refused_states: std::collections::HashMap<u64, u64>,
@@ -486,6 +601,16 @@ struct Census {
     shown_presented: u64,
     shown_fallback: u64,
     shown_none: u64,
+    /// The two reasons a frame can hand the window no view at all: no present was recorded (`presented == 0`), or a
+    /// present named a resource this host holds no image for. One number for both was hiding which one it was.
+    shown_nopresent: u64,
+    shown_noimage: u64,
+    /// Frames where the sticky view was stale and the window was given the current target instead.
+    shown_stale: u64,
+    /// Frames whose last batch bound a **different resource** than the present named.
+    /// Not the view comparison above: two views onto one image are not a stale frame,
+    /// and a frame that shows one image while the batch drew another is.
+    bound_differs: u64,
     /// Lists by command count (0, 1-4, 5-16, 17-64, 65+) and by draws recorded
     /// (0, 1, 2-4, 5+), so "what are these lists" is answered by number.
     by_commands: [u64; 5],
@@ -541,10 +666,13 @@ impl Census {
         self.commands += report.commands as u64;
         self.draws_recorded += report.draws_recorded as u64;
         self.draws_issued += report.draws as u64;
+        self.white.add(&report.white);
+        self.other.add(&report.other);
         self.no_state += report.refusals.no_state as u64;
         self.no_pipeline += report.refusals.no_pipeline as u64;
         self.no_target += report.refusals.no_target as u64;
         self.zero_count += report.refusals.zero_count as u64;
+        self.upload_failed += report.refusals.upload_failed as u64;
         if report.refusals.no_target > 0 {
             self.lists_targetless += 1;
         }
@@ -678,6 +806,20 @@ pub struct Renderer {
     /// What the shader side came to: the fill's stages and, when the title's
     /// image has one, its multi-target clear.
     plan: shader::Plan,
+    /// A list held out of this frame because it was nothing but the title's clear
+    /// wrapper: it is run at the start of the next drain, after the display has
+    /// sampled what the previous frame drew.
+    held_list: Option<vulkan::frame::List>,
+    /// When the compositor's source texture was last read beside its guest shadow.
+    world_checked: Option<Instant>,
+    /// Whether the once-a-run line naming every drawn target has been printed.
+    targets_named: bool,
+    /// Whether the presented frame's writer has had its sampled descriptors
+    /// censused: once per run, so the first black frame answers why.
+    sampled_named: bool,
+    /// When the presented target's own contents were last read back, so the line can be
+    /// once a second rather than once a frame.
+    frame_shown: Option<Instant>,
     memory: vk::PhysicalDeviceMemoryProperties,
     /// The title's own multi-target pass, when its image has a shader for one.
     offscreen: Option<Offscreen>,
@@ -718,6 +860,33 @@ pub struct Renderer {
     /// Every list taken since launch, by what it did: the exact totals the
     /// per-frame line samples.
     census: Census,
+}
+
+/// The non-black texels and distinct dwords in a stretch of guest memory: what the
+/// title left behind, counted the way the GPU image is counted. Reads stop at the
+/// first failure rather than the frame, and at `cap` bytes.
+fn count_guest(address: u64, bytes: u64, cap: u64) -> (u64, usize, u64) {
+    let mut nonblack = 0u64;
+    let mut colours = std::collections::HashMap::<u32, u64>::new();
+    let mut block = vec![0u8; 64 * 1024];
+    let mut at = 0u64;
+    let mut pixels = 0u64;
+    while at < bytes.min(cap) {
+        let want = ((bytes - at).min(block.len() as u64)) as usize;
+        if !crate::bridge::read_guest(address + at, &mut block[..want]) {
+            break;
+        }
+        for pixel in block[..want].chunks_exact(4) {
+            let word = u32::from_le_bytes(pixel.try_into().expect("four bytes"));
+            if word != 0 {
+                nonblack += 1;
+            }
+            *colours.entry(word).or_default() += 1;
+            pixels += 1;
+        }
+        at += want as u64;
+    }
+    (nonblack, colours.len(), pixels)
 }
 
 impl Renderer {
@@ -847,6 +1016,11 @@ impl Renderer {
             descriptor_set,
             pipeline,
             plan,
+            held_list: None,
+            world_checked: None,
+            targets_named: false,
+            sampled_named: false,
+            frame_shown: None,
             memory,
             offscreen,
             overlay,
@@ -892,17 +1066,73 @@ impl Renderer {
         // names on the data binding, each in its own window with its own bias. This is the shape the pixel module
         // asks for -- `b2` indexes its page with plain dword offsets and `b31` carries the bias -- and it runs before
         // the scan below, which exists only to guess a page when nothing has resolved one.
+        // `VICTORY_RESOURCE_BUFFERS` first, and on membership alone: a page inside a resource is enough to make that
+        // resource's object, fill it once and point the storage bindings at it, whether or not the walk ever accepted
+        // a table. Gating this on a resolution is what left the previous build engaged on nothing.
+        let places = {
+            let (device, memory, resources) = (&self.device, &self.memory, &self.tables.resources);
+            match self.executor.as_mut() {
+                Some(executor) => unsafe { executor.bind_storage_from_membership(device, memory, resources) },
+                None => Vec::new(),
+            }
+        };
+        let bound = !places.is_empty();
+        // One line per binding the object took, with the page and where in the object it lives: the fill's own account
+        // of where the shader's bytes are now.
+        for (binding, page, resource, offset, range) in &places {
+            Self::window_source(*page, *resource, *offset, *range, "resource");
+            static SAY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if SAY.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                tracing::warn!(binding, page = format_args!("0x{page:x}"), resource = format_args!("0x{resource:x}"),
+                    offset = format_args!("0x{offset:x}"), range, "resource-binding: a storage binding the object took");
+            }
+        }
         let resolved = self
             .executor
             .as_ref()
             .and_then(|executor| executor.resolved_pages());
         if let Some((table_page, data_page)) = resolved {
-            return self.fill_resolved(table_page, data_page);
+            victory_gpu::vulkan::frame::note_window_choice("resolved", data_page);
+            return self.fill_resolved(table_page, data_page, bound);
         }
-        let sampled_first = self
-            .executor
-            .as_ref()
-            .and_then(|executor| executor.sampled_page());
+        // `VICTORY_WINDOW_SRV=1`: the page a pass that declares only the console window names through
+        // its root SRV, instead of the page of the stage that samples. The shipped rule follows the
+        // stage that paints, and for the pass that paints the 4K target that stage is the one that
+        // *consumes* it -- so the window is biased to the target's own page and every address the pass
+        // computes lands on the target's zeros. This switch asks the judge whether the pass's own SRV
+        // page is what it reads instead.
+        let srv_page = victory_gpu::vulkan::frame::window_srv_page();
+        if let Some((srv, page, resource, address)) = srv_page {
+            static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                Self::window_source(page, resource, page.wrapping_sub(address), 1 << 16, "srv-page");
+                tracing::warn!(
+                    srv = format_args!("0x{srv:x}"),
+                    page = format_args!("0x{page:x}"),
+                    resource = format_args!("0x{resource:x}"),
+                    resource_address = format_args!("0x{address:x}"),
+                    bias = format_args!("0x{:016x}", 0u64.wrapping_sub(page)),
+                    "window-srv: the window is filled from the root SRV page a window-only pass named, not from the stage that samples"
+                );
+            }
+            victory_gpu::vulkan::frame::note_window_choice("root-srv", page);
+            // The frame's console blocks must address the SRV this window now holds, not whichever SRV
+            // the next window-only draw names: the live record moves a ring step per frame.
+            victory_gpu::vulkan::frame::pin_window_srv(Some((srv, page, resource, address)));
+        }
+        if srv_page.is_none() {
+            victory_gpu::vulkan::frame::pin_window_srv(None);
+        }
+        let sampled_first = srv_page.map(|(_, page, _, _)| page).or_else(|| {
+            let page = self
+                .executor
+                .as_ref()
+                .and_then(|executor| executor.sampled_page());
+            if let Some(page) = page {
+                victory_gpu::vulkan::frame::note_window_choice("sampled-page", page);
+            }
+            page
+        });
         if !self.window.armed() && sampled_first.is_none() {
             return Ok(());
         }
@@ -1026,7 +1256,210 @@ impl Renderer {
             }
             self.window.base = Some(page);
         }
+        if sampled.is_none() {
+            victory_gpu::vulkan::frame::note_window_choice("scan-range", range);
+        }
         let range = sampled.unwrap_or(range);
+        // The console's own writers are the only thing that fills this window. When they have
+        // written a page, fill from that page: the walk's page is the page the descriptor named,
+        // and tonight it named a readable, all-zero page beside a 4K surface.
+        // `GDK_WINDOW_ARENA=1`: the fragment indexes an arena by absolute byte address, so the window is
+        // bound at the base the push constants name — `(pc[2] << 32) | pc[1]` from the block this host last
+        // pushed — and filled from guest memory there. A window biased anywhere else reads out of its own
+        // binding and returns zero, which is what every transparent frame tonight was.
+        let mut arena_bind: Option<(u64, u64, Vec<u8>)> = None;
+        let arena_words = if victory_gpu::vulkan::frame::window_arena() {
+            // The base the push constants name, from the block this host last pushed; with no push yet — or a
+            // block whose pair is zero — the same dword pair in the writers' page, which is what the block is
+            // filled from when `GDK_PC_FROM_PAGE` is on. Either way the line says which one it used.
+            let pushed = victory_gpu::vulkan::frame::pushed_pc1_pc2().filter(|(pc1, pc2)| (*pc1, *pc2) != (0, 0));
+            let (words, base_from) = match pushed {
+                Some(words) => (Some(words), "pushed"),
+                None => {
+                    let page = victory_gpu::vulkan::frame::window_data_page();
+                    let mut head = [0u8; 12];
+                    let read_page = page != 0 && crate::bridge::read_guest(page, &mut head);
+                    let words = if read_page {
+                        let word = |at: usize| {
+                            u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]])
+                        };
+                        Some((word(4), word(8)))
+                    } else {
+                        None
+                    };
+                    (words.filter(|(pc1, pc2)| (*pc1, *pc2) != (0, 0)), "page")
+                }
+            };
+            match words {
+                Some(words) => Some((words, base_from)),
+                None => {
+                    static NONE_LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    if NONE_LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                        tracing::warn!(
+                            pushed = victory_gpu::vulkan::frame::pushed_pc1_pc2().is_some(),
+                            page = format_args!("0x{:x}", victory_gpu::vulkan::frame::window_data_page()),
+                            "window-bind: requested=none — no arena base in the pushed block or the writers' page; the window stays where it is"
+                        );
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(((pc1, pc2), base_from)) = arena_words
+        {
+            let arena = (u64::from(pc2) << 32) | u64::from(pc1);
+            let arena_page = arena & !0xFFFFu64;
+            static ARENA_LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if arena_page != 0 && ARENA_LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                // The arena is a console VA: translate it through the loader's own tables and fill from the
+                // range that answers. No silent fallback — a window filled from somewhere else has been
+                // masking this for hours, so an unbacked arena says so and leaves the window alone.
+                let translated = crate::bridge::translate_guest(arena);
+                let mut bytes = vec![0u8; 1 << 16];
+                let mut readable = 0u32;
+                if let Some((host, size, kind)) = translated {
+                    let host_page = host & !0xFFFFu64;
+                    let covered = host.saturating_add(size).saturating_sub(arena).min(1 << 16);
+                    for page in 0..16usize {
+                        let at = host_page + (page as u64) * 4096;
+                        if at + 4096 <= host.saturating_add(size)
+                            && crate::bridge::read_guest(at, &mut bytes[page * 4096..(page + 1) * 4096])
+                        {
+                            readable += 1;
+                        }
+                    }
+                    let source = match kind {
+                        1 => "title-map",
+                        2 => "placed",
+                        _ => "other",
+                    };
+                    tracing::warn!(
+                        arena = format_args!("0x{arena:x}"),
+                        host = format_args!("0x{host:x}"),
+                        bytes = size,
+                        kind = source,
+                        covered,
+                        readable,
+                        "arena-va: the console VA the push constants name, and the host range it translates to"
+                    );
+                    if readable == 0 {
+                        static UNBACKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        if UNBACKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                            tracing::warn!(
+                                arena = format_args!("0x{arena:x}"),
+                                host = format_args!("0x{host:x}"),
+                                "window-bind: arena_va_unbacked — it translates to a range nothing readable holds; the window is not refilled"
+                            );
+                        }
+                        return Ok(());
+                    }
+                    let _ = &mut readable;
+                } else {
+                    static UNBACKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    if UNBACKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                        tracing::warn!(
+                            arena = format_args!("0x{arena:x}"),
+                            page = format_args!("0x{arena_page:x}"),
+                            "window-bind: arena_va_unbacked — no title mapping and no placed resource answers it; the window is not refilled"
+                        );
+                    }
+                    return Ok(());
+                }
+                let source = if let Some((_, _, kind)) = translated {
+                    match kind {
+                        1 => "title-map",
+                        2 => "placed",
+                        _ => "other",
+                    }
+                } else {
+                    "none"
+                };
+                let bias = 0u64.wrapping_sub(arena_page);
+                let word = |bytes: &[u8], at: usize| {
+                    u32::from_le_bytes([bytes[at * 4], bytes[at * 4 + 1], bytes[at * 4 + 2], bytes[at * 4 + 3]])
+                };
+                let (r0, r1) = (word(&bytes, 0), word(&bytes, 1));
+                let va2 = ((u64::from(r1) & 0xFFFF) << 32) | (u64::from(r0) & !3u64);
+                let second = bias.wrapping_add(va2).wrapping_add(32).wrapping_shr(2) as u32;
+                let colour_at = (u64::from(second) * 4) as usize;
+                let within = colour_at + 16 <= bytes.len();
+                let colour = if within {
+                    [word(&bytes, colour_at / 4), word(&bytes, colour_at / 4 + 1), word(&bytes, colour_at / 4 + 2), word(&bytes, colour_at / 4 + 3)]
+                } else {
+                    [0u32; 4]
+                };
+                tracing::warn!(
+                    pc_base = format_args!("0x{arena:x}"),
+                    page = format_args!("0x{arena_page:x}"),
+                    bias = format_args!("0x{bias:016x}"),
+                    readable_pages = readable,
+                    source,
+                    base_from,
+                    first_dwords = %(0..4)
+                        .map(|at| format!("{:08x}", word(&bytes, at)))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    r0 = format_args!("0x{r0:08x}"),
+                    r1 = format_args!("0x{r1:08x}"),
+                    record_index = format_args!("0x{second:08x}"),
+                    within_window = if within { "yes" } else { "no" },
+                    colour_record_empty = if colour.iter().all(|word| *word == 0) { "yes" } else { "no" },
+                    colour = %colour
+                        .iter()
+                        .map(|word| format!("{word:08x}"))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    "window-bind: the window bound at the base the push constants name, and the record the module resolves from it"
+                );
+                arena_bind = Some((arena_page, bias, bytes));
+            }
+        }
+        let range = if victory_gpu::vulkan::frame::window_from_pages() {
+            match victory_gpu::vulkan::frame::console_window_page() {
+                Some(best) if best.writes != 0 => {
+                    static FROM_PAGES_LINES: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    const CAP: u64 = 4;
+                    let seen = FROM_PAGES_LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if seen < CAP {
+                        tracing::warn!(
+                            walk = format_args!("0x{range:x}"),
+                            writers = format_args!("0x{:x}", best.page),
+                            writes = best.writes,
+                            slot = best.slot,
+                            first = format_args!("0x{:x}", best.first),
+                            object = format_args!("0x{:x}", best.object),
+                            from = format_args!("0x{:x}", best.from),
+                            "window-from-pages: the window is filled from the page the console's own writers wrote, not the page the walk named"
+                        );
+                    } else if seen == CAP {
+                        tracing::warn!(cap = CAP, "window-from-pages: further lines capped");
+                    }
+                    self.window.base = Some(best.page);
+                    best.page
+                }
+                _ => {
+                    static NO_PAGE_LINES: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    const CAP: u64 = 4;
+                    let seen = NO_PAGE_LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if seen < CAP {
+                        tracing::warn!(
+                            walk = format_args!("0x{range:x}"),
+                            "window-from-pages: no page the console's own writers wrote; the walk's page stands"
+                        );
+                    } else if seen == CAP {
+                        tracing::warn!(cap = CAP, "window-from-pages: further lines capped");
+                    }
+                    range
+                }
+            }
+        } else {
+            range
+        };
+        self.window.base = Some(range);
         let mut bytes = vec![0u8; 1 << 16];
         let mut pages = 0u32;
         if self.window.pattern {
@@ -1052,9 +1485,16 @@ impl Renderer {
         // `window_offset` is the negative of the region, so console VA `R + v`
         // lands at window byte `v`; `user_data[5]` is the base a base-relative
         // module subtracts, and with the window already at `R` it is zero.
-        let bias = 0u64.wrapping_sub(self.window.base.unwrap_or(range));
+        let mut bias = 0u64.wrapping_sub(self.window.base.unwrap_or(range));
+        let mut bytes = bytes;
+        if let Some((page, arena_bias, arena_bytes)) = arena_bind {
+            bias = arena_bias;
+            self.window.base = Some(page);
+            bytes = arena_bytes;
+        }
         self.window.bias = bias;
         let console = victory_gpu::vulkan::frame::Console {
+            table_base: None,
             user_data: [0u32; 32],
             window_offset: bias,
         };
@@ -1071,7 +1511,38 @@ impl Renderer {
     ///
     /// One page each, sixteen 4 KiB reads per window, and the console's bias is the data window's own: the table
     /// window's bias is zero because the module indexes it with plain dwords.
-    fn fill_resolved(&mut self, table_page: u64, data_page: u64) -> Result<()> {
+    fn fill_resolved(&mut self, table_page: u64, data_page: u64, bound: bool) -> Result<()> {
+        // `VICTORY_GPU_WINDOW`: a page may belong to a resource, and the only place a GPU write could have landed is
+        // that resource's own Vulkan object. Filled from there when this host has one, from the guest bytes
+        // otherwise, and every page says which of the two it came from.
+        let resources = &self.tables.resources;
+        let table_res = resource_of(resources, table_page);
+        let data_res = resource_of(resources, data_page);
+        let mut filled_gpu = [false; 2];
+        // When the membership path has bound a resource's object, the windows are no longer what the shader reads, and
+        // it is the object's offsets that say where each page went.
+        if victory_gpu::vulkan::frame::gpu_window() {
+            for (which, page, resource) in [(0usize, table_page, table_res), (1usize, data_page, data_res)] {
+                let Some((id, base, bytes)) = resource else { continue };
+                let Some(executor) = self.executor.as_mut() else { continue };
+                let (device, memory) = (self.device.clone(), &self.memory);
+                if !unsafe { executor.gpu_resource(&device, memory, id, bytes) } {
+                    continue;
+                }
+                let Some((buffer, available)) = executor.gpu_resource_object(id) else { continue };
+                let (binding, bias) = if which == 1 {
+                    (31u32, 0u64.wrapping_sub(data_page))
+                } else {
+                    (2u32, 0u64)
+                };
+                let copied =
+                    unsafe { executor.set_window_from_gpu(&device, binding, page, bias, buffer, base, available) }?;
+                if let Some(copied) = copied {
+                    filled_gpu[which] = true;
+                    Self::window_source(page, id, page.wrapping_sub(base), copied, "gpu");
+                }
+            }
+        }
         let mut table = vec![0u8; 1 << 16];
         let mut data = vec![0u8; 1 << 16];
         let mut table_pages = 0u32;
@@ -1106,7 +1577,7 @@ impl Renderer {
         } else if filled == CAP {
             tracing::warn!(cap = CAP, "resolve-fill: further lines capped");
         }
-        if table_pages == 0 && data_pages == 0 {
+        if table_pages == 0 && data_pages == 0 && !bound {
             return Ok(());
         }
         self.window.base = Some(data_page);
@@ -1118,15 +1589,60 @@ impl Renderer {
         let Some(executor) = self.executor.as_mut() else {
             return Ok(());
         };
-        unsafe {
-            executor.set_window_for(&self.device, &self.memory, 2, table_page, 0, &table)?;
-            executor.set_window_for(&self.device, &self.memory, 31, data_page, bias, &data)?;
+        if !filled_gpu[0] && !bound {
+            unsafe { executor.set_window_for(&self.device, &self.memory, 2, table_page, 0, &table)? };
+            Self::window_source(
+                table_page,
+                table_res.map(|(id, _, _)| id).unwrap_or(0),
+                0,
+                u64::from(table_pages) * 4096,
+                "guest",
+            );
+        }
+        if !filled_gpu[1] && !bound {
+            unsafe { executor.set_window_for(&self.device, &self.memory, 31, data_page, bias, &data)? };
+            Self::window_source(
+                data_page,
+                data_res.map(|(id, _, _)| id).unwrap_or(0),
+                0,
+                u64::from(data_pages) * 4096,
+                "guest",
+            );
         }
         executor.seed(Some(victory_gpu::vulkan::frame::Console {
+            table_base: None,
             user_data: [0u32; 32],
             window_offset: bias,
         }));
         Ok(())
+    }
+
+    /// One line per page a window was filled from, with where the bytes came from: the resource's own Vulkan object
+    /// (`gpu`) or the guest bytes the title's shadow holds (`guest`), and how many bytes the fill covered.
+    fn window_source(page: u64, resource: u64, offset: u64, bytes: u64, from: &'static str) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SAID: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+        const CAP: u64 = 8;
+        static LINES: AtomicU64 = AtomicU64::new(0);
+        let mut said = SAID.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if said.contains(&page) {
+            return;
+        }
+        if said.len() >= CAP as usize {
+            if LINES.fetch_add(1, Ordering::Relaxed) < 1 {
+                tracing::warn!(cap = CAP, "window-source: further pages capped");
+            }
+            return;
+        }
+        said.push(page);
+        tracing::warn!(
+            page = format_args!("0x{page:x}"),
+            resource = format_args!("0x{resource:x}"),
+            offset = format_args!("0x{offset:x}"),
+            bytes,
+            from,
+            "window-source: where a window's bytes came from"
+        );
     }
 
     /// One line per region the probe has an answer for -- the region, its bias,
@@ -1309,9 +1825,17 @@ impl Renderer {
     fn run_title(&mut self) -> Result<()> {
         let started = Instant::now();
         if self.executor.is_none() {
-            self.executor = Some(unsafe {
+            let mut executor = unsafe {
                 vulkan::frame::Executor::new(&self.device, self.queue, self.queue_family)?
-            });
+            };
+            // The loader records the `Format` the title declared for every view it wrote, and a
+            // sampled buffer's view has to be made at exactly that format: the slot itself holds a
+            // handle, so this table is the only place the title's word survives.
+            vulkan::frame::set_srv_format_lookup(crate::bridge::srv_format_raw);
+            // The console's own writers land in guest memory through the loader's bounds check: without this the
+            // executor has no way to perform a replayed write and counts every one as a refusal.
+            executor.writer(crate::bridge::write_guest as fn(u64, &[u8]) -> bool);
+            self.executor = Some(executor);
             tracing::info!("the title's command lists run on this device");
         }
         // The loader's tables are copied once per display frame, and only when
@@ -1322,6 +1846,9 @@ impl Renderer {
         let mut took = 0u32;
         let mut lists = 0u32;
         let mut draws = 0u32;
+        let (mut white_recorded, mut white_issued) = (0u32, 0u32);
+        let mut frame_states: Vec<(u64, u32)> = Vec::new();
+        let (mut other_recorded, mut other_issued) = (0u32, 0u32);
         let mut refused = 0u32;
         let mut skipped = 0u32;
         let mut unpiped = 0u32;
@@ -1333,10 +1860,14 @@ impl Renderer {
         // this the title's next-frame clear of the image it just presented lands
         // in the same batch and the clear is what the display gets. Off by
         // default; one variable, one run.
-        let present_boundary = std::env::var_os("VICTORY_PRESENT_BOUNDARY")
-            .is_some_and(|value| value == "1");
+        // One present is one batch. The loader stamps every list with the present
+        // that offered it, and the drain stops at the first stamp that differs, so the
+        // display samples frame N and the next batch opens with frame N+1 -- which the
+        // deferral already holds. `VICTORY_PRESENT_BOUNDARY` used to compare list counts
+        // to presents here, which collapsed a batch to a single list.
+        let mut batch_stamp: Option<u64> = None;
 
-        let translate = |bytes: &[u8]| -> Result<(Vec<u32>, String)> {
+        let translate = |bytes: &[u8]| -> Result<(Vec<u32>, String, bool)> {
             // The title's containers carry console machine code and no bitcode,
             // so a program the bake already translated is the only way this state
             // draws with its own shader; a miss falls through to DXIL and then to
@@ -1348,11 +1879,9 @@ impl Renderer {
                 if std::env::var_os("VICTORY_DUMP_MODULE").is_some() {
                     dump_module(&baked.0);
                 }
-                return Ok(baked);
+                return Ok((baked.0, baked.1, true));
             }
-            let translation = victory_dxil::translate(bytes)?;
-            let (words, entry) = (translation.words, translation.entry);
-            Ok((words, entry))
+            translate_console_or_dxil(bytes)
         };
         let stand_in = |vertex: bool, colour: [f32; 3]| -> Result<(Vec<u32>, String)> {
             let stage = if vertex {
@@ -1362,7 +1891,9 @@ impl Renderer {
             };
             victory_dxil::stand_in(stage, colour).map(|made| (made.words, made.entry))
         };
-        let identify = |block: &[u8]| crate::baked::identity(block);
+        let identify = |block: &[u8]| {
+            crate::baked::identity(block).map(|(stage, words, entry)| (program_stage(stage), words, entry))
+        };
         let read = |at: u64, out: &mut [u8]| crate::bridge::read_guest(at, out);
 
         self.fill_window()?;
@@ -1370,7 +1901,7 @@ impl Renderer {
         unsafe { executor.begin(&self.device)? };
         // The presents the title has offered when this batch opens: a present
         // after this point ends the batch.
-        let presents = crate::bridge::frame_counts().0;
+        let _presents = crate::bridge::frame_counts().0;
         loop {
             if lists >= LISTS_PER_FRAME {
                 why = "count";
@@ -1380,11 +1911,74 @@ impl Renderer {
                 why = "budget";
                 break;
             }
-            let Some(list) = crate::bridge::take_frame() else {
-                why = "empty";
-                break;
+            let mut from_hold = false;
+            let list = if let Some(list) = self.held_list.take() {
+                from_hold = true;
+                list
+            } else {
+                let Some(list) = crate::bridge::take_frame() else {
+                    why = "empty";
+                    break;
+                };
+                list
             };
             took += 1;
+            // A list that does nothing but run a fullscreen triangle from a state whose
+            // fragment module reads no console memory, into a target that already has
+            // draws, is the title clearing the image it is about to present. Run in
+            // arrival order it wipes what the display is about to sample, so it is held
+            // and run at the start of the next drain instead.
+            if !from_hold && self.held_list.is_none() {
+                match vulkan::frame::wrapper_target(&list) {
+                    // A state this host has not recorded must not be held: its
+                    // `SetPipelineState` is what records it, and a held list cannot
+                    // record it for the lists that follow.
+                    Ok((state, target))
+                        if self.tables.pipelines.contains_key(&state)
+                            && executor.state_no_storage(state) == Some(true)
+                            && executor
+                                .draws_by_target()
+                                .get(&target)
+                                .copied()
+                                .unwrap_or(0)
+                                > 0 =>
+                    {
+                        static HELD: AtomicU64 = AtomicU64::new(0);
+                        if HELD.fetch_add(1, Ordering::Relaxed) < 8 {
+                            tracing::warn!(
+                                target = format_args!("0x{target:x}"),
+                                commands = list.len(),
+                                "wrapper-list: the title's clear triangle is held for the next drain"
+                            );
+                        }
+                        self.held_list = Some(list);
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(reason) => {
+                        static SKIPPED: AtomicU64 = AtomicU64::new(0);
+                        if SKIPPED.fetch_add(1, Ordering::Relaxed) < 8 {
+                            tracing::info!(
+                                reason,
+                                commands = list.len(),
+                                "wrapper-list: pre-check skipped"
+                            );
+                        }
+                    }
+                }
+            }
+            // How far the title got, taken from the list itself: the last slot it issued and the highest index it has
+            // ever used, each with the list count at which it last changed.
+            if let Some(last) = list.slots.last() {
+                self.census.last_slot = *last;
+                self.census.last_slot_at_lists = self.census.lists;
+            }
+            if let Some(highest) = list.slots.iter().max().copied() {
+                if highest > self.census.highest_slot {
+                    self.census.highest_slot = highest;
+                    self.census.highest_slot_at_lists = self.census.lists;
+                }
+            }
             static SHAPES: AtomicU64 = AtomicU64::new(0);
             if SHAPES.fetch_add(1, Ordering::Relaxed) < 12 {
                 let count = |wanted: &[u32]| {
@@ -1411,11 +2005,24 @@ impl Renderer {
                     &stand_in,
                     &identify,
                     &read,
+                    &|handle| crate::bridge::resource_site(handle),
                 )
             };
             match report {
                 Ok(report) => {
                     draws += report.draws;
+                    white_recorded += report.white.recorded;
+                    white_issued += report.white.issued;
+                    other_recorded += report.other.recorded;
+                    other_issued += report.other.issued;
+                    // The states that drew, accumulated across the frame: `begin`
+                    // runs once per list, so a per-list read is the last list's set.
+                    for (state, draws) in executor.take_states() {
+                        match frame_states.iter_mut().find(|(seen, _)| *seen == state) {
+                            Some((_, count)) => *count += draws,
+                            None => frame_states.push((state, draws)),
+                        }
+                    }
                     unpiped += report.refusals.no_pipeline;
                     unstated += report.refusals.no_state;
                     skipped += report.skipped.len() as u32;
@@ -1434,17 +2041,11 @@ impl Renderer {
                                 "a command this host did not run");
                         }
                     }
-                    // The first few draws this host issues, in the terms that say
-                    // whether one can cover a pixel: the counts, the instance
-                    // count, the buffers, the vertex formats and the target's.
-                    if let Some(detail) = &report.draw_detail {
-                        static DETAIL: std::sync::atomic::AtomicU64 =
-                            std::sync::atomic::AtomicU64::new(0);
-                        if DETAIL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
-                            tracing::info!(target = format_args!("0x{:x}", report.target_resource.unwrap_or(0)),
-                                detail = %detail, "the draw this host issued");
-                        }
-                    }
+                    // The per-draw sample print used to be capped at four lines,
+                    // and four draws reported beside an empty frame read as a
+                    // measurement for two days. It is gone: what the draws are is
+                    // counted by class in the census and on the frame line, and no
+                    // count in this host is capped.
                     if report.target.is_some() {
                         target = report.target;
                     }
@@ -1463,24 +2064,150 @@ impl Renderer {
                     }
                 }
             }
-            if present_boundary && crate::bridge::frame_counts().0 > presents {
+            if let Some(batch) = batch_stamp
+                && list.present != batch
+            {
+                self.census.batches_cut += 1;
+                static CROSSED: AtomicU64 = AtomicU64::new(0);
+                let cut = CROSSED.fetch_add(1, Ordering::Relaxed);
+                if cut < 8 || cut % 600 == 0 {
+                    tracing::info!(
+                        at_list = lists,
+                        of_lists = took,
+                        stamp = batch,
+                        next = list.present,
+                        "batch ends at a present: the next list was offered by a later one"
+                    );
+                }
                 why = "present";
                 break;
             }
+            if batch_stamp.is_none() {
+                batch_stamp = Some(list.present);
+            }
         }
         unsafe { executor.flush(&self.device)? };
+        // The image the batch actually bound, read straight after the draws and
+        // **before** the present: not at present time, not on the judged target.
+        // Once in sixty frames -- a 4K readback per frame would change the frame
+        // rate, and a measurement that changes what it measures is a new variable.
+        // The most frequent colour is printed alpha first, because an alpha-zero
+        // frame is a transparent frame and that is a different fact from black.
+        {
+            static BOUND_READS: AtomicU64 = AtomicU64::new(0);
+            let which = BOUND_READS.fetch_add(1, Ordering::Relaxed);
+            let presented_now = crate::bridge::presented();
+            // The first frame that actually drew is read whatever the cadence, so a
+            // window that ends early still has one readback of a drawn image: the arm
+            // whose question this is answered it once, and its first drawn read had
+            // been scheduled for later than that run lasted.
+            static DRAWN_READ: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            let first_drawn = executor
+                .present_target()
+                .is_some_and(|(_, draws, _, _)| draws > 0)
+                && !DRAWN_READ.swap(true, Ordering::Relaxed);
+            if (which % 60 == 0 || first_drawn)
+                && let Some((bound, bound_draws, bound_tail, _)) = executor.present_target() {
+                match unsafe { executor.summary_of(&self.device, &self.memory, bound) } {
+                    Ok(Some(summary)) => tracing::warn!(
+                        frame = which,
+                        bound = format_args!("0x{bound:x}"),
+                        draws = bound_draws,
+                        tail = bound_tail.as_str(),
+                        extent = format_args!("{}x{}", summary.width, summary.height),
+                        nonblack = summary.total.saturating_sub(summary.black),
+                        colours = summary.top.len(),
+                        top_argb = %summary
+                            .top
+                            .first()
+                            .map(|(rgba, count)| format!(
+                                "0x{:02x}{:02x}{:02x}{:02x}:{count}",
+                                rgba[3], rgba[0], rgba[1], rgba[2]
+                            ))
+                            .unwrap_or_else(|| "none".to_owned()),
+                        corner_nonblack = summary.corner_nonblack,
+                        corner_total = summary.corner_total,
+                        corner_alpha = summary.corner_alpha,
+                        corner_colours = %summary
+                            .corner_colours
+                            .iter()
+                            .map(|(rgba, count)| format!(
+                                "0x{:02x}{:02x}{:02x}{:02x}:{count}",
+                                rgba[3], rgba[0], rgba[1], rgba[2]
+                            ))
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        presented = format_args!("0x{presented_now:x}"),
+                        same_as_presented = if bound == presented_now { "yes" } else { "no" },
+                        "bound-contents: the image the batch drew into, after the draws and before the present"
+                    ),
+                    Ok(None) => tracing::warn!(
+                        frame = which,
+                        bound = format_args!("0x{bound:x}"),
+                        "bound-contents: this host holds no image for the bound target, so there is nothing to read"
+                    ),
+                    Err(error) => tracing::warn!(
+                        frame = which,
+                        bound = format_args!("0x{bound:x}"),
+                        error = format_args!("{error:#}"),
+                        "bound-contents: the readback of the bound target failed"
+                    ),
+                }
+            }
+        }
+        // Once every sixty frames, the bound object's first four kilobytes are read back and compared with what the
+        // upload put there: the line that answers "did any draw write it", not "was it bound".
+        {
+            let (device, memory) = (&self.device, &self.memory);
+            unsafe { executor.resource_dirty(device, memory, 60) };
+        }
+
+        // The states that drew in this frame, as the driver was given them, every
+        // thirtieth frame: the frame's three states beside each other, so a draw
+        // that writes nothing is decided by a printed field and not by a theory.
+        {
+            static STATE_FRAMES: AtomicU64 = AtomicU64::new(0);
+            let which = STATE_FRAMES.fetch_add(1, Ordering::Relaxed);
+            if which % 30 == 0 {
+                let lines: Vec<String> = frame_states
+                    .iter()
+                    .filter_map(|(state, draws)| {
+                        executor.state_line(*state).map(|line| format!("draws={draws} {line}"))
+                    })
+                    .collect();
+                tracing::warn!(
+                    frame = which,
+                    count = frame_states.len(),
+                    states = %if lines.is_empty() {
+                        "none drew in this batch".to_owned()
+                    } else {
+                        lines.join(" | ")
+                    },
+                    "state-census: the states that drew this frame, as the driver saw them"
+                );
+            }
+        }
 
         // What this frame left on the target the display shows. Every list that
         // reaches its target clears it first, so the last list to touch a target
         // decides what is on it: a target whose last command is a clear is a
         // target the frame wiped, whatever it drew earlier.
         let presented = crate::bridge::presented();
+        // `VICTORY_RT_CHECK=auto` compares the image the display was given, and the
+        // present is the only place that resource is named.
+        if presented != 0
+            && let Some(executor) = self.executor.as_mut()
+        {
+            executor.note_present(presented);
+        }
         if let Some(executor) = self.executor.as_ref() {
             match executor.target_tail().get(&presented) {
-                Some(true) => self.census.presented_ends_in_draw += 1,
-                Some(false) => self.census.presented_ends_in_clear += 1,
+                Some(victory_gpu::vulkan::frame::Tail::Draw) => self.census.presented_ends_in_draw += 1,
+                Some(_) => self.census.presented_ends_in_clear += 1,
                 None => self.census.presented_absent += 1,
             }
+            self.census.deferred_clears = executor.deferred_clears();
             self.census.presented_draws += executor
                 .draws_by_target()
                 .get(&presented)
@@ -1571,6 +2298,11 @@ impl Renderer {
             .as_ref()
             .map(|executor| executor.last_batch())
             .unwrap_or_default();
+        let deferred = self
+            .executor
+            .as_ref()
+            .map(|executor| executor.deferred_clears())
+            .unwrap_or(0);
         if frame % 60 == 0 {
             tracing::info!(
                 took,
@@ -1585,6 +2317,7 @@ impl Renderer {
                 refused,
                 skipped,
                 why,
+                deferred,
                 ms = format_args!("{:.2}", started.elapsed().as_micros() as f64 / 1000.0),
                 build = victory_gpu::BUILD_STAMP,
                 "the frame's drain"
@@ -1601,15 +2334,601 @@ impl Renderer {
         } else {
             None
         };
-        // What the window is actually given: the image the present named, or the
-        // last target this host drew into because the named resource has no image
-        // here. The two look identical on screen and mean opposite things.
-        if named.is_some() {
+        // The present always shows the target the frame is on now. `Surface::draw`'s `target_view` is sticky -- it only
+        // moves when a run hands one back -- so a frame whose runs reported no target kept the previous image while
+        // `self.current` had already moved. A stale view is what puts an untouched image on screen, so the current
+        // target wins, and when that changes what the window shows it is counted and printed.
+        let current_target = self
+            .executor
+            .as_ref()
+            .and_then(|executor| executor.present_target());
+        let current_view = current_target.and_then(|(resource, _, _, _)| {
+            self.executor
+                .as_ref()
+                .and_then(|executor| executor.image_for(resource))
+        });
+        // The bound resource and the presented one, compared as **resources**. The
+        // stale test above compares views, so two views onto one image read as a
+        // stale frame; this is the comparison that has a meaning, and "the batch
+        // drew one image and the present named another" is counted only here.
+        let bound_resource = current_target.map(|(resource, ..)| resource).unwrap_or(0);
+        let bound_differs = bound_resource != 0 && presented != 0 && bound_resource != presented;
+        if bound_differs {
+            self.census.bound_differs += 1;
+        }
+        // The present names the resource that reaches the screen. The last bound target is
+        // the guess this host made when a present named nothing, and it was allowed to win
+        // even when the present named a target this host holds -- which is how a frame got
+        // painted into one target and shown from another. When both exist and differ, the
+        // title's own word wins, and the choice is counted and printed, because the two
+        // look identical on screen and mean opposite things.
+        let (named, stale, picked) = match (named, current_view) {
+            (Some(presented), Some(current)) if presented != current => {
+                (Some(presented), true, "presented")
+            }
+            (presented, current) => (current.or(presented), false, if current.is_some() { "current" } else { "none" }),
+        };
+        // Two facts the tail cannot carry on its own: whether the title asked for a
+        // clear this host has not run yet, and where the state that last wrote the
+        // target came from. A state named only by address is a state nobody can look up.
+        // The display's own pass always clears the swapchain image; the question is
+        // whether it then sampled a target into it. That is the fourth way a black
+        // screen can be produced and the only one that never touches the target.
+        if let Some(executor) = self.executor.as_mut() {
+            if let Err(error) = unsafe {
+                executor.report_composite_source(&self.device, &self.memory)
+            } {
+                tracing::warn!(error = format_args!("{error:#}"), "rt-check on the composite source did not read");
+            }
+        }
+        // Once per world write, at most every ten seconds: the texture the compositor
+        // samples, and every texture uploaded at a target's own size, as the GPU holds
+        // them beside the bytes the title left in guest memory.
+        let now = Instant::now();
+        if self
+            .world_checked
+            .is_none_or(|last| now.duration_since(last).as_secs() >= 10)
+            && let Some(executor) = self.executor.as_mut()
+        {
+            let mut wanted: Vec<(u64, &str)> = Vec::new();
+            for source in executor.composite_sources().values().copied().take(2) {
+                wanted.push((source, "world-texture"));
+            }
+            for source in executor.sampled_full().iter().copied() {
+                if !wanted.iter().any(|(seen, _)| *seen == source) {
+                    wanted.push((source, "srv-texture"));
+                }
+            }
+            // The decisive one: the largest resource a draw samples -- the presented surface's own
+            // texture -- read back by name. Its `gpu_nonblack` answers whether the title's picture
+            // is in that image at all; a zero says no draw reached it, and the reason is then a
+            // target question rather than a shading one.
+            if let Some(source) = executor.largest_sampled()
+                && !wanted.iter().any(|(seen, _)| *seen == source)
+            {
+                wanted.push((source, "sampled-image"));
+            }
+            // The painter's own data path: the resource its root SRV lands in. A pass whose
+            // signature declares no CBV and no 32-bit constants reads what that address gives it,
+            // so this is the resource that decides whether a flat black came from the shading or
+            // from the data.
+            for source in victory_gpu::vulkan::frame::painter_sources() {
+                if !wanted.iter().any(|(seen, _)| *seen == source) {
+                    wanted.push((source, "painter-srv"));
+                }
+            }
+            for (source, line) in wanted {
+                // Neither the resource table nor a successful target lookup gates this
+                // line: the shape comes from the executor's own target when the table has
+                // no row, and a readback that fails says so instead of going quiet.
+                let (address, bytes) = self
+                    .tables
+                    .resources
+                    .get(&source)
+                    .map(|row| (row.address, row.bytes))
+                    .or_else(|| {
+                        executor.target_shape(source).map(|(base, width, height)| {
+                            (base, u64::from(width) * u64::from(height) * 4)
+                        })
+                    })
+                    .unwrap_or((0, 0));
+                let drawn = unsafe { executor.summary_of(&self.device, &self.memory, source) };
+                let (summary, path) = match drawn {
+                    Ok(Some(summary)) => (summary, "target"),
+                    other => {
+                        let failed = other.err().map(|error| format!("{error:#}"));
+                        match unsafe {
+                            executor.summary_uploaded(&self.device, &self.memory, source)
+                        } {
+                            Ok(Some(summary)) => (summary, "upload"),
+                            other => {
+                                static QUIET: std::sync::atomic::AtomicU64 =
+                                    std::sync::atomic::AtomicU64::new(0);
+                                if QUIET.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                                    tracing::warn!(
+                                        resource = format_args!("0x{source:x}"),
+                                        which = line,
+                                        target = ?failed,
+                                        upload = ?other.err().map(|error| format!("{error:#}")),
+                                        "srv-texture: nothing to read back for this resource"
+                                    );
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                };
+                let (shadow_nonblack, shadow_colours, shadow_pixels) =
+                    count_guest(address, bytes, summary.total.saturating_mul(4));
+                let gpu_nonblack = summary.total.saturating_sub(summary.black);
+                tracing::info!(
+                    "{line} resource=0x{source:x} path={path} extent={}x{}                      gpu_nonblack={gpu_nonblack} gpu_colours={} gpu_pixels={}                      shadow_nonblack={shadow_nonblack} shadow_colours={shadow_colours}                      shadow_pixels={shadow_pixels} agree={}",
+                    summary.width,
+                    summary.height,
+                    summary.top.len(),
+                    summary.total,
+                    if (gpu_nonblack == 0) == (shadow_nonblack == 0) {
+                        "yes"
+                    } else {
+                        "no"
+                    }
+                );
+            }
+            // Once per run, per state that drew: its draw count and what its descriptor
+            // set points at, read from the title's own memory. Eight states, most first.
+            if !self.targets_named {
+                let read = crate::bridge::read_guest as fn(u64, &mut [u8]) -> bool;
+                for (key, draws) in executor.drawn_states().into_iter().take(8) {
+                    tracing::info!(
+                        "state-census state=0x{key:x} draws={draws} {}",
+                        executor.state_descriptors(key, &self.tables.resources, &read)
+                    );
+                }
+            }
+            if !self.targets_named {
+                self.targets_named = true;
+                let mut rows: Vec<(u64, u64, u32, u32, u64, u64)> = self
+                    .census
+                    .draws_by_resource
+                    .iter()
+                    .filter(|(_, draws)| **draws > 0)
+                    .map(|(resource, draws)| {
+                        let (base, width, height) =
+                            executor.target_shape(*resource).unwrap_or((0, 0, 0));
+                        let (address, bytes) = self
+                            .tables
+                            .resources
+                            .get(resource)
+                            .map(|row| (row.address, row.bytes))
+                            .unwrap_or((base, u64::from(width) * u64::from(height) * 4));
+                        (*resource, *draws, width, height, address, bytes)
+                    })
+                    .collect();
+                rows.sort_by(|left, right| right.1.cmp(&left.1));
+                for (resource, draws, width, height, address, bytes) in rows {
+                    tracing::info!(
+                        "target-census resource=0x{resource:x} draws={draws} extent={width}x{height}                          address=0x{address:x} bytes={bytes}"
+                    );
+                }
+            }
+            // Once per run: every sampled descriptor the state that painted the presented
+            // frame holds, with the image this host made for it and what that image holds.
+            // A fragment stage that paints black paints what it read, and a binding with no
+            // image behind it is the answer before any shader work is worth doing.
+            if !self.sampled_named {
+                let last = current_target.and_then(|(_, _, _, last)| last).or_else(|| {
+                    executor.drawn_states().first().map(|(state, _)| *state)
+                });
+                if let Some(state) = last {
+                    self.sampled_named = true;
+                    let slots = executor.sampled_slots(state);
+                    tracing::info!(
+                        "sampled-set state=0x{state:x} slots={}",
+                        slots.len()
+                    );
+                    for slot in slots.iter().take(8) {
+                        let drawn = unsafe {
+                            executor.summary_uploaded(&self.device, &self.memory, slot.resource)
+                        };
+                        let contents = match drawn {
+                            Ok(Some(summary)) => format!(
+                                "contents={} nonblack={} colours={} top={}",
+                                if summary.total.saturating_sub(summary.black) == 0 {
+                                    "zero"
+                                } else {
+                                    "varies"
+                                },
+                                summary.total.saturating_sub(summary.black),
+                                summary.top.len(),
+                                summary
+                                    .top
+                                    .first()
+                                    .map(|(rgba, count)| format!(
+                                        "#{:02x}{:02x}{:02x}{:02x}:{count}",
+                                        rgba[0], rgba[1], rgba[2], rgba[3]
+                                    ))
+                                    .unwrap_or_else(|| "none".to_owned())
+                            ),
+                            Ok(None) => "contents=no-image".to_owned(),
+                            Err(error) => format!("contents=unread({error:#})"),
+                        };
+                        let (format, extent) = match slot.shape {
+                            Some((format, extent)) => (
+                                format!("{format:?}"),
+                                format!("{}x{}", extent.width, extent.height),
+                            ),
+                            None => ("none".to_owned(), "none".to_owned()),
+                        };
+                        tracing::info!(
+                            "sampled-set state=0x{state:x} set={} binding={} resource=0x{:x} type={:?} image={} format={format} extent={extent} {contents}",
+                            slot.set,
+                            slot.binding,
+                            slot.resource,
+                            slot.kind,
+                            if slot.image { "yes" } else { "no" }
+                        );
+                    }
+                }
+            }
+            self.world_checked = Some(now);
+        }
+        if let Some(executor) = self.executor.as_ref() {
+            executor.report_draw_order();
+        }
+        // Once a second while the frame is black: what the presented target holds at the
+        // end of a frame, and the colour the last clear asked for. A target that ends the
+        // frame holding the clear's own colour is a frame whose draws painted nothing over
+        // it; one that ends black over a clear of another colour had its content drawn.
+        if let Some(executor) = self.executor.as_mut()
+            && self
+                .frame_shown
+                .is_none_or(|last| now.duration_since(last).as_secs() >= 1)
+        {
+            // The image the judge reads is the one the display samples, not the
+            // one the present named: for two days every colour number here was a
+            // count of a target the screen never showed (`display=… not-target`).
+            // The display's view resolves to the resource the title made for it,
+            // and when it resolves the judge reads that; `presented` is kept and
+            // printed beside it, so "same image" is a fact on the line.
+            let display_resource = self
+                .title_view
+                .and_then(|view| executor.resource_of_view(view));
+            let judged = display_resource.unwrap_or(presented);
+            let shown = judged;
+            if shown != 0 {
+                self.frame_shown = Some(now);
+                let asked = executor.touch(shown).map(|touch| {
+                    format!(
+                        "#{:02x}{:02x}{:02x}{:02x}",
+                        (touch.colour[0].clamp(0.0, 1.0) * 255.0) as u8,
+                        (touch.colour[1].clamp(0.0, 1.0) * 255.0) as u8,
+                        (touch.colour[2].clamp(0.0, 1.0) * 255.0) as u8,
+                        (touch.colour[3].clamp(0.0, 1.0) * 255.0) as u8
+                    )
+                });
+                // Which resource the display's view belongs to, and whether it is the target
+                // the draws wrote: an alias needs no copy, a foreign image needs one, and the
+                // two have very different next steps.
+                if let Some(view) = self.title_view {
+                    let owner = executor.resource_of_view(view);
+                    static RESOLVED: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    if RESOLVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 60 == 0 {
+                        tracing::warn!(
+                            "display-resolve view=0x{} resource={} presented=0x{presented:x} held_for_presented={} target=0x{shown:x} alias={} path={}",
+                            vk::Handle::as_raw(view),
+                            owner
+                                .map(|resource| format!("0x{resource:x}"))
+                                .unwrap_or_else(|| "none".to_owned()),
+                            if executor.image_for(presented).is_some() { "yes" } else { "no" },
+                            if owner == Some(shown) { "yes" } else { "no" },
+                            match owner {
+                                Some(resource) if resource == shown => "alias",
+                                Some(_) => "alias-of-another-target",
+                                None => "copy",
+                            }
+                        );
+                    }
+                }
+                let watched = std::env::var("VICTORY_PRESENT_DRAW").ok().as_deref() == Some("1");
+                if watched {
+                    executor.watch_present(self.title_view.and_then(|view| executor.resource_of_view(view)));
+                }
+                let ring = executor.frame_ops(shown);
+                if !ring.is_empty() {
+                    tracing::info!(
+                        "frame-ops target=0x{shown:x} [{}]",
+                        ring.join(", ")
+                    );
+                }
+                match unsafe { executor.summary_of(&self.device, &self.memory, shown) } {
+                    Ok(Some(summary)) => tracing::info!(
+                        white_rec = white_recorded,
+                        white_iss = white_issued,
+                        other_rec = other_recorded,
+                        other_iss = other_issued,
+                        // The identity pair, per frame: the resource the display's
+                        // view samples, the resource the present named, and the one
+                        // whose pixels this line counts. A present that names one
+                        // image while the display samples another is a frame that is
+                        // black with every draw issued, and no count could say so.
+                        display_view = format_args!(
+                            "0x{}",
+                            self.title_view.map(vk::Handle::as_raw).unwrap_or(0)
+                        ),
+                        display_resource = format_args!(
+                            "0x{:x}",
+                            display_resource.unwrap_or(0)
+                        ),
+                        presented = format_args!("0x{presented:x}"),
+                        judged_is_display = if display_resource == Some(shown) { "yes" } else { "no" },
+                        display_is_presented = if display_resource == Some(presented) { "yes" } else { "no" },
+                        // The bound resource beside the presented one, and whether they
+                        // differ, per frame: the shape that produces a transparent display
+                        // from issued draws.
+                        bound = format_args!("0x{bound_resource:x}"),
+                        bound_differs = if bound_differs { "yes" } else { "no" },
+                        bound_differs_total = self.census.bound_differs,
+                        // What the replay put pixels into this batch, and whether
+                        // that includes the image the display samples.
+                        replay_targets = %executor
+                            .batch_draw_targets()
+                            .iter()
+                            .map(|(at, draws)| format!("0x{at:x}x{draws}"))
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        replay_into_display = if display_resource
+                            .is_some_and(|wanted| executor.batch_draw_targets().iter().any(|(at, _)| *at == wanted))
+                        {
+                            "yes"
+                        } else {
+                            "no"
+                        },
+                        judged_layout = executor.target_layout(shown).unwrap_or("not-held"),
+                        // The ordering, both halves: the flush carries every target
+                        // it filled to `shader-read` and then waits for the fence
+                        // before the present samples it, so a missing image is not
+                        // a race. Both are measured, neither is assumed.
+                        transitions = executor.targets_transitioned(),
+                        submit_waits = if executor.submit_waits_for_fence() { "yes" } else { "no" },
+                        "frame-contents target=0x{shown:x} display={} extent={}x{} nonblack={} colours={} top={} clear_asked={} cleared={} covered={}",
+                        {
+                            // The display draws the view the title handed this host, so the
+                            // line names that view and says whether it is the presented
+                            // target's own image: a black capture under a painted target is
+                            // then either another object or another moment, and no longer a
+                            // guess between them.
+                            let shown_view = self.title_view.map(vk::Handle::as_raw);
+                            let target_view = executor.image_for(shown).map(vk::Handle::as_raw);
+                            let sources = executor
+                                .composite_sources()
+                                .values()
+                                .copied()
+                                .take(2)
+                                .map(|source| format!("0x{source:x}"))
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            match (shown_view, target_view) {
+                                (Some(view), Some(target)) => format!(
+                                    "0x{view:x}{} (samples={sources})",
+                                    if view == target { " is-target" } else { " not-target" }
+                                ),
+                                (Some(view), None) => format!("0x{view:x} (samples={sources})"),
+                                (None, _) => format!("none (samples={sources})"),
+                            }
+                        },
+                        summary.width,
+                        summary.height,
+                        summary.total.saturating_sub(summary.black),
+                        summary.top.len(),
+                        summary
+                            .top
+                            .first()
+                            .map(|(rgba, count)| format!(
+                                "#{:02x}{:02x}{:02x}{:02x}:{count}",
+                                rgba[0], rgba[1], rgba[2], rgba[3]
+                            ))
+                            .unwrap_or_else(|| "none".to_owned()),
+                        asked.unwrap_or_else(|| "none".to_owned()),
+                        executor
+                            .last_clear(shown)
+                            .map(|colour| format!(
+                                "0x{:02x}{:02x}{:02x}{:02x}",
+                                (colour[0].clamp(0.0, 1.0) * 255.0) as u8,
+                                (colour[1].clamp(0.0, 1.0) * 255.0) as u8,
+                                (colour[2].clamp(0.0, 1.0) * 255.0) as u8,
+                                (colour[3].clamp(0.0, 1.0) * 255.0) as u8
+                            ))
+                            .unwrap_or_else(|| "none".to_owned()),
+                        if watched {
+                            // The pixel the image holds most often, taken from the image
+                            // itself: the requested clear colour does not survive the float
+                            // round trip, and a one-step difference read as a full frame.
+                            let baseline = summary
+                                .top
+                                .first()
+                                .map(|(rgba, _)| *rgba)
+                                .unwrap_or([0, 0, 0, 255]);
+                            // Two counts, because they answer different questions: `covered`
+                            // against the image's own most frequent word (a uniform frame reads
+                            // zero whatever painted it), and `differing` against the frame's
+                            // clear, which is non-zero exactly when something painted.
+                            let differing = executor
+                                .last_clear(shown)
+                                .map(|colour| {
+                                    victory_gpu::vulkan::frame::Executor::pixels_differing(
+                                        &summary.pixels,
+                                        colour,
+                                    )
+                                })
+                                .unwrap_or(0);
+                            format!(
+                                "{} of {} differing={differing}",
+                                victory_gpu::vulkan::frame::Executor::covered(&summary.pixels, baseline),
+                                summary.total
+                            )
+                        } else {
+                            "off".to_owned()
+                        }
+                    ),
+                    Ok(None) => {}
+                    Err(error) => tracing::warn!(
+                        target = format_args!("0x{shown:x}"),
+                        error = format_args!("{error:#}"),
+                        "frame-contents: the readback did not run"
+                    ),
+                }
+            }
+        }
+        // The order of the last three draws into each painting target of this batch: a
+        // fullscreen quad that comes last every frame is an overlay, not a world.
+        if let Some(executor) = self.executor.as_ref() {
+            let mut painter: Vec<u64> = executor
+                .draws_by_target()
+                .iter()
+                .filter(|(_, draws)| **draws > 0)
+                .map(|(resource, _)| *resource)
+                .collect();
+            painter.sort_by_key(|resource| std::cmp::Reverse(
+                executor.draws_by_target().get(resource).copied().unwrap_or(0)
+            ));
+            for resource in painter.into_iter().take(2) {
+                let last: Vec<String> = executor
+                    .recent_states(resource)
+                    .into_iter()
+                    .map(|state| match executor.state_callsite(state) {
+                        Some((door, rva)) => format!("0x{state:x}@0x{rva:x} door{door}"),
+                        None => format!("0x{state:x}@unrecorded"),
+                    })
+                    .collect();
+                tracing::info!(
+                    resource = format_args!("0x{resource:x}"),
+                    draws = executor.draws_by_target().get(&resource).copied().unwrap_or(0),
+                    last = %last.join(" "),
+                    "paint-order: the last three draws into this target"
+                );
+            }
+        }
+        if let Some(executor) = self.executor.as_ref() {
+            let shown = if presented != 0 {
+                presented
+            } else {
+                current_target.map(|(resource, ..)| resource).unwrap_or(0)
+            };
+            if shown != 0
+                && let Some(touch) = executor.touch(shown)
+            {
+                tracing::info!(
+                    resource = format_args!("0x{shown:x}"),
+                    at_list = touch.at_list,
+                    of_lists = touch.of_lists,
+                    branch = touch.branch,
+                    bits = %format!(
+                        "0x{:08x},0x{:08x},0x{:08x},0x{:08x}",
+                        touch.colour[0].to_bits(),
+                        touch.colour[1].to_bits(),
+                        touch.colour[2].to_bits(),
+                        touch.colour[3].to_bits()
+                    ),
+                    deferred = if touch.deferred { "yes" } else { "no" },
+                    draws_in_list = touch.draws_in_list,
+                    draws_before = touch.draws_before,
+                    "present clear"
+                );
+                if touch.branch == "none" && touch.draws_in_list == 0 {
+                    tracing::info!(
+                        resource = format_args!("0x{shown:x}"),
+                        at_list = touch.at_list,
+                        of_lists = touch.of_lists,
+                        commands = touch.commands,
+                        refused = touch.refused,
+                        "touch-no-draw"
+                    );
+                }
+            }
+        }
+        let display_mode = if stale {
+            "fallback"
+        } else if named.is_some() {
+            "sample"
+        } else {
+            "none"
+        };
+        let held_clear = current_target.is_some_and(|(resource, ..)| {
+            self.executor
+                .as_ref()
+                .is_some_and(|executor| executor.clear_held(resource))
+        });
+        let last_state_site = current_target
+            .and_then(|(_, _, _, last)| last)
+            .map(|state| {
+                let callsite = self
+                    .executor
+                    .as_ref()
+                    .and_then(|executor| executor.state_callsite(state));
+                let constructed = self
+                    .executor
+                    .as_ref()
+                    .is_some_and(|executor| executor.state_constructed(state));
+                match callsite {
+                    Some((door, rva)) => format!("0x{rva:x} door{door} constructed={constructed}"),
+                    None => format!("unrecorded constructed={constructed}"),
+                }
+            })
+            .unwrap_or_else(|| "none".to_owned());
+        if let (true, Some((resource, painted_draws, tail, last_state))) = (stale, current_target) {
+            self.census.shown_stale += 1;
+            static SWAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seen = SWAPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if seen < 8 || seen % 300 == 0 {
+                tracing::warn!(
+                    present = format_args!("0x{presented:x}"),
+                    target = format_args!("0x{resource:x}"),
+                    stale = 1,
+                    draws = painted_draws,
+                    tail = tail.as_str(),
+                    held_clear = if held_clear { "deferred" } else { "none" },
+                    display_mode,
+                    display_pick = picked,
+                    last_state = format_args!("0x{:x}", last_state.unwrap_or(0)),
+                    last_state_site = %last_state_site,
+                    "present target: the present named one target and the last batch bound another; the window shows the presented one"
+                );
+            }
+        } else if let Some((resource, painted_draws, tail, last_state)) = current_target {
+            static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seen = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if seen % 60 == 0 {
+                tracing::info!(
+                    present = format_args!("0x{presented:x}"),
+                    target = format_args!("0x{resource:x}"),
+                    display_pick = picked,
+                    stale = 0,
+                    draws = painted_draws,
+                    tail = tail.as_str(),
+                    held_clear = if held_clear { "deferred" } else { "none" },
+                    display_mode,
+                    last_state = format_args!("0x{:x}", last_state.unwrap_or(0)),
+                    last_state_site = %last_state_site,
+                    "present target"
+                );
+            }
+        }
+        // What the window is actually given: the current target's image, the image the present named, or the last target
+        // this host drew into. They look identical on screen and mean opposite things.
+        if stale {
+            self.census.shown_fallback += 1;
+        } else if named.is_some() {
             self.census.shown_presented += 1;
         } else if target.is_some() {
             self.census.shown_fallback += 1;
         } else {
             self.census.shown_none += 1;
+            if presented == 0 {
+                self.census.shown_nopresent += 1;
+            } else {
+                self.census.shown_noimage += 1;
+            }
         }
         if let Some(view) = named.or(target)
             && self.title_view != Some(view)
@@ -1634,6 +2953,33 @@ impl Renderer {
                         .expect("just made")
                         .target_summary(&self.device, &self.memory)
                 };
+                // The top four colours of the target, for the first eight samples of each: a frame that is one colour
+                // is either a clear nobody drew over or a shader writing a constant, and the counts say which.
+                if let Ok(Some(summary)) = &summary {
+                    let resource = summary.resource;
+                    let colours = summary
+                        .top
+                        .iter()
+                        .map(|(colour, count)| format!("#{:02x}{:02x}{:02x}{:02x}:{count}", colour[0], colour[1], colour[2], colour[3]))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    static SAID: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+                    let mut seen = SAID.lock().expect("the colour-census lock");
+                    let sample = seen.iter().filter(|target| **target == resource).count();
+                    if sample < 8 {
+                        seen.push(resource);
+                        drop(seen);
+                        tracing::info!(
+                            target = format_args!("0x{resource:x}"),
+                            sample = sample + 1,
+                            colours = summary.top.len(),
+                            top = %colours,
+                            black = summary.black,
+                            total = summary.total,
+                            "target-colours: the top four colours of this target"
+                        );
+                    }
+                }
                 match summary {
                     // The question nobody had asked: does the title ever present something that
                     // is not its own clear? `black == total` is exactly uniform, so anything
@@ -1690,6 +3036,10 @@ impl Renderer {
     fn refresh_tables(&mut self) {
         let mut took = 0usize;
         for (handle, state) in crate::bridge::take_pipelines() {
+            // The description of every state, kept where the executor can read one by handle:
+            // a compute state reaches this host through the pipeline record and is not a
+            // committed resource, so the resource table can never find it.
+            victory_gpu::vulkan::frame::note_state_bytes(handle, &state.bytes);
             self.tables.pipelines.insert(handle, state);
             took += 1;
         }
@@ -2056,6 +3406,7 @@ impl Renderer {
                 [0, 3, 1, 0, 0, 0],
             ],
             from: vec![0; 5],
+            present: 0,
         };
 
         let mut resources = std::collections::HashMap::new();
@@ -2077,18 +3428,15 @@ impl Renderer {
             vulkan::frame::PipelineState {
                 bytes: state.clone(),
                 kind: vulkan::frame::PipelineKind::Description,
+                layout: Vec::new(),
             },
         );
-        let translate = |bytes: &[u8]| -> Result<(Vec<u32>, String)> {
+        let translate = |bytes: &[u8]| -> Result<(Vec<u32>, String, bool)> {
             // The title's containers carry console machine code and no bitcode,
             // so a program the bake already translated is the only way this state
             // draws with its own shader; a miss falls through to DXIL and then to
             // the stand-in, which is what an unbaked host does.
-            if let Some(baked) = crate::baked::lookup(bytes) {
-                return Ok(baked);
-            }
-            let translation = victory_dxil::translate(bytes)?;
-            Ok((translation.words, translation.entry))
+            translate_console_or_dxil(bytes)
         };
         let stand_in = |vertex: bool, colour: [f32; 3]| -> Result<(Vec<u32>, String)> {
             let stage = if vertex {
@@ -2099,12 +3447,15 @@ impl Renderer {
             victory_dxil::stand_in(stage, colour).map(|made| (made.words, made.entry))
         };
         if self.executor.is_none() {
+            vulkan::frame::set_srv_format_lookup(crate::bridge::srv_format_raw);
             self.executor = Some(unsafe {
                 vulkan::frame::Executor::new(&self.device, self.queue, self.queue_family)?
             });
         }
         let executor = self.executor.as_mut().expect("just made");
-        let identify = |block: &[u8]| crate::baked::identity(block);
+        let identify = |block: &[u8]| {
+            crate::baked::identity(block).map(|(stage, words, entry)| (program_stage(stage), words, entry))
+        };
         let read = |at: u64, out: &mut [u8]| crate::bridge::read_guest(at, out);
         let report = unsafe {
             executor.run(
@@ -2117,6 +3468,7 @@ impl Renderer {
                 &stand_in,
                 &identify,
                 &read,
+                &|handle| crate::bridge::resource_site(handle),
             )
         };
         let report = report?;
@@ -2277,6 +3629,7 @@ impl Renderer {
             PipelineState {
                 bytes: state.clone(),
                 kind: PipelineKind::Description,
+                layout: Vec::new(),
             },
         );
         for (at, bytes) in copies.drain(..).enumerate() {
@@ -2285,6 +3638,7 @@ impl Renderer {
                 PipelineState {
                     bytes,
                     kind: PipelineKind::Description,
+                    layout: Vec::new(),
                 },
             );
         }
@@ -2308,7 +3662,7 @@ impl Renderer {
             }
         };
         let make_translate = |mode: u8| {
-            move |bytes: &[u8]| -> Result<(Vec<u32>, String)> {
+            move |bytes: &[u8]| -> Result<(Vec<u32>, String, bool)> {
                 // A fragment program with no inputs links against whatever the
                 // vertex stage exports. The crate's triangle pixel shader
                 // declares an input at location 1, which the title's vertex
@@ -2317,26 +3671,24 @@ impl Renderer {
                 // so the interface has to be empty.
                 if bytes.as_ptr() == pixel.as_ptr() && bytes.len() == pixel.len() {
                     let made = victory_dxil::stand_in(victory_dxil::Stage::Pixel, pixel_colour(mode))?;
-                    return Ok((made.words, made.entry));
+                    return Ok((made.words, made.entry, false));
                 }
                 if mode == 1 {
                     let made =
                         victory_dxil::stand_in(victory_dxil::Stage::Vertex, [0.1, 0.6, 0.95])?;
-                    return Ok((made.words, made.entry));
+                    return Ok((made.words, made.entry, false));
                 }
                 if mode == 2 {
                     let made = victory_dxil::window_probe([0.98, 0.95, 0.9])?;
-                    return Ok((made.words, made.entry));
+                    return Ok((made.words, made.entry, false));
                 }
-                if let Some(baked) = crate::baked::lookup(bytes) {
-                    return Ok(baked);
-                }
-                let translation = victory_dxil::translate(bytes)?;
-                Ok((translation.words, translation.entry))
+                translate_console_or_dxil(bytes)
             }
         };
 
-        let identify = |block: &[u8]| crate::baked::identity(block);
+        let identify = |block: &[u8]| {
+            crate::baked::identity(block).map(|(stage, words, entry)| (program_stage(stage), words, entry))
+        };
         let read = |at: u64, out: &mut [u8]| crate::bridge::read_guest(at, out);
         let mut target_view = None;
         // The same two programs twice, in alternating order: if an attempt's
@@ -2362,6 +3714,7 @@ impl Renderer {
                     [0, 3, 1, 0, 0, 0],
                 ],
                 from: vec![0; 5],
+                present: 0,
             };
             let drawn = {
                 let executor = self.executor.as_mut().expect("just made");
@@ -2377,6 +3730,7 @@ impl Renderer {
                         &stand_in,
                         &identify,
                         &read,
+                        &|handle| crate::bridge::resource_site(handle),
                     )
                 };
                 match report {
@@ -2624,6 +3978,44 @@ impl Renderer {
                         error = format_args!("{error:#}"),
                         "cannot read the surface back"
                     ),
+                }
+            }
+            if self.frames % 60 == 0
+                && let Some(executor) = self.executor.as_mut()
+            {
+                // `VICTORY_RT_CHECK=<resource hex>`: what this frame's target image
+                // holds against what title memory holds at the same resource, one
+                // line, once a second at most, and nothing when the switch is unset.
+                let read = crate::bridge::read_guest as fn(u64, &mut [u8]) -> bool;
+                let write = |at: u64, bytes: &[u8]| crate::bridge::write_guest_reason(at, bytes);
+                // `VICTORY_RT_CHECK=all`: the run's own census, not a batch's leftovers.
+                let all = std::env::var("VICTORY_RT_CHECK")
+                    .is_ok_and(|asked| asked.trim().eq_ignore_ascii_case("all"));
+                let mut census: Vec<(u64, u64)> = Vec::new();
+                if all {
+                    census = self
+                        .census
+                        .draws_by_resource
+                        .iter()
+                        .filter(|(_, draws)| **draws > 0)
+                        .map(|(resource, draws)| (*resource, *draws))
+                        .collect();
+                    census.sort_by(|left, right| right.1.cmp(&left.1));
+                    census.truncate(8);
+                }
+                let checked = if all {
+                    unsafe {
+                        executor.rt_check_all(&self.device, &self.memory, &read, &write, &census)
+                    }
+                } else {
+                    unsafe { executor.rt_check(&self.device, &self.memory, &read, &write) }
+                };
+                if let Err(error) = checked {
+                    static SAID: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                        tracing::warn!(error = format_args!("{error:#}"), "rt-check did not read");
+                    }
                 }
             }
         }
@@ -2970,6 +4362,12 @@ impl Renderer {
         // draws they recorded, the draws this host issued, and one counter for
         // every guard that stopped a draw. The per-frame line above samples one
         // frame in sixty; these close against `got`.
+        let uav = victory_gpu::vulkan::frame::uav_census();
+        let writers = victory_gpu::vulkan::frame::writer_census();
+        victory_gpu::vulkan::frame::report_writer_pages();
+        victory_gpu::vulkan::frame::report_heap_pages();
+        victory_gpu::vulkan::frame::report_console_pages();
+        victory_gpu::vulkan::frame::dump_console_pages(&|at, out| crate::bridge::read_guest(at, out));
         tracing::info!(
             lists = self.census.lists,
             empty = self.census.lists_empty,
@@ -2979,10 +4377,32 @@ impl Renderer {
             commands = self.census.commands,
             recorded = self.census.draws_recorded,
             issued = self.census.draws_issued,
+            // The frame's two draws told apart by their own data: the vertex-fed
+            // draw whose first vertex carries 0xFFFFFFFF, and everything else. A
+            // frame with tens of thousands of issued draws and no white half is a
+            // contradiction the two lines above it cannot see.
+            bound_differs = self.census.bound_differs,
+            white = %self.census.white.text(),
+            other = %self.census.other.text(),
             no_state = self.census.no_state,
             no_pipeline = self.census.no_pipeline,
+            // A replaced refusal is never again a healthy zero: the states standing in for a refused program, and the
+            // draws they painted, print beside `no_pipeline=`.
+            stand_in_states = victory_gpu::vulkan::frame::stand_in_census().0,
+            stand_in_draws = victory_gpu::vulkan::frame::stand_in_census().1,
+            writers_measured = writers.0,
+            writers_in_range = writers.1,
+            writers_in_range_bytes = writers.2,
+            writers_in_range_replayed = writers.3,
+            writers_in_range_first = format_args!("0x{:x}", writers.4),
+            states_with_uav = uav.0,
+            draws_with_uav = uav.1,
+            uav_unreadable = uav.2,
             no_target = self.census.no_target,
             zero = self.census.zero_count,
+            // A draw skipped because a vertex buffer would not upload: counted apart from `zero` so a list that ran
+            // and a draw that could not are never the same number.
+            upload_failed = self.census.upload_failed,
             cleared = self.census.cleared_by_host,
             title_clears = self.census.cleared_by_title,
             target_snapshot = self.census.targets_snapshotted,
@@ -3000,6 +4420,32 @@ impl Renderer {
             failed = %self.census.failed_text(),
             cmd_shape = format_args!("{:?}", self.census.by_commands),
             slots = %self.census.slots_text(),
+            // The three slots that write the console's user data, counted for the whole run and for
+            // every list: "the title writes them and we lose them" and "the title writes them nowhere"
+            // are different findings, and only this number separates them without a cap.
+            painter_indices = format_args!(
+                "reads:{} index1:{} index2:{}",
+                victory_gpu::vulkan::frame::painter_index_counts().0,
+                victory_gpu::vulkan::frame::painter_index_counts().1,
+                victory_gpu::vulkan::frame::painter_index_counts().2
+            ),
+            window_indices = format_args!(
+                "computed:{} distinct:{}",
+                victory_gpu::vulkan::frame::window_srv_indices().0,
+                victory_gpu::vulkan::frame::window_srv_indices().1
+            ),
+            root_write_slots = format_args!(
+                "38:{} 40:{} 42:{}",
+                self.census.slots.get(&38).map(|(count, _)| *count).unwrap_or(0),
+                self.census.slots.get(&40).map(|(count, _)| *count).unwrap_or(0),
+                self.census.slots.get(&42).map(|(count, _)| *count).unwrap_or(0),
+            ),
+            // What the title was doing when it stopped: the last method it called, the highest method index it ever
+            // reached, and where in the run each last moved.
+            title_last_slot = self.census.last_slot,
+            title_last_at_lists = self.census.last_slot_at_lists,
+            title_highest_slot = self.census.highest_slot,
+            title_highest_at_lists = self.census.highest_slot_at_lists,
             draw_shape = format_args!("{:?}", self.census.by_draws),
             presented_ends = format_args!(
                 "draw:{} clear:{} absent:{}",
@@ -3008,6 +4454,8 @@ impl Renderer {
                 self.census.presented_absent
             ),
             presented_draws = self.census.presented_draws,
+            deferred_clears = self.census.deferred_clears,
+            batches_cut = self.census.batches_cut,
             // The walk's own account: how many distinct regions the console's
             // window has stood in this run, and how many hops it took. One
             // region means the title reads a single window and the copy is
@@ -3023,12 +4471,25 @@ impl Renderer {
             table_edition = if victory_gpu::device::newer() { "marked" } else { "unmarked" },
             slot71 = if victory_gpu::device::newer() { "write32" } else { "wait_value" },
             slot72 = if victory_gpu::device::newer() { "write64" } else { "wait_value64" },
+            // The console's own writes, recorded and never performed: non-zero beside every candidate page reading
+            // zero is the fault named, not inferred.
+            write_drops = victory_gpu::vulkan::frame::writes_dropped(),
+            write_replayed = victory_gpu::vulkan::frame::writes_replayed(),
+            // The pages those writes landed on: the walk takes them as table candidates, and a page count of 0
+            // beside a non-zero replay count would be the registry failing rather than the console writing nowhere.
+            console_pages = victory_gpu::vulkan::frame::console_pages(),
+            console_writes = victory_gpu::vulkan::frame::console_writes(),
             shown = format_args!(
-                "presented:{} fallback:{} none:{}",
-                self.census.shown_presented, self.census.shown_fallback, self.census.shown_none
+                "presented:{} fallback:{} none:{} nopresent:{} noimage:{} stale:{}",
+                self.census.shown_presented, self.census.shown_fallback, self.census.shown_none,
+                self.census.shown_nopresent, self.census.shown_noimage, self.census.shown_stale
             ),
             "the draw census"
         );
+        if let Some(executor) = self.executor.as_ref() {
+            executor.report_draw_shapes();
+            executor.report_stand_ins();
+        }
         self.last_report = now;
     }
 
@@ -3293,13 +4754,23 @@ unsafe fn create_device(
     // Some drivers fill only the core-1.2 form and leave the extension struct's
     // field false, so both are asked and either is believed.
     let mut core = vk::PhysicalDeviceVulkan12Features::default();
-    let mut queried = vk::PhysicalDeviceFeatures2::default();
-    {
-        let mut chain = queried.push_next(&mut query);
-        chain = chain.push_next(&mut addresses);
-        let _ = chain.push_next(&mut core);
+    // One chain per struct. `VkPhysicalDeviceBufferDeviceAddressFeatures` is the
+    // promoted form of a Vulkan 1.2 feature, and a chain holding both it and
+    // `VkPhysicalDeviceVulkan12Features` is invalid usage that this driver answers by
+    // filling neither - which read as "the extension is advertised and the feature is
+    // absent" on a device that has it. Asked separately, either answer is believed.
+    unsafe {
+        let mut queried = vk::PhysicalDeviceFeatures2::default().push_next(&mut query);
+        instance.get_physical_device_features2(physical, &mut queried);
     }
-    unsafe { instance.get_physical_device_features2(physical, &mut queried) };
+    unsafe {
+        let mut queried = vk::PhysicalDeviceFeatures2::default().push_next(&mut addresses);
+        instance.get_physical_device_features2(physical, &mut queried);
+    }
+    unsafe {
+        let mut queried = vk::PhysicalDeviceFeatures2::default().push_next(&mut core);
+        instance.get_physical_device_features2(physical, &mut queried);
+    }
     let supported = unsafe { instance.enumerate_device_extension_properties(physical) }
         .unwrap_or_default();
     let has_addresses_extension = supported.iter().any(|extension| {
@@ -3423,10 +4894,6 @@ unsafe fn create_device(
         extension_struct = indexing.runtime_descriptor_array == vk::TRUE,
         core_1_2_struct = core.runtime_descriptor_array == vk::TRUE,
         extension = has_indexing_extension,
-        // Beside "reported": whether the extension name actually went into the device's
-        // creation info, which is the difference between a feature the driver could offer
-        // and one the device was created able to use.
-        extension_enabled = has_indexing_extension,
         sampled_image_array_non_uniform = indexing.shader_sampled_image_array_non_uniform_indexing
             == vk::TRUE,
         partially_bound = indexing.descriptor_binding_partially_bound == vk::TRUE,
@@ -3443,10 +4910,15 @@ unsafe fn create_device(
         tracing::warn!("the device has no shader draw parameters: DXIL cannot be translated");
     }
     if !features.buffer_device_address {
+        // Not a verdict on any module: nothing this host stages declares physical
+        // storage buffers, and the construction line prints `physical_storage` for the
+        // module itself. A device that does not offer the feature is one where a module
+        // that did declare it would fail creation with no hint which feature was missing.
         tracing::warn!(
             offered,
             extension = has_addresses_extension,
-            "the device has no physical storage buffers: baked console shaders cannot build"
+            "the device does not offer buffer device address; a module that reached memory through \
+             physical storage buffers would not build"
         );
     }
 
@@ -3485,14 +4957,79 @@ unsafe fn create_device(
         .uniform_and_storage_buffer16_bit_access(
             storage16.uniform_and_storage_buffer16_bit_access == vk::TRUE,
         );
+    // Every descriptor-indexing bit the device offers, not the three the layout happens to need
+    // today: a feature a module requires and the device was never asked for is refused with
+    // "unknown error" and no hint which one, and support is not enablement. The line below prints
+    // the two lists side by side so a refusal can be read against them instead of guessed at.
+    let on = |flag: vk::Bool32| flag == vk::TRUE;
+    // The three bits the layout needs today. Everything else the device offers is left unasked
+    // for, and the line below prints that difference rather than hiding it: an offered feature
+    // the port never enables is the one a module can require and be refused for.
     let mut enable_indexing = vk::PhysicalDeviceDescriptorIndexingFeatures::default()
-        .descriptor_binding_partially_bound(indexing.descriptor_binding_partially_bound == vk::TRUE)
-        .runtime_descriptor_array(indexing.runtime_descriptor_array == vk::TRUE)
-        .shader_sampled_image_array_non_uniform_indexing(
-            indexing.shader_sampled_image_array_non_uniform_indexing == vk::TRUE,
+        .descriptor_binding_partially_bound(on(indexing.descriptor_binding_partially_bound))
+        .runtime_descriptor_array(on(indexing.runtime_descriptor_array))
+        .shader_sampled_image_array_non_uniform_indexing(on(
+            indexing.shader_sampled_image_array_non_uniform_indexing,
+        ));
+    {
+        // Supported beside enabled, field by field. `missing` is the answer to "a module needs it
+        // and the port never asked": it is empty when this port enables everything offered.
+        let pairs: [(&str, bool, bool); 20] = [
+            ("input_attachment_array_dynamic", on(indexing.shader_input_attachment_array_dynamic_indexing), on(enable_indexing.shader_input_attachment_array_dynamic_indexing)),
+            ("uniform_texel_array_dynamic", on(indexing.shader_uniform_texel_buffer_array_dynamic_indexing), on(enable_indexing.shader_uniform_texel_buffer_array_dynamic_indexing)),
+            ("storage_texel_array_dynamic", on(indexing.shader_storage_texel_buffer_array_dynamic_indexing), on(enable_indexing.shader_storage_texel_buffer_array_dynamic_indexing)),
+            ("uniform_buffer_array_non_uniform", on(indexing.shader_uniform_buffer_array_non_uniform_indexing), on(enable_indexing.shader_uniform_buffer_array_non_uniform_indexing)),
+            ("sampled_image_array_non_uniform", on(indexing.shader_sampled_image_array_non_uniform_indexing), on(enable_indexing.shader_sampled_image_array_non_uniform_indexing)),
+            ("storage_buffer_array_non_uniform", on(indexing.shader_storage_buffer_array_non_uniform_indexing), on(enable_indexing.shader_storage_buffer_array_non_uniform_indexing)),
+            ("storage_image_array_non_uniform", on(indexing.shader_storage_image_array_non_uniform_indexing), on(enable_indexing.shader_storage_image_array_non_uniform_indexing)),
+            ("input_attachment_array_non_uniform", on(indexing.shader_input_attachment_array_non_uniform_indexing), on(enable_indexing.shader_input_attachment_array_non_uniform_indexing)),
+            ("uniform_texel_array_non_uniform", on(indexing.shader_uniform_texel_buffer_array_non_uniform_indexing), on(enable_indexing.shader_uniform_texel_buffer_array_non_uniform_indexing)),
+            ("storage_texel_array_non_uniform", on(indexing.shader_storage_texel_buffer_array_non_uniform_indexing), on(enable_indexing.shader_storage_texel_buffer_array_non_uniform_indexing)),
+            ("variable_descriptor_count", on(indexing.descriptor_binding_variable_descriptor_count), on(enable_indexing.descriptor_binding_variable_descriptor_count)),
+            ("partially_bound", on(indexing.descriptor_binding_partially_bound), on(enable_indexing.descriptor_binding_partially_bound)),
+            ("runtime_descriptor_array", on(indexing.runtime_descriptor_array), on(enable_indexing.runtime_descriptor_array)),
+            ("sampled_image_update_after_bind", on(indexing.descriptor_binding_sampled_image_update_after_bind), on(enable_indexing.descriptor_binding_sampled_image_update_after_bind)),
+            ("uniform_buffer_update_after_bind", on(indexing.descriptor_binding_uniform_buffer_update_after_bind), on(enable_indexing.descriptor_binding_uniform_buffer_update_after_bind)),
+            ("storage_buffer_update_after_bind", on(indexing.descriptor_binding_storage_buffer_update_after_bind), on(enable_indexing.descriptor_binding_storage_buffer_update_after_bind)),
+            ("storage_image_update_after_bind", on(indexing.descriptor_binding_storage_image_update_after_bind), on(enable_indexing.descriptor_binding_storage_image_update_after_bind)),
+            ("uniform_texel_update_after_bind", on(indexing.descriptor_binding_uniform_texel_buffer_update_after_bind), on(enable_indexing.descriptor_binding_uniform_texel_buffer_update_after_bind)),
+            ("storage_texel_update_after_bind", on(indexing.descriptor_binding_storage_texel_buffer_update_after_bind), on(enable_indexing.descriptor_binding_storage_texel_buffer_update_after_bind)),
+            ("update_unused_while_pending", on(indexing.descriptor_binding_update_unused_while_pending), on(enable_indexing.descriptor_binding_update_unused_while_pending)),
+        ];
+        let names = |pick: &dyn Fn(&(&str, bool, bool)) -> bool| -> String {
+            pairs
+                .iter()
+                .filter(|pair| pick(pair))
+                .map(|(name, _, _)| *name)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let supported = names(&|(_, supported, _)| *supported);
+        let enabled = names(&|(_, _, enabled)| *enabled);
+        let missing = names(&|(_, supported, enabled)| *supported && !*enabled);
+        let extra = names(&|(_, supported, enabled)| !*supported && *enabled);
+        tracing::info!(
+            supported = %supported,
+            enabled = %enabled,
+            missing = %missing,
+            extra = %extra,
+            extension_enabled = has_indexing_extension,
+            "descriptor indexing, supported beside enabled: an empty `missing` means this port asks for everything the device offers"
         );
+    }
     if core_features.shader_storage_buffer_array_dynamic_indexing == vk::TRUE {
         enable_core = enable_core.shader_storage_buffer_array_dynamic_indexing(true);
+    }
+    // A storage image written from a shader with no format, and a storage image array indexed
+    // dynamically: both are core features this port never asked for, and a compute module that
+    // declares either is refused at pipeline creation without the driver naming which bit was
+    // missing -- the same shape as a VkResult nobody can read. Asked for when offered, and
+    // printed supported beside enabled, so the window says which it was.
+    if core_features.shader_storage_image_write_without_format == vk::TRUE {
+        enable_core = enable_core.shader_storage_image_write_without_format(true);
+    }
+    if core_features.shader_storage_image_array_dynamic_indexing == vk::TRUE {
+        enable_core = enable_core.shader_storage_image_array_dynamic_indexing(true);
     }
     let mut enabled = vk::PhysicalDeviceFeatures2::default().features(enable_core);
     {
@@ -3518,6 +5055,17 @@ unsafe fn create_device(
     tracing::info!(
         dynamic_indexing,
         runtime_descriptor_array = indexing.runtime_descriptor_array == vk::TRUE,
+        // The two a baked compute module declares, supported beside enabled: a feature the
+        // device offers and the port never asks for is the one a module can require and be
+        // refused for, and the refusal names nothing.
+        storage_image_write_without_format =
+            core_features.shader_storage_image_write_without_format == vk::TRUE,
+        storage_image_write_without_format_enabled = enable_core.shader_storage_image_write_without_format
+            == vk::TRUE,
+        storage_image_array_dynamic_indexing =
+            core_features.shader_storage_image_array_dynamic_indexing == vk::TRUE,
+        storage_image_array_dynamic_indexing_enabled =
+            enable_core.shader_storage_image_array_dynamic_indexing == vk::TRUE,
         int64 = core_features.shader_int64 == vk::TRUE,
         // A baked module that declares `Float64` needs this bit, and a driver that
         // was never asked for it answers a pipeline with "unknown error".
@@ -3577,9 +5125,45 @@ unsafe fn create_device(
         .queue_create_infos(&queues)
         .enabled_extension_names(&extensions)
         .push_next(&mut enabled);
+    // What every stage may do with subgroups, in full: the stage mask and the whole operation
+    // set, decoded rather than left as four booleans. A module that declares a subgroup
+    // capability its stage does not support is invalid usage, and the driver answers it with the
+    // same generic error as everything else -- so the answer the pipeline needs is kept where the
+    // pipeline can read it, and printed here beside the numbers it was decided from.
+    victory_gpu::vulkan::reflect::set_subgroup(
+        subgroup.supported_stages.as_raw(),
+        subgroup.supported_operations.as_raw(),
+    );
+    tracing::info!(
+        subgroup_size = subgroup.subgroup_size,
+        supported_stages = %victory_gpu::vulkan::reflect::stage_names(subgroup.supported_stages.as_raw()),
+        supported_operations = %victory_gpu::vulkan::reflect::operation_names(subgroup.supported_operations.as_raw()),
+        quad_in_all_stages = subgroup.quad_operations_in_all_stages == vk::TRUE,
+        "what every stage may do with subgroups"
+    );
+    // What the device was actually created with, read back from the list that went
+    // into `VkDeviceCreateInfo`: the one measurement that says a name reached creation.
+    tracing::info!(
+        count = extensions.len(),
+        enabled = ?extension_names(&extensions),
+        "extension names this device was created with"
+    );
     let device = unsafe { instance.create_device(physical, &create, None) }
         .context("creating the Vulkan device")?;
     Ok((device, features))
+}
+
+/// The extension names a device creation info carried, by name.
+fn extension_names(names: &[*const std::ffi::c_char]) -> Vec<String> {
+    names
+        .iter()
+        .map(|name| {
+            // SAFETY: every entry came from a `CStr` literal or a driver property.
+            unsafe { std::ffi::CStr::from_ptr(*name) }
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect()
 }
 
 /// The optional device features this host switches on, and what the shaders
@@ -3861,7 +5445,8 @@ unsafe fn record(
     // colour is what the frame shows. A surface probe ignores it, so a working
     // surface is visibly not black and a black screen means the path to the
     // display rather than the colour the title asked for.
-    if std::env::var_os("VICTORY_SURFACE_PROBE").is_some() {
+    let surface_probe = std::env::var("VICTORY_SURFACE_PROBE").is_ok_and(|value| value == "1");
+    if surface_probe {
         title_clear = None;
     }
     if frame % 60 == 0 {
@@ -3870,6 +5455,7 @@ unsafe fn record(
             title = title.is_some(),
             overlay = overlay.is_some(),
             title_clear = title_clear.is_some(),
+            surface_probe,
             width = extent.width,
             height = extent.height,
             "the frame's display pass"

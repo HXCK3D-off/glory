@@ -76,6 +76,10 @@ pub struct Binding {
     /// which declares none. [`Binding::reserve`] turns that into the number a
     /// layout can be built with.
     pub count: u32,
+    /// The `ImageFormat` the module declares for this binding, straight out of `OpTypeImage`'s eighth operand: 0 for
+    /// an image, and a typed-buffer format for a texel buffer. A typed UAV's buffer view has to be made at exactly this
+    /// format, so it is carried rather than guessed, and it is printed before anything is bound.
+    pub format: u32,
 }
 
 impl Binding {
@@ -175,12 +179,135 @@ const STORAGE_IMAGE_FLAG: u32 = 2;
 const DIM_BUFFER: u32 = 5;
 
 /// Reads the bindings out of a SPIR-V module.
+/// Whether a module reaches memory through physical storage buffers.
+///
+/// That is a capability (`PhysicalStorageBufferAddresses`) with its own memory
+/// model, and a device created without the feature fails the pipeline that
+/// declares it with no hint which feature was missing. Nothing this host stages
+/// uses it today, so the question is asked of the module rather than assumed.
+pub fn uses_physical_storage(words: &[u32]) -> bool {
+    const OP_MEMORY_MODEL: u32 = 14;
+    const OP_CAPABILITY: u32 = 17;
+    const ADDRESSES_PHYSICAL_STORAGE_BUFFER: u32 = 5348;
+    const CAPABILITY_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
+    const HEADER: usize = 5;
+
+    let mut at = HEADER;
+    while at < words.len() {
+        let opcode = words[at] & 0xFFFF;
+        let length = (words[at] >> 16) as usize;
+        if length == 0 || at + length > words.len() {
+            break;
+        }
+        if opcode == OP_MEMORY_MODEL
+            && length >= 3
+            && words[at + 1] == ADDRESSES_PHYSICAL_STORAGE_BUFFER
+        {
+            return true;
+        }
+        if opcode == OP_CAPABILITY
+            && length >= 2
+            && words[at + 1] == CAPABILITY_PHYSICAL_STORAGE_BUFFER_ADDRESSES
+        {
+            return true;
+        }
+        at += length;
+    }
+    false
+}
+
+/// The execution model of the module's first `OpEntryPoint`, at the number the grammar gives it:
+/// 0 is a vertex shader and 4 a fragment shader.
+///
+/// A stage built from an entry point of the wrong model is refused with no hint which stage was
+/// wrong, and the binding scan never looks at the model, so it is asked of the module instead.
+/// The workgroup size a compute module declares, from its own `OpExecutionMode LocalSize`.
+///
+/// A compute pipeline has no other place to state it, and a module without the execution mode
+/// is refused by the driver at creation rather than at dispatch -- so reading it here is what
+/// lets the dispatch arithmetic say what it will cover.
+pub fn local_size(words: &[u32]) -> Option<u32> {
+    let mut at = 5;
+    while at < words.len() {
+        let word = words[at];
+        let count = (word >> 16) as usize;
+        let opcode = word & 0xffff;
+        // OpExecutionMode, mode LocalSize (17), then x, y, z. The word count includes the
+        // instruction's own first word: adding one to it walks one instruction past the next.
+        if opcode == 16 && words.get(at + 2).copied() == Some(17) {
+            return words.get(at + 3).copied();
+        }
+        at += count;
+    }
+    None
+}
+
+pub fn entry_point_model(words: &[u32]) -> Option<u32> {
+    const OP_ENTRY_POINT: u32 = 15;
+    let mut at = 5;
+    while at < words.len() {
+        let opcode = words[at] & 0xFFFF;
+        let length = (words[at] >> 16) as usize;
+        if length == 0 || at + length > words.len() {
+            break;
+        }
+        if opcode == OP_ENTRY_POINT && length >= 4 {
+            return Some(words[at + 1]);
+        }
+        at += length;
+    }
+    None
+}
+
+/// The opcode of the `OpType*` instruction that declared `id`, which is what names a type the
+/// binding scan could not classify without keeping every type's opcode during the scan.
+fn type_opcode(words: &[u32], id: u32) -> Option<u32> {
+    const FIRST_TYPE: u32 = 19;
+    const LAST_TYPE: u32 = 39;
+    let mut at = 5;
+    while at < words.len() {
+        let opcode = words[at] & 0xFFFF;
+        let length = (words[at] >> 16) as usize;
+        if length == 0 || at + length > words.len() {
+            break;
+        }
+        if (FIRST_TYPE..=LAST_TYPE).contains(&opcode) && length >= 2 && words[at + 1] == id {
+            return Some(opcode);
+        }
+        at += length;
+    }
+    None
+}
+
+/// The name of a type opcode, for the one line that says which type a variable was dropped for.
+fn type_opcode_name(opcode: u32) -> &'static str {
+    match opcode {
+        19 => "OpTypeVoid",
+        20 => "OpTypeBool",
+        21 => "OpTypeInt",
+        22 => "OpTypeFloat",
+        23 => "OpTypeVector",
+        24 => "OpTypeMatrix",
+        25 => "OpTypeImage",
+        26 => "OpTypeSampler",
+        27 => "OpTypeSampledImage",
+        28 => "OpTypeArray",
+        29 => "OpTypeRuntimeArray",
+        30 => "OpTypeStruct",
+        31 => "OpTypeOpaque",
+        32 => "OpTypePointer",
+        33 => "OpTypeFunction",
+        39 => "OpTypeForwardPointer",
+        _ => "OpType?",
+    }
+}
+
 pub fn module(words: &[u32]) -> anyhow::Result<Module> {
     if words.len() < 5 || words[0] != 0x0723_0203 {
         anyhow::bail!("not a SPIR-V module");
     }
 
-    let mut images: Vec<(u32, u32, u32)> = Vec::new();
+    let mut images: Vec<(u32, u32, u32, u32)> = Vec::new();
     let mut samplers = Vec::new();
     let mut sampled_images = Vec::new();
     let mut arrays: Vec<(u32, u32, u32)> = Vec::new();
@@ -207,7 +334,9 @@ pub fn module(words: &[u32]) -> anyhow::Result<Module> {
         let operands = &words[at + 1..at + length];
         match opcode {
             OP_TYPE_IMAGE if operands.len() >= 7 => {
-                images.push((operands[0], operands[6], operands[2]))
+                // The eighth operand is the `ImageFormat`, and it is the only description of a typed buffer's element
+                // type the module carries: 0 says the image has none, which is every texture this title samples.
+                images.push((operands[0], operands[6], operands[2], operands.get(7).copied().unwrap_or(0)))
             }
             OP_TYPE_SAMPLER if !operands.is_empty() => samplers.push(operands[0]),
             OP_TYPE_SAMPLED_IMAGE if !operands.is_empty() => sampled_images.push(operands[0]),
@@ -308,8 +437,65 @@ pub fn module(words: &[u32]) -> anyhow::Result<Module> {
             continue;
         }
         let Some((kind, count)) = types.classify(*storage, pointee) else {
+            // Vulkan requires every descriptor an entry point reaches to be in the pipeline
+            // layout and answers a breach with `VK_ERROR_UNKNOWN` -- this title's -13 on valid
+            // SPIR-V. A variable this scan drops is one no layout built here can hold, so it is
+            // named once per (set, binding, type); silence from this line exonerates the scan,
+            // which is itself the answer. A refusal path only: nothing is held while it never
+            // fires.
+            {
+                static DROPPED: std::sync::Mutex<Vec<(u32, u32, u32)>> =
+                    std::sync::Mutex::new(Vec::new());
+                let set = sets
+                    .iter()
+                    .find(|(target, _)| target == variable)
+                    .map_or(0, |(_, set)| *set);
+                let binding = slots
+                    .iter()
+                    .find(|(target, _)| target == variable)
+                    .map_or(0, |(_, slot)| *slot);
+                let entry = (set, binding, pointee);
+                let fresh = {
+                    let mut seen = DROPPED.lock().expect("the dropped-variable budget");
+                    if seen.contains(&entry) || seen.len() >= 16 {
+                        false
+                    } else {
+                        seen.push(entry);
+                        true
+                    }
+                };
+                if fresh {
+                    let named = type_opcode(words, pointee).map(|opcode| {
+                        format!("{}({opcode})", type_opcode_name(opcode))
+                    });
+                    tracing::warn!(
+                        set,
+                        binding,
+                        storage = *storage,
+                        pointee,
+                        kind = %named.unwrap_or_else(|| "none".to_owned()),
+                        "reflect: dropped variable: this scan could not classify it, so the layout omits a descriptor the entry point uses"
+                    );
+                }
+            }
             continue;
         };
+        // The format of the image a binding names, found through the same array unwrap the classification did.
+        let image_of = |ty: u32| -> u32 {
+            let mut ty = ty;
+            while let Some((_, element, _)) = types.arrays.iter().find(|(result, _, _)| *result == ty) {
+                if *element == ty {
+                    break;
+                }
+                ty = *element;
+            }
+            types
+                .images
+                .iter()
+                .find(|(result, _, _, _)| *result == ty)
+                .map_or(0, |(_, _, _, format)| *format)
+        };
+        let format = image_of(pointee);
         let set = sets
             .iter()
             .find(|(target, _)| target == variable)
@@ -323,6 +509,7 @@ pub fn module(words: &[u32]) -> anyhow::Result<Module> {
             binding,
             kind,
             count,
+            format,
         });
     }
 
@@ -396,8 +583,8 @@ impl Block<'_> {
 
 /// The types the scan found, so classification can recurse through arrays.
 struct Types<'a> {
-    /// Result id, its `Sampled` operand, and its `Dim` operand.
-    images: &'a [(u32, u32, u32)],
+    /// Result id, its `Sampled` operand, its `Dim` operand, and its `ImageFormat`.
+    images: &'a [(u32, u32, u32, u32)],
     samplers: &'a [u32],
     sampled_images: &'a [u32],
     arrays: &'a [(u32, u32, u32)],
@@ -422,9 +609,15 @@ impl Types<'_> {
     }
 
     fn classify(&self, storage: u32, ty: u32) -> Option<(Kind, u32)> {
+        let (kind, count) = self.classify_at(storage, ty)?;
+        Some((kind, count))
+    }
+
+    /// The same walk, with the declared format of whatever image the binding finally names.
+    fn classify_at(&self, storage: u32, ty: u32) -> Option<(Kind, u32)> {
         if let Some((_, element, length)) = self.arrays.iter().find(|(result, _, _)| *result == ty)
         {
-            let (kind, _) = self.classify(storage, *element)?;
+            let (kind, _) = self.classify_at(storage, *element)?;
             return Some((kind, self.length(*length)));
         }
         if storage == STORAGE_STORAGE_BUFFER {
@@ -439,7 +632,7 @@ impl Types<'_> {
         if self.samplers.contains(&ty) {
             return Some((Kind::Sampler, 1));
         }
-        if let Some((_, sampled, dim)) = self.images.iter().find(|(result, _, _)| *result == ty) {
+        if let Some((_, sampled, dim, _)) = self.images.iter().find(|(result, _, _, _)| *result == ty) {
             return Some((
                 match (*sampled, *dim == DIM_BUFFER) {
                     (_, true) if *sampled == STORAGE_IMAGE_FLAG => Kind::StorageTexelBuffer,
@@ -618,6 +811,7 @@ mod tests {
             binding: 0,
             kind: Kind::SampledImage,
             count: 16,
+            format: 0,
         };
         assert_eq!(array.reserve(), 16);
         assert!(array.array());
@@ -718,4 +912,294 @@ mod tests {
         assert_eq!(block.size(2, 0), 128);
         assert_eq!(block.size(1, 0), 4);
     }
+}
+
+/// What this device's stages support for subgroup operations, as `VkPhysicalDeviceSubgroupProperties`
+/// reported it at device creation: the stage mask and the operation mask, both raw bits.
+///
+/// Held here because the pipeline that is refused lives in this crate and the creation that asked
+/// the device lives in the app: a module can declare a subgroup capability the device does not
+/// offer for its stage, and the driver answers that with the same generic error as everything else.
+static SUBGROUP_STAGES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static SUBGROUP_OPERATIONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Records what the device reported. Called once, at device creation.
+pub fn set_subgroup(stages: u32, operations: u32) {
+    SUBGROUP_STAGES.store(stages, std::sync::atomic::Ordering::Relaxed);
+    SUBGROUP_OPERATIONS.store(operations, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The stage mask and the operation mask the device reported.
+pub fn subgroup_properties() -> (u32, u32) {
+    (
+        SUBGROUP_STAGES.load(std::sync::atomic::Ordering::Relaxed),
+        SUBGROUP_OPERATIONS.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// The subgroup capabilities a module declares, as the names Vulkan uses for the corresponding
+/// `VkSubgroupFeatureFlagBits`, with the bit each one needs.
+///
+/// SPIR-V's `OpCapability GroupNonUniform*` is the module saying it uses that class of operation;
+/// Vulkan requires the stage to support the bit, and nothing so far has compared the two.
+pub fn subgroup_needs(words: &[u32]) -> Vec<(&'static str, u32)> {
+    const OP_CAPABILITY: u32 = 17;
+    const GROUP_CAPABILITIES: [(u32, &str, u32); 8] = [
+        (61, "BASIC", 0x1),
+        (62, "VOTE", 0x2),
+        (63, "ARITHMETIC", 0x4),
+        (64, "BALLOT", 0x8),
+        (65, "SHUFFLE", 0x10),
+        (66, "SHUFFLE_RELATIVE", 0x20),
+        (67, "CLUSTERED", 0x40),
+        (68, "QUAD", 0x80),
+    ];
+    let mut needs: Vec<(&'static str, u32)> = Vec::new();
+    let mut at = 5;
+    while at < words.len() {
+        let opcode = words[at] & 0xFFFF;
+        let length = (words[at] >> 16) as usize;
+        if length == 0 || at + length > words.len() {
+            break;
+        }
+        if opcode == OP_CAPABILITY && length >= 2 {
+            if let Some((_, name, bit)) = GROUP_CAPABILITIES
+                .iter()
+                .find(|(capability, _, _)| *capability == words[at + 1])
+            {
+                if !needs.iter().any(|(seen, _)| seen == name) {
+                    needs.push((name, *bit));
+                }
+            }
+        }
+        at += length;
+    }
+    needs
+}
+
+/// The stage names a stage mask holds, as the names Vulkan uses.
+pub fn stage_names(mask: u32) -> String {
+    const STAGES: [(u32, &str); 14] = [
+        (0x1, "VERTEX"),
+        (0x2, "TESSELLATION_CONTROL"),
+        (0x4, "TESSELLATION_EVALUATION"),
+        (0x8, "GEOMETRY"),
+        (0x10, "FRAGMENT"),
+        (0x20, "COMPUTE"),
+        (0x40, "RAYGEN"),
+        (0x80, "ANY_HIT"),
+        (0x100, "CLOSEST_HIT"),
+        (0x200, "MISS"),
+        (0x400, "INTERSECTION"),
+        (0x800, "CALLABLE"),
+        (0x1000, "TASK"),
+        (0x2000, "MESH"),
+    ];
+    STAGES
+        .iter()
+        .filter(|(bit, _)| mask & *bit != 0)
+        .map(|(_, name)| *name)
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+/// The operation names an operation mask holds.
+pub fn operation_names(mask: u32) -> String {
+    const OPERATIONS: [(u32, &str); 8] = [
+        (0x1, "BASIC"),
+        (0x2, "VOTE"),
+        (0x4, "ARITHMETIC"),
+        (0x8, "BALLOT"),
+        (0x10, "SHUFFLE"),
+        (0x20, "SHUFFLE_RELATIVE"),
+        (0x40, "CLUSTERED"),
+        (0x80, "QUAD"),
+    ];
+    OPERATIONS
+        .iter()
+        .filter(|(bit, _)| mask & *bit != 0)
+        .map(|(_, name)| *name)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Whether a stage may use the subgroup capabilities a module declares, and the numbers it was
+/// decided from, as one field string for the caller's line.
+///
+/// The two rules are Vulkan's own: the stage must be in `supportedStages`, and every operation the
+/// module's capabilities name must be in `supportedOperations`.
+pub fn subgroup_verdict(stage: u32, words: &[u32]) -> String {
+    let (stages, operations) = subgroup_properties();
+    let mut needs = subgroup_needs(words);
+    // The subgroup built-ins the module uses: every one of them is a BASIC operation, and
+    //  in particular is what a per-lane shader reads first. A module
+    // can use them without declaring a single  capability, so they are asked
+    // for separately rather than assumed from the capability list.
+    let builtins = subgroup_builtins(words);
+    if !builtins.is_empty() && !needs.iter().any(|(name, _)| *name == "BASIC") {
+        needs.push(("BASIC", 0x1));
+    }
+    if needs.is_empty() {
+        return "needs=none".to_owned();
+    }
+    let names = needs.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(",");
+    let required = needs.iter().fold(0u32, |mask, (_, bit)| mask | bit);
+    let stage_supported = stages & stage != 0;
+    let operations_supported = required & !operations == 0;
+    let missing = required & !operations;
+    format!(
+        "needs={names} builtins={builtins} supported_stages={} supported_ops={} stage_ok={stage_supported} operations_ok={operations_supported} missing={missing:#04x}",
+        stage_names(stages),
+        operation_names(operations)
+    )
+}
+
+/// The subgroup built-ins a module declares, by the names Vulkan uses.
+///
+/// `OpDecorate %id BuiltIn <value>`: 36 SubgroupSize, 38 NumSubgroups, 40 SubgroupId,
+/// 41 SubgroupLocalInvocationId. A shader can read any of them without declaring a single
+/// group-operation capability, so they are not visible in the capability scan.
+pub fn subgroup_builtins(words: &[u32]) -> String {
+    const OP_DECORATE: u32 = 71;
+    const DECORATION_BUILTIN: u32 = 11;
+    const BUILTINS: [(u32, &str); 4] = [
+        (36, "SUBGROUP_SIZE"),
+        (38, "NUM_SUBGROUPS"),
+        (40, "SUBGROUP_ID"),
+        (41, "LOCAL_INVOCATION_ID"),
+    ];
+    let mut found: Vec<&str> = Vec::new();
+    let mut at = 5;
+    while at < words.len() {
+        let opcode = words[at] & 0xFFFF;
+        let length = (words[at] >> 16) as usize;
+        if length == 0 || at + length > words.len() {
+            break;
+        }
+        if opcode == OP_DECORATE && length >= 4 && words[at + 2] == DECORATION_BUILTIN {
+            if let Some((_, name)) = BUILTINS.iter().find(|(value, _)| *value == words[at + 3]) {
+                if !found.contains(name) {
+                    found.push(name);
+                }
+            }
+        }
+        at += length;
+    }
+    if found.is_empty() {
+        "none".to_owned()
+    } else {
+        found.join(",")
+    }
+}
+
+/// The interface a module declares, one entry per `OpVariable`: its location or built-in, its
+/// storage class, and its type named the way a pipeline state describes it.
+///
+/// The comparison that matters is between this and the layout the record describes: a shader that
+/// reads an input location the pipeline does not provide is invalid usage, and a driver answers it
+/// with the same generic error as everything else. Nothing compared the two until now.
+pub fn interface(words: &[u32]) -> String {
+    const OP_DECORATE: u32 = 71;
+    const OP_VARIABLE: u32 = 59;
+    const OP_TYPE_INT: u32 = 21;
+    const OP_TYPE_FLOAT: u32 = 22;
+    const OP_TYPE_VECTOR: u32 = 23;
+    const OP_TYPE_MATRIX: u32 = 24;
+    const OP_TYPE_POINTER: u32 = 32;
+    const DECORATION_BUILTIN: u32 = 11;
+    const DECORATION_LOCATION: u32 = 30;
+    const STORAGE_INPUT: u32 = 1;
+
+    let mut pointers: Vec<(u32, u32)> = Vec::new();
+    let mut variables: Vec<(u32, u32, u32)> = Vec::new();
+    let mut scalars: Vec<(u32, &'static str)> = Vec::new();
+    let mut vectors: Vec<(u32, u32, u32)> = Vec::new();
+    let mut matrices: Vec<(u32, u32)> = Vec::new();
+    let mut locations: Vec<(u32, u32)> = Vec::new();
+    let mut builtins: Vec<(u32, u32)> = Vec::new();
+    let mut at = 5;
+    while at < words.len() {
+        let opcode = words[at] & 0xFFFF;
+        let length = (words[at] >> 16) as usize;
+        if length == 0 || at + length > words.len() {
+            break;
+        }
+        let operands = &words[at + 1..at + length];
+        match opcode {
+            OP_TYPE_POINTER if operands.len() >= 3 => pointers.push((operands[0], operands[2])),
+            OP_VARIABLE if operands.len() >= 3 => {
+                variables.push((operands[1], operands[0], operands[2]))
+            }
+            OP_TYPE_FLOAT if !operands.is_empty() => scalars.push((operands[0], "f")),
+            OP_TYPE_INT if !operands.is_empty() => scalars.push((operands[0], "i")),
+            OP_TYPE_VECTOR if operands.len() >= 3 => {
+                vectors.push((operands[0], operands[1], operands[2]))
+            }
+            OP_TYPE_MATRIX if operands.len() >= 2 => matrices.push((operands[0], operands[1])),
+            OP_DECORATE if operands.len() >= 3 => match operands[1] {
+                DECORATION_LOCATION => locations.push((operands[0], operands[2])),
+                DECORATION_BUILTIN => builtins.push((operands[0], operands[2])),
+                _ => {}
+            },
+            _ => {}
+        }
+        at += length;
+    }
+
+    let type_name = |ty: u32| -> String {
+        if let Some((_, component, count)) = vectors.iter().find(|(id, _, _)| *id == ty) {
+            let base = scalars
+                .iter()
+                .find(|(id, _)| id == component)
+                .map_or("?", |(_, base)| *base);
+            return format!("{base}{count}");
+        }
+        if let Some((_, count)) = matrices.iter().find(|(id, _)| *id == ty) {
+            return format!("mat{count}");
+        }
+        if let Some((_, base)) = scalars.iter().find(|(id, _)| *id == ty) {
+            return (*base).to_owned();
+        }
+        format!("type{ty}")
+    };
+    let builtin_name = |value: u32| -> &'static str {
+        match value {
+            0 => "Position",
+            1 => "PointSize",
+            3 => "ClipDistance",
+            4 => "CullDistance",
+            5 => "VertexId",
+            6 => "InstanceId",
+            7 => "PrimitiveId",
+            9 => "Layer",
+            11 => "ViewportIndex",
+            41 => "SubgroupLocalInvocationId",
+            36 => "SubgroupSize",
+            _ => "builtin",
+        }
+    };
+    let storage_name = |class: u32| -> &'static str {
+        match class {
+            1 => "in",
+            3 => "out",
+            0 => "const",
+            2 => "uniform",
+            _ => "other",
+        }
+    };
+
+    let mut entries: Vec<String> = Vec::new();
+    for (variable, pointer, class) in &variables {
+        let Some((_, pointee)) = pointers.iter().find(|(id, _)| id == pointer) else {
+            continue;
+        };
+        let mut entry = format!("{}:{}", storage_name(*class), type_name(*pointee));
+        if let Some((_, location)) = locations.iter().find(|(id, _)| id == variable) {
+            entry.push_str(&format!("@loc{location}"));
+        } else if let Some((_, value)) = builtins.iter().find(|(id, _)| id == variable) {
+            entry.push_str(&format!("@{}", builtin_name(*value)));
+        }
+        entries.push(entry);
+    }
+    entries.join(",")
 }

@@ -31,9 +31,14 @@
 //! which is where [`crate::list`]'s put-pointer protocol lands on
 //! `VkCommandBuffer`.
 
+pub mod bisect;
+pub mod compute;
 pub mod descriptor;
 pub mod frame;
 pub mod image;
+pub mod inputs;
+pub mod lower;
+pub mod interface;
 pub mod pipeline;
 pub mod reflect;
 
