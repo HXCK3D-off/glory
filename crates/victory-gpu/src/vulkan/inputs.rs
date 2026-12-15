@@ -249,18 +249,27 @@ pub fn narrow_inputs(words: &mut Vec<u32>, widths: &[(u32, u32)]) -> Vec<String>
             words[*load_at + 1] = narrowed;
             let mut inserted: Vec<u32> = Vec::new();
             let mut components: Vec<u32> = Vec::new();
-            for index in 0..*width {
-                let id = bound;
-                bound += 1;
-                components.push(id);
-                inserted.push((5 << 16) | OP_COMPOSITE_EXTRACT);
-                inserted.push(component);
-                inserted.push(id);
-                inserted.push(*result);
-                inserted.push(index);
+            if *width == 1 {
+                // A one-component attribute loads the scalar itself: SPIR-V has no composite to
+                // extract from, and an OpCompositeExtract on a scalar is an invalid module.
+                components.push(*result);
+            } else {
+                for index in 0..*width {
+                    let id = bound;
+                    bound += 1;
+                    components.push(id);
+                    inserted.push((5 << 16) | OP_COMPOSITE_EXTRACT);
+                    inserted.push(component);
+                    inserted.push(id);
+                    inserted.push(*result);
+                    inserted.push(index);
+                }
             }
             for index in *width..count {
-                components.push(if index + 1 == count { one } else { zero });
+                // D3D12's default for a vertex attribute is (0, 0, 0, 1): only the fourth component
+                // is one, whatever width the shader's input declares, so a float3 fed by two
+                // components takes zero in z.
+                components.push(if index == 3 { one } else { zero });
             }
             let constructed = bound;
             bound += 1;
