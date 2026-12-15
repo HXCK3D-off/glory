@@ -1082,26 +1082,34 @@ public final class LauncherActivity extends Activity {
         card.addView(detail);
         onLive(() -> {
             LastRun.Record record = lastRun.read();
-            String runState = store.properties().getProperty("run.state");
+            String persisted = store.properties().getProperty("run.state");
             if (!record.present) {
                 started.value("no run recorded", Ui.DIM);
                 frames.value("--", Ui.DIM);
                 state.dot(Ui.FAINT).value("--", Ui.DIM);
                 detail.setText("");
+                detail.setVisibility(View.GONE);
                 return;
             }
             started.value(Util.stamp(record.started), Ui.TEXT);
             frames.value(record.frames > 0 ? Long.toString(record.frames) : "none",
                 record.frames > 0 ? Ui.TEXT : Ui.DIM);
-            if ("running".equals(runState)) {
-                state.dot(Ui.ACCENT).value("running", Ui.ACCENT);
-            } else if ("ended".equals(runState)) {
-                state.dot(Ui.ACCENT).value("ended", Ui.ACCENT);
-            } else {
-                state.dot(Ui.WARN).value("no ending", Ui.WARN);
+            Figures.RunState runState = Figures.runState(persisted, sample.framesAvailable);
+            switch (runState) {
+                case RUNNING -> state.dot(Ui.ACCENT).value("running", Ui.ACCENT);
+                case ENDED -> state.dot(Ui.ACCENT).value("ended", Ui.ACCENT);
+                case INTERRUPTED -> state.dot(Ui.WARN).value("no ending", Ui.WARN);
+                default -> state.dot(Ui.FAINT).value("--", Ui.DIM);
             }
             String note = record.stall != null ? record.stall : record.answer;
+            if (note == null && runState == Figures.RunState.INTERRUPTED) {
+                // The record still says running and nothing here has presented since this
+                // process started, so nothing finished the run: say what that means.
+                note = "No ending was written: the process was killed or the phone "
+                    + "restarted before this launcher came back.";
+            }
             detail.setText(note == null ? "" : note);
+            detail.setTextColor(runState == Figures.RunState.INTERRUPTED ? Ui.WARN : Ui.DIM);
             detail.setVisibility(note == null ? View.GONE : View.VISIBLE);
         });
         return card;

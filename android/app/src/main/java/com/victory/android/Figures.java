@@ -70,4 +70,36 @@ final class Figures {
         }
         return Math.max(0f, Math.min(1f, (float) titleBytes / (float) limitBytes));
     }
+
+    /** What became of the last run, as far as this process can prove it. */
+    enum RunState {
+        /** No run is recorded at all. */
+        NONE,
+        /** The record says running and this process is presenting, so it is alive. */
+        RUNNING,
+        /** The game activity wrote its ending. */
+        ENDED,
+        /** The record says running and nothing here has presented: nothing finished it. */
+        INTERRUPTED
+    }
+
+    /**
+     * The last run's state, told apart from the marker a dead process leaves behind.
+     *
+     * <p>{@code run.state} is written by the game activity when it finishes, so a crash,
+     * a force-stop or a reboot leaves it at {@code running} for ever. The frame counters
+     * live in this process, though: a title that is really still running behind the
+     * launcher has presented at least once here, and a marker left by a killed process
+     * cannot have. That is the only witness the launcher has, and it is enough to stop
+     * reporting a dead run as a live one.
+     */
+    static RunState runState(String persisted, boolean presentedHere) {
+        if ("running".equals(persisted)) {
+            return presentedHere ? RunState.RUNNING : RunState.INTERRUPTED;
+        }
+        if ("ended".equals(persisted)) {
+            return RunState.ENDED;
+        }
+        return RunState.NONE;
+    }
 }

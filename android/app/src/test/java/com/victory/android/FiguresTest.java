@@ -64,8 +64,7 @@ public final class FiguresTest {
     }
 
     @Test
-    public void theConsoleMemorySplitIsTheProfilesOwnNumbers() {
-        Settings.Profile seriesX = Settings.Profile.SERIES_X;
+    public void theConsoleMemorySplitIsTheProfilesOwnNumbers() {        Settings.Profile seriesX = Settings.Profile.SERIES_X;
         float split = Figures.memoryFraction(seriesX.titleMemoryBytes, seriesX.titleLimitBytes);
         // 10 GiB GPU-optimal of 13.5 GiB: the bar is three quarters full, not full.
         assertEquals(0.7407f, split, 0.001f);
@@ -75,5 +74,17 @@ public final class FiguresTest {
         assertEquals(0f, Figures.memoryFraction(0, 0), 0.0001f);
         assertEquals(0f, Figures.memoryFraction(5, 0), 0.0001f);
         assertEquals(0f, Figures.memoryFraction(0, 5), 0.0001f);
+    }
+
+    @Test
+    public void aKilledRunIsNotReportedAsRunning() {
+        // The game activity writes the ending; a crash, a force-stop or a reboot leaves
+        // `run.state=running` behind, and this process then has presented nothing.
+        assertEquals(Figures.RunState.INTERRUPTED, Figures.runState("running", false));
+        assertEquals(Figures.RunState.RUNNING, Figures.runState("running", true));
+        assertEquals(Figures.RunState.ENDED, Figures.runState("ended", false));
+        assertEquals(Figures.RunState.ENDED, Figures.runState("ended", true));
+        assertEquals(Figures.RunState.NONE, Figures.runState(null, false));
+        assertEquals(Figures.RunState.NONE, Figures.runState(null, true));
     }
 }
