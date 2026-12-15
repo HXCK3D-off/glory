@@ -745,6 +745,7 @@ pub fn print_copy_census() {
         sources_unreadable = totals[3],
         args_inside_ring = totals[4],
         args_at_or_above_4gib = totals[5],
+        classification = "by-name: a copy that never reaches a copy slot is invisible here, and the three per-name zeros are that classification rather than a count of nothing",
         "copy-verify: every copy this host saw, and how many named a range it cannot read or the ring itself"
     );
 }
@@ -5363,6 +5364,23 @@ impl Executor {
         for at in 0..list.len() {
             let slot = list.slots[at];
             let args = list.args[at];
+            // Counted here, by slot number, before any arm names or classifies the op: the previous counter lived
+            // inside the slot-14 arm, so it could only count what the host had already decided was a dispatch, which
+            // is exactly the blindness it claimed to rule out.
+            if slot == 14 {
+                static DISPATCH_OPS_PRE: AtomicU64 = AtomicU64::new(0);
+                let op = DISPATCH_OPS_PRE.fetch_add(1, Ordering::Relaxed) + 1;
+                if op <= 4 || op % 1024 == 0 {
+                    tracing::warn!(
+                        frame = self.frames,
+                        op,
+                        slot,
+                        present = format_args!("0x{:x}", list.present),
+                        counted = "pre-classification: by slot number, before any arm names or classifies the op",
+                        "dispatch-op: a list op with this slot number reached the replay"
+                    );
+                }
+            }
             if (slot as usize) < SlotCounts::WIDTH {
                 report.slots.count(slot, args[1]);
             } else {
@@ -6185,27 +6203,8 @@ impl Executor {
                     static STATES: std::sync::Mutex<Vec<(u64, u64)>> =
                         std::sync::Mutex::new(Vec::new());
                     let count = DISPATCHES.fetch_add(1, Ordering::Relaxed) + 1;
-                    // The op counter, incremented here and nowhere else: this is the one place a D3D12
-                    // `Dispatch` op is handled, and a number derived from a catch-all histogram could
-                    // never prove it exists.
-                    static DISPATCH_OPS: AtomicU64 = AtomicU64::new(0);
-                    let op = DISPATCH_OPS.fetch_add(1, Ordering::Relaxed) + 1;
-                    {
-                        static OPS_SAID: AtomicU64 = AtomicU64::new(0);
-                        if OPS_SAID.fetch_add(1, Ordering::Relaxed) < 4 {
-                            tracing::warn!(
-                                frame = self.frames,
-                                op,
-                                present = format_args!("0x{:x}", list.present),
-                                slots = list.len(),
-                                x = args[1],
-                                y = args[2],
-                                z = args[3],
-                                drained = "yes: this arm runs inside the replay of this list",
-                                "dispatch-op: a D3D12 Dispatch op reached the replay"
-                            );
-                        }
-                    }
+                    // The op counter is at the replay loop, before this arm: a counter here would only count what
+                    // the host had already classified as a dispatch. This arm keeps the shapes and states census.
                     let (x, y, z) = (args[1], args[2], args[3]);
                     {
                         let mut shapes = SHAPES.lock().expect("the dispatch shape lock");
