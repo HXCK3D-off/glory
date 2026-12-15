@@ -58,6 +58,12 @@ $jniLibs = Join-Path $root 'android\app\src\main\jniLibs\arm64-v8a'
 
 Push-Location $root
 try {
+    # The Status tab's figure and lists are generated from the bring-up record, so no
+    # build ships a hand-written one. `cargo test -p xtask` fails when the committed
+    # asset has drifted from the record; this makes the APK right in the meantime.
+    & cargo xtask progress
+    if ($LASTEXITCODE -ne 0) { throw "cargo xtask progress failed with exit code $LASTEXITCODE" }
+
     $cargo = @('build', '--package', 'victory-android', '--target', $target, '--release')
     if ($Diagnostics) { $cargo += @('--features', 'diagnostics') }
     Write-Host "cargo $($cargo -join ' ')"

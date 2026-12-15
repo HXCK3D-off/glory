@@ -43,23 +43,25 @@ Two runs, ten minutes, and the question stays answerable.
 |---|---|
 | `adb install -r android/app/build/outputs/apk/debug/app-debug.apk` | `Success` |
 | the home screen's icon | **Victory**, and it opens the launcher, not the title |
-| the launcher's first frame | five tabs: Play, Settings, Overlay, Tools, Status |
-| the header pill, nothing running | `idle`, grey |
+| the launcher's first frame | five tabs: Play, Settings, Overlay, Tools, Status, the showing one in green |
+| the header, nothing running | `Victory`, a green dot, and the pill `idle` in grey |
+| the header, title presenting | the pill reads `running` in green |
+| the header, title stopped | the pill reads `stalled` in amber |
 
 ## Play
 
 | control | expected |
 |---|---|
-| the summary line, first launch | `Xbox Series X / 1920x1080 / File streaming :7002` |
+| the three chips under **RUN**, first launch | `Series X`, `1920x1080`, `:7002 stream` |
 | **Title** row with the title pushed | its size, green. With no title: `missing`, red |
 | **Title** row's path when missing | the sentence names the title's executable under `files/victory/title/` |
 | **Tunnel** row, `adb reverse tcp:7002 tcp:7002` up | `listening`, green, within a second |
-| **Tunnel** row, nothing on the port | `nothing answers`, amber |
+| **Tunnel** row, nothing on the port | `offline`, amber |
 | **Overlay window** row, permission denied | `not permitted`, amber |
 | **Safe mode** row | `off` unless it was turned on |
 | **HUD** row | `on, top left` by default |
 | **Play** with no title | disabled, says `Title missing` |
-| **Play** with a title | starts the title; the pill goes `drawing` once frames arrive **[script --play]** |
+| **Play** with a title | starts the title; the pill goes `running` once frames arrive **[script --play]** |
 | **Last run**, fresh install | `No run has been recorded since this app was installed.` |
 | **Last run** after a title run that ended | the start time, the frames presented, and `The game activity finished at ...` |
 | **Last run** after a run that was killed | the same, plus `No ending was written: the process was killed or the phone restarted` in amber |
@@ -73,13 +75,13 @@ Each change writes `loader.env` and `loader.args` before the tab redraws.
 
 | control | expected, and the files |
 |---|---|
-| **On-device files** | `loader.args` has `source:local` and no `files:` line |
-| **File streaming** | `loader.args` has `files:7002` and `source:stream` |
-| **Local, then streaming** | `loader.args` has `source:fallback` |
+| **On-Device** | `loader.args` has `source:local` and no `files:` line |
+| **ADB Stream** | `loader.args` has `files:7002` and `source:stream` |
+| **Hybrid** | `loader.args` has `source:fallback` |
 | host and port, then **Apply** | `loader.args` has `files:<host>:<port>`; a non-numeric port leaves the old one |
-| **Unset** button (the default) | `loader.env` has **no** `GDK_CONSOLE` line at all; the Title memory line reads `13.5 GiB (loader default)` |
-| **Series X** button | `loader.env` has `GDK_CONSOLE=series_x` **[script]**; the Title memory line reads `13.5 GiB` |
-| **Series S** button | `loader.env` has `GDK_CONSOLE=series_s`, and the Play summary says `Xbox Series S` after a relaunch **[script]**; the Title memory line reads `7.6 GiB` |
+| **Unset** (the default) | `loader.env` has **no** `GDK_CONSOLE` line at all; the Title memory line reads `13.5 GiB (default)` |
+| **Series X** | `loader.env` has `GDK_CONSOLE=series_x` **[script]**; the Title memory line reads `13.5 GiB`, and the bar under it is three quarters green with `10.0 GiB GPU-Optimal` and `3.5 GiB Standard` beside it |
+| **Series S** | `loader.env` has `GDK_CONSOLE=series_s`, and the Play chips say `Series S` after a relaunch **[script]**; the Title memory line reads `7.6 GiB`, and the bar is full green with one legend entry |
 | the run that follows either choice | logcat holds one line: `loader: run as Xbox Series X (13824 MiB title memory), content -- ...` or the Series S counterpart with 7776 MiB |
 | `XMemGetWorkingSetStatistics` in that run | its log line ends `limit <n> MiB as Xbox Series X` (or Series S), with n = 13824 or 7776 |
 | a resolution button | `loader.env` has `GDK_RESOLUTION=<w>x<h>` |
@@ -89,7 +91,7 @@ Each change writes `loader.env` and `loader.args` before the tab redraws.
 | **Start without overlays** off | no `GDK_SAFE_MODE` line at all |
 | the file preview under **Files the loader reads** | exactly what the two files hold, before it is written |
 | a hand-edited line in `loader.env`, then any change | the line is still there, in place, unchanged |
-| **Reset to defaults** | the summary returns to Series X / 1920x1080 / File streaming :7002 |
+| **Reset to defaults** | the chips return to `Series X`, `1920x1080`, `:7002 stream` |
 
 The console control is read by the loader for two members, and the card names those two
 and the ones it cannot cover. The resolution control is still inert, and the card says so
@@ -100,12 +102,13 @@ is.
 
 | control | expected |
 |---|---|
-| without `SYSTEM_ALERT_WINDOW` | the Permission card is shown, and **Open the permission** opens the system screen |
+| without `SYSTEM_ALERT_WINDOW` | the amber Permission card is shown, and **Grant permission** opens the system screen |
 | with the permission | the card is gone |
+| the **HUD PREVIEW** box | the lines the floating panel would draw, in mono green, refreshed once a second; `The HUD is off.` when it is off |
 | **Record every run** off | Play starts no service; the last-run panel gets frames only from the game activity's ending |
 | **Show the HUD** off | the service runs and records, but no window appears |
-| a corner button | the HUD moves to that corner on the next run |
-| a text size | the HUD's text changes on the next run |
+| a corner segment | the HUD moves to that corner on the next run |
+| a size segment | the HUD's text changes on the next run |
 | a row toggle off | that line is gone from the HUD on the next run |
 | the GPU row on a kernel that publishes no busy counter | `gpu --`; the Diagnostics report says `unavailable` |
 | the title stalls for more than 1.2 s | the HUD gains an amber `stall no present for X s` line, and the last-run panel records it |
@@ -131,21 +134,30 @@ this app does not open. That sentence is the honest limit, not a defect to file.
 
 | control | expected |
 |---|---|
-| the figure | 65%, from `assets/progress.properties` |
-| the headline | the title runs its frame path and stops at its own module-init barrier |
-| **Running today** | three lines: FEXCore, Vulkan present, static analysis |
-| **Blocked** | the barrier at `0x258DB70`, the no-op vtable slot, no input path, no run since 2026-11-30 |
-| **Next** | the gate line, then `0xABCD238` |
+| the figure | whatever the `progress` block in `docs/bringup-state.md` says and nothing else: 45% at the time of writing |
+| the bar under it | filled to the figure, and never full below 100% |
+| the headline | the block's `headline` line, word for word |
+| **Running today** | the block's `works` lines, each with a green tick |
+| **Blocked** | the block's `blocked` lines in the amber card: the once-claim, the transparent frame, the missing atlas, the unwired input |
+| **Next** | the block's `next` lines, each with a green arrow |
+| **The port, right now** | `Host library: loaded`, `Title presenting` and the tunnel, read from the host library and the loopback port rather than from the record |
+| **The last run** | started, frames presented and the state, re-read every second while a run is up |
 | **Memory** | used of total, and this app's RSS |
 | **CPU** | percent of all cores |
 | **GPU** | a percentage and the source node, or `unavailable` with no source |
 | **Frames** | `unavailable: the loader reported no presents` before a run, `measuring` for the first second, then fps and ms |
 | **Frame size** | `not yet presented` before a run, then the extent the title presented at |
 | **Worst gap** | a number, or `unavailable` |
-| **This build** | the stamp, the SoC, the Android release |
+| **This build** | the stamp, the process uptime, `Host library: loaded` |
 
 The percent is not a score to defend. If the blocked list is wrong, the sentence is
 wrong and fixing it matters more than the number.
+
+Neither the figure nor the lists are edited in the APK: the asset is generated from the
+`progress` block in `docs/bringup-state.md` by `cargo xtask progress`, the Android build
+runs that step itself, and `cargo test -p xtask` fails when the committed asset and the
+block disagree. If the figure on the phone looks stale, the block is stale — fix the
+block, not the asset.
 
 ## What is known not to work
 

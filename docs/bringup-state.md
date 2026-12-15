@@ -10,7 +10,40 @@ to make it stop there again, and what has already been ruled out.
 
 `docs/android.md` describes the port; this file describes the run.
 
+## Progress, as the launcher shows it (2026-12-15)
 
+The fenced block below is the **only** place the Status tab's figure and its lists are
+written. `cargo xtask progress` extracts it into
+`android/app/src/main/assets/progress.properties`, which is what the APK carries, and
+`cargo test` fails when the committed asset and this block disagree — so the figure on
+the phone is the figure here, or the build says so. Edit this block, never the asset,
+and edit it whenever the front moves: a stale figure is the one thing that screen must
+not show.
+
+The rules the block itself keeps: the figure is what this repository can show running on
+the phone today, every `works` line is a measurement with a window behind it, and the
+`blocked` lines are what stops the figure from being a claim. A `works` line that cannot
+name the run it came from does not belong here.
+
+```progress
+percent 45
+headline The title runs, loads its content, presents about 92 times a second and draws its own frame. What it draws is its loading state, and the picture is one transparent colour.
+works The title's x86-64 code runs under FEXCore, in this process, on the phone's CPU.
+works It loads what it asks for: 398 492 336 bytes over 61 opens, byte-identical at +1290 s, and it asks for no audio at all.
+works It presents about 92 times a second and draws its own frame: three draws per frame (a fill, a vertex-fed triangle and the present), about 33 000 of 33 400 commands issued, and the driver refuses none of its pipelines.
+works The loader-to-host handoff is clean: 27 660 lists closed against 27 039 offered, take remainders 0, evictions 0.
+works The console profile is read: GDK_CONSOLE picks Series S or X, and XMemGetWorkingSetStatistics and GlobalMemoryStatusEx answer with that console's title memory.
+works The compute road works end to end (pipeline, dispatch, GPU write, readback), and the 2026-12-15 review fixes and merges are on main: the default viewport's clip-space Y flip, the replay boundary's check, and the whole-page texel scan among them.
+blocked The UI thread lost the startup gate's once-claim at 0x54F5111, so its per-thread gate byte [tls+0x1440] is never set and the pool init on that thread never starts: a parked UI thread submits no geometry, so no text can be drawn however the pipeline behaves.
+blocked The picture is one transparent colour, all 8 294 400 pixels of it, alpha 0. The fill's colour comes from four console loads whose index is 0xD2A50008 against a 16 384-dword window, so they read nothing and it writes zeros.
+blocked No font or Scaleform atlas is bound by any draw, so even with the gate open a menu would draw boxes or nothing.
+blocked Content never reaches a sampled image the title binds: no drawn state binds a UAV, and the frame depends on the console window instead.
+blocked No input path into the title is wired: touch and key events reach this host and stop there.
+next Print which thread wins the once-claim and whether the UI thread is the loser, one line per window.
+next Name the four console dwords the fill's painter loads, from the record the shader itself computes, instead of the zeros it reads today.
+next List every SRV a UI-pipeline draw binds and confirm one of them is a font atlas, before the gate opens.
+next Wire input once there is something on screen to receive it.
+```
 
 **Current stop, as of 2026-12-08 11:20 UTC (read this block first; the blocks below are kept for their numbers).**
 **The phone is unplugged and away. Nothing ran after 11:16 UTC, and the last capture of the night is void.**

@@ -37,6 +37,9 @@ cargo_build=(build --package victory-android --target "$target" --release)
 if [ "$diagnostics" -eq 1 ]; then
     cargo_build+=(--features diagnostics)
 fi
+# The Status tab's figure and lists come from the bring-up record, so no build ships a
+# hand-written one. `cargo test -p xtask` fails when the committed asset has drifted.
+(cd "$root" && cargo xtask progress)
 echo "cargo ${cargo_build[*]}"
 (cd "$root" && cargo "${cargo_build[@]}")
 
