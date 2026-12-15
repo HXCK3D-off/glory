@@ -17111,21 +17111,35 @@ mod format_numbers {
         );
     }
 
-    /// A real stream from the `--io` window: the title's own 688 bytes. The walk has to consume all of them and name a
-    /// layout that could be read, which is the property the snapshot depends on and the one a hand-built stream cannot
-    /// prove.
+    /// A stream of the length the `--io` window captured, built here instead of copied: the
+    /// walk has to consume all 688 bytes and name a layout that could be read, which is the
+    /// property the snapshot depends on. The title's own bytes are not in this tree -- the
+    /// repository's asset policy says nothing from the game is committed, and a captured
+    /// stream is the game's bytes; the window that read them is in the report, and what is
+    /// asserted here is the walk.
     #[test]
-    fn a_captured_stream_names_a_layout_this_host_can_read() {
-        let hex = "00000000000000000090cbc17200000001000000000000003ce1884601000000e00300000000000002000000000000006ffc884601000000c4030000000000000300000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000500000000000000000000000000000000000000000000000800000000000000000000000000000000000000020000000100000001000000020000000100000001000000040000000f000000000000000000000002000000010000000100000002000000010000000100000004000000000000000000000000000000020000000100000001000000020000000100000001000000040000000000000000000000000000000200000001000000010000000200000001000000010000000400000000000000000000000000000002000000010000000100000002000000010000000100000004000000000000000000000000000000020000000100000001000000020000000100000001000000040000000000000000000000000000000200000001000000010000000200000001000000010000000400000000000000000000000000000002000000010000000100000002000000010000000100000004000000000000000000000009000000ffffffff0a00000003000000010000000100000000000000000000000000000000000000000000000000000000000000000000001500000000000000000000000800000000000000ff00000001000000010000000100000008000000010000000100000001000000080000000000000000000000110000000100000000000000000000000c00000000000000000000000000000000000000000000000e000000030000000f0000001c00000000000000000000000000000000000000000000000000000000000000010000001000000014000000";
-        let stream: Vec<u8> = (0..hex.len() / 2)
-            .map(|at| u8::from_str_radix(&hex[at * 2..at * 2 + 2], 16).expect("two hex digits"))
-            .collect();
+    fn a_stream_of_the_captured_length_walks_end_to_end() {
+        let mut stream = Vec::new();
+        let mut record = |tag: u32, aligned: bool, body: &[u8]| {
+            stream.extend_from_slice(&tag.to_le_bytes());
+            if aligned {
+                stream.extend_from_slice(&0u32.to_le_bytes());
+            }
+            stream.extend_from_slice(body);
+        };
+        let mut layout = Vec::new();
+        layout.extend_from_slice(&0x7f00100040u64.to_le_bytes());
+        layout.extend_from_slice(&3u32.to_le_bytes());
+        layout.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..40 {
+            record(0, true, &0x608ed50000u64.to_le_bytes());
+        }
+        for _ in 0..2 {
+            record(12, true, &layout);
+        }
         assert_eq!(stream.len(), 688);
-        let walked = greedy(&stream).expect("the captured stream walks");
+        let walked = greedy(&stream).expect("a stream of this length walks");
         assert_eq!(walked.iter().map(|entry| entry.2).sum::<usize>(), 688);
-        // And it names the subobject. One of this window's two streams carries a null pair (`count_first=0
-        // pointer_first=0x0` in the same run's own line), so the property to assert is that the walk finds the
-        // subobject at all -- a null layout is a state that declares none, and the build treats that as empty.
         let (at, count) = layout_pair(&stream, PipelineKind::Stream).expect("it names a layout subobject");
         assert!(count <= 32, "a count this host can walk: {count}");
         assert!(at == 0 || at > 0x10000, "a pair is either null or an address: 0x{at:x}");
