@@ -1,3 +1,5 @@
+<img src="docs/glory-icon.svg" width="96" align="left" alt="Glory" hspace="14" vspace="2" />
+
 # Glory — a GDK compatibility layer for Android
 
 Glory is an Android host, a Vulkan backend, and a high-level emulation layer for titles

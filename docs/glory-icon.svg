@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <!-- Dark obsidian squircle gradient -->
+    <linearGradient id="iconBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#192124"/>
+      <stop offset="55%" stop-color="#0F1416"/>
+      <stop offset="100%" stop-color="#090C0D"/>
+    </linearGradient>
+
+    <!-- Subtle inner tech grid -->
+    <pattern id="iconGrid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1E282B" stroke-width="1" opacity="0.45"/>
+    </pattern>
+
+    <!-- Ambient green center glow -->
+    <radialGradient id="iconGlow" cx="50%" cy="50%" r="52%">
+      <stop offset="0%" stop-color="#52B043" stop-opacity="0.30"/>
+      <stop offset="55%" stop-color="#107C10" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#090C0D" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Rim highlight gradient -->
+    <linearGradient id="rimGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#8AF079" stop-opacity="0.72"/>
+      <stop offset="50%" stop-color="#52B043" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#107C10" stop-opacity="0.65"/>
+    </linearGradient>
+
+    <!-- Top arc gradient -->
+    <linearGradient id="topArc" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#8AF079"/>
+      <stop offset="50%" stop-color="#52B043"/>
+      <stop offset="100%" stop-color="#289628"/>
+    </linearGradient>
+
+    <!-- Horizon bar gradient -->
+    <linearGradient id="midBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#107C10" stop-opacity="0.65"/>
+      <stop offset="22%" stop-color="#52B043"/>
+      <stop offset="50%" stop-color="#C0FFB5"/>
+      <stop offset="78%" stop-color="#52B043"/>
+      <stop offset="100%" stop-color="#107C10" stop-opacity="0.65"/>
+    </linearGradient>
+
+    <!-- Bottom arch gradient -->
+    <linearGradient id="botArc" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#52B043"/>
+      <stop offset="60%" stop-color="#1E8E1E"/>
+      <stop offset="100%" stop-color="#107C10"/>
+    </linearGradient>
+
+    <filter id="iconNeon" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="11" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <clipPath id="squircleClip">
+      <rect x="24" y="24" width="464" height="464" rx="112"/>
+    </clipPath>
+  </defs>
+
+  <!-- Squircle Base -->
+  <rect x="24" y="24" width="464" height="464" rx="112" fill="url(#iconBg)"/>
+  <rect x="24" y="24" width="464" height="464" rx="112" fill="url(#iconGrid)" clip-path="url(#squircleClip)"/>
+  <rect x="24" y="24" width="464" height="464" rx="112" fill="url(#iconGlow)"/>
+  <rect x="24" y="24" width="464" height="464" rx="112" fill="none" stroke="url(#rimGrad)" stroke-width="3"/>
+
+  <!-- Centered 3-Stroke Glory Emblem -->
+  <g>
+    <!-- Top sweeping curve -->
+    <path d="M 140,116 C 174,206 214,224 256,224 C 298,224 338,206 372,116"
+          fill="none" stroke="url(#topArc)" stroke-width="22" stroke-linecap="round" filter="url(#iconNeon)"/>
+
+    <!-- Center glowing horizon line -->
+    <line x1="112" y1="256" x2="400" y2="256"
+          stroke="url(#midBar)" stroke-width="13" stroke-linecap="round" filter="url(#iconNeon)"/>
+
+    <!-- Bottom mirrored arch -->
+    <path d="M 140,396 C 174,306 214,288 256,288 C 298,288 338,306 372,396"
+          fill="none" stroke="url(#botArc)" stroke-width="22" stroke-linecap="round" filter="url(#iconNeon)"/>
+  </g>
+</svg>

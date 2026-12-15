@@ -19,6 +19,10 @@ const ALLOWED_EXTENSIONS: &[&str] = &[
     // The Android host's Gradle project: build scripts and their configuration
     // are source we wrote, and the manifest and resources are text.
     "kts", "properties", "xml", "bat",
+    // Icons: our own vector artwork for the app and the README. Text, under the
+    // same detectors as everything else (no binaries, no long encoded runs), and
+    // the one thing GitHub renders inline without a bitmap in the tree.
+    "svg",
     // Tools we wrote for the bring-up: the state document's generator, and the
     // launcher's acceptance script keeps its own helpers beside it.
     "py",
