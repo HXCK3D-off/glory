@@ -42,9 +42,9 @@ Two runs, ten minutes, and the question stays answerable.
 | check | expected |
 |---|---|
 | `adb install -r android/app/build/outputs/apk/debug/app-debug.apk` | `Success` |
-| the home screen's icon | **Victory**, and it opens the launcher, not the title |
+| the home screen's icon | **Glory**, the green emblem on a dark squircle, and it opens the launcher, not the title |
 | the launcher's first frame | five tabs: Play, Settings, Overlay, Tools, Status, the showing one in green |
-| the header, nothing running | `Victory`, a green dot, and the pill `idle` in grey |
+| the header, nothing running | the Glory lockup (emblem, wordmark, green underline) and the pill `idle` in grey |
 | the header, title presenting | the pill reads `running` in green |
 | the header, title stopped | the pill reads `stalled` in amber |
 
@@ -122,7 +122,7 @@ is switched off, that is a bug worth stopping for.
 
 | control | expected |
 |---|---|
-| **Export report** | a toast names `files/victory-last-run.txt`; the file starts with `victory launcher report`, holds the two loader files verbatim, the last-run record, and the logcat tail it could read **[script]** |
+| **Export report** | a toast names `files/victory-last-run.txt`; the file starts with `glory launcher report`, holds the two loader files verbatim, the last-run record, and the logcat tail it could read **[script]** |
 | **Capture this screen** | a toast names `files/victory-screenshot.png`, and the PNG is the launcher's own window |
 | **Copy** next to the logcat command | the `pm grant ... READ_LOGS` line is on the clipboard |
 | **Forget the last run** | the same effect as the Play tab's forget button |

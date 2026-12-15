@@ -17,6 +17,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -147,16 +148,14 @@ public final class LauncherActivity extends Activity {
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
         header.setPadding(pad, Ui.dp(this, 18), pad, Ui.dp(this, 10));
-        TextView name = Ui.text(this, "Victory", 30, Ui.TEXT);
-        name.setTypeface(Typeface.DEFAULT_BOLD);
-        name.setLetterSpacing(-0.03f);
-        header.addView(name);
-        View mark = Ui.dot(this, Ui.ACCENT);
-        LinearLayout.LayoutParams markParams = new LinearLayout.LayoutParams(
-            Ui.dp(this, 9), Ui.dp(this, 9));
-        markParams.leftMargin = Ui.dp(this, 8);
-        markParams.bottomMargin = Ui.dp(this, 16);
-        header.addView(mark, markParams);
+        // The lockup is the identity: the emblem and the wordmark in one vector, the same
+        // mark the app icon is built from.
+        ImageView lockup = new ImageView(this);
+        lockup.setImageResource(R.drawable.glory_lockup);
+        lockup.setAdjustViewBounds(true);
+        lockup.setScaleType(ImageView.ScaleType.FIT_START);
+        header.addView(lockup, new LinearLayout.LayoutParams(Ui.dp(this, 104),
+            Ui.dp(this, 45)));
         header.addView(new View(this), new LinearLayout.LayoutParams(0, 0, 1f));
         pill = Ui.pill(this, "idle", Ui.DIM);
         header.addView(pill);

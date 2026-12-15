@@ -30,7 +30,9 @@
         android:allowBackup="false"
         android:extractNativeLibs="false"
         android:hasCode="true"
+        android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
 
         <!-- The launcher is what the home screen starts. It is ordinary Java:

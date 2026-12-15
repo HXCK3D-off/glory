@@ -1,0 +1,94 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    The app icon's foreground: the three-stroke emblem, scaled from the supplied
+    512-unit icon into the adaptive icon's 108 dp canvas. The glyph's painted box is
+    310 x 302 units; at 0.18 that is 56 dp, inside the 72 dp safe zone, so no launcher
+    mask can clip it.
+
+    No blur filter exists in a vector, so each stroke has a wide faint copy under it for
+    the neon glow the supplied icon has.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <group
+        android:scaleX="0.18"
+        android:scaleY="0.18"
+        android:translateX="7.92"
+        android:translateY="7.92">
+
+        <!-- glow -->
+        <path
+            android:pathData="M 140,116 C 174,206 214,224 256,224 C 298,224 338,206 372,116"
+            android:strokeWidth="44"
+            android:strokeAlpha="0.22"
+            android:strokeLineCap="round"
+            android:strokeColor="#52B043" />
+        <path
+            android:pathData="M 112,256 L 400,256"
+            android:strokeWidth="30"
+            android:strokeAlpha="0.24"
+            android:strokeLineCap="round"
+            android:strokeColor="#52B043" />
+        <path
+            android:pathData="M 140,396 C 174,306 214,288 256,288 C 298,288 338,306 372,396"
+            android:strokeWidth="44"
+            android:strokeAlpha="0.20"
+            android:strokeLineCap="round"
+            android:strokeColor="#289628" />
+
+        <!-- the emblem -->
+        <path
+            android:pathData="M 140,116 C 174,206 214,224 256,224 C 298,224 338,206 372,116"
+            android:strokeWidth="22"
+            android:strokeLineCap="round">
+            <aapt:attr name="android:strokeColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="140"
+                    android:startY="116"
+                    android:endX="372"
+                    android:endY="224"
+                    android:startColor="#8AF079"
+                    android:centerColor="#52B043"
+                    android:endColor="#289628" />
+            </aapt:attr>
+        </path>
+        <path
+            android:pathData="M 112,256 L 400,256"
+            android:strokeWidth="13"
+            android:strokeLineCap="round">
+            <aapt:attr name="android:strokeColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="112"
+                    android:startY="256"
+                    android:endX="400"
+                    android:endY="256"
+                    android:startColor="#80107C10"
+                    android:centerColor="#C0FFB5"
+                    android:endColor="#80107C10" />
+            </aapt:attr>
+        </path>
+        <path
+            android:pathData="M 140,396 C 174,306 214,288 256,288 C 298,288 338,306 372,396"
+            android:strokeWidth="22"
+            android:strokeLineCap="round">
+            <aapt:attr name="android:strokeColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="140"
+                    android:startY="396"
+                    android:endX="372"
+                    android:endY="288"
+                    android:startColor="#107C10"
+                    android:centerColor="#1E8E1E"
+                    android:endColor="#52B043" />
+            </aapt:attr>
+        </path>
+    </group>
+</vector>
