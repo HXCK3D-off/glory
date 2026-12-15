@@ -254,7 +254,10 @@ pub fn unify_typed_aliases(words: &mut Vec<u32>) -> Option<String> {
 
     // The keeper: the float view, because the host's own view is made for a float or UNORM
     // format and Vulkan lets a shader sample one only through a float image.
-    let mut rewrites: Vec<(Vec<u32>, u32, u32)> = Vec::new();
+    // (the variables to redirect, their image type, the keeper's image type, the keeper's
+    // variable): the keeper's variable is the one from this group, not one found later by
+    // image type across the whole module.
+    let mut rewrites: Vec<(Vec<u32>, u32, u32, u32)> = Vec::new();
     let mut report = Vec::new();
     for ((set, binding), members) in aliased {
         if let Some((image, _)) = members.iter().find(|(image, _)| !types.readable_image(*image)) {
@@ -262,21 +265,25 @@ pub fn unify_typed_aliases(words: &mut Vec<u32>) -> Option<String> {
                 "set={set} binding={binding}: image {image} is not a sampled 2D image"
             ));
         }
-        let Some((keeper, _)) = members.iter().find(|(image, _)| {
-            types
-                .sampled_type(*image)
-                .is_some_and(|scalar| types.is_float(scalar))
-        }) else {
+        let Some((keeper, keeper_variable)) = members
+            .iter()
+            .find(|(image, _)| {
+                types
+                    .sampled_type(*image)
+                    .is_some_and(|scalar| types.is_float(scalar))
+            })
+            .map(|(image, variable)| (*image, *variable))
+        else {
             return decline(format!(
                 "set={set} binding={binding} members={} no float image to keep",
                 members.len()
             ));
         };
         for (image, variable) in members {
-            if image == keeper {
+            if *image == keeper {
                 continue;
             }
-            rewrites.push((vec![*variable], *image, *keeper));
+            rewrites.push((vec![*variable], *image, keeper, keeper_variable));
         }
         report.push(format!(
             "set={set} binding={binding} kept={keeper} rewrote={}",
@@ -292,9 +299,12 @@ pub fn unify_typed_aliases(words: &mut Vec<u32>) -> Option<String> {
     let mut pointer_map: Vec<(u32, u32)> = Vec::new();
     let mut sampled_map: Vec<(u32, u32)> = Vec::new();
     let mut result_map: Vec<(u32, u32)> = Vec::new();
-    for (variables, image, keeper) in &rewrites {
+    // Which keeper variable each aliased variable is redirected to, from its own group.
+    let mut keeper_variables: Vec<(u32, u32)> = Vec::new();
+    for (variables, image, keeper, keeper_variable) in &rewrites {
         for variable in variables {
             alias_variables.push(*variable);
+            keeper_variables.push((*variable, *keeper_variable));
         }
         alias_images.push(*image);
         image_map.push((*image, *keeper));
@@ -357,6 +367,13 @@ pub fn unify_typed_aliases(words: &mut Vec<u32>) -> Option<String> {
 
     // The rewrite, assembled instruction by instruction so a word count can change where an
     // operand is dropped (the entry point's interface list).
+    // The values reached from an aliased variable: its access chains, the loads through them,
+    // and the sampled images built from those loads. A load or a sample that is not one of
+    // these keeps its declared types, which is what stops this pass rewriting another
+    // binding that happens to declare the same image type.
+    let mut alias_chains: Vec<u32> = Vec::new();
+    let mut alias_loads: Vec<u32> = Vec::new();
+    let mut alias_sampled: Vec<u32> = Vec::new();
     let mut rewritten: Vec<u32> = Vec::with_capacity(words.len());
     rewritten.extend_from_slice(&words[..5]);
     for instruction in &instructions {
@@ -392,17 +409,19 @@ pub fn unify_typed_aliases(words: &mut Vec<u32>) -> Option<String> {
                     let variable = alias_variables[index];
                     let keeper = rewrites
                         .iter()
-                        .find(|(variables, _, _)| variables.contains(&variable))
-                        .map(|(_, _, keeper)| *keeper);
+                        .find(|(variables, _, _, _)| variables.contains(&variable))
+                        .map(|(_, _, keeper, _)| *keeper);
                     let Some(keeper) = keeper else {
                         return decline(format!("alias {variable} lost its keeper"));
                     };
                     // The base becomes the keeper's variable, and the chain's own pointer type
                     // becomes a pointer to the keeper's image.
-                    let keeper_variable = named
+                    // The keeper's variable from this alias group: a search by image type finds another
+                    // binding that shares the type and the chain then samples that binding's resources.
+                    let keeper_variable = keeper_variables
                         .iter()
-                        .find(|(_, _, _, image)| *image == keeper)
-                        .map(|(variable, _, _, _)| *variable);
+                        .find(|(alias, _)| *alias == variable)
+                        .map(|(_, keeper)| *keeper);
                     let Some(keeper_variable) = keeper_variable else {
                         return decline(format!("no variable holds the keeper {keeper}"));
                     };
@@ -413,8 +432,13 @@ pub fn unify_typed_aliases(words: &mut Vec<u32>) -> Option<String> {
                         return decline(format!("no keeper pointer for chain type {pointer}"));
                     };
                     operands[0] = converted;
-                    operands[2] = keeper_variable;
-                }
+                            operands[2] = keeper_variable;
+                            // The chain's own result is now rooted at the keeper, and only its loads are
+                            // rewritten below.
+                            if let Some(result) = operands.get(1).copied() {
+                                alias_chains.push(result);
+                            }
+                        }
                 rewritten.push(((operands.len() as u32 + 1) << 16) | opcode);
                 rewritten.extend_from_slice(&operands);
                 continue;
@@ -425,11 +449,22 @@ pub fn unify_typed_aliases(words: &mut Vec<u32>) -> Option<String> {
                 if operands.get(2).is_some_and(|pointer| alias_variables.contains(pointer)) {
                     return decline("a load takes the alias variable directly".to_owned());
                 }
-                if let Some(result) = operands.first().copied() {
-                    if let Some(converted) = replaced(&image_map, result) {
-                        operands[0] = converted;
-                    } else if let Some(converted) = replaced(&sampled_map, result) {
-                        operands[0] = converted;
+                // Only a load through one of the alias group's own chains is re-typed: another
+                // binding's pointer still points at its own image, and changing the load's result
+                // type there leaves the module invalid.
+                let rooted = operands
+                    .get(2)
+                    .is_some_and(|pointer| alias_chains.contains(pointer));
+                if rooted {
+                    if let Some(result) = operands.first().copied() {
+                        if let Some(converted) = replaced(&image_map, result) {
+                            operands[0] = converted;
+                        } else if let Some(converted) = replaced(&sampled_map, result) {
+                            operands[0] = converted;
+                        }
+                    }
+                    if let Some(result) = operands.get(1).copied() {
+                        alias_loads.push(result);
                     }
                 }
                 rewritten.push(((operands.len() as u32 + 1) << 16) | opcode);
@@ -446,11 +481,19 @@ pub fn unify_typed_aliases(words: &mut Vec<u32>) -> Option<String> {
             }
             OP_SAMPLED_IMAGE => {
                 let mut operands = operands;
-                if let Some(result) = operands.first().copied() {
-                    if let Some(converted) = replaced(&sampled_map, result) {
-                        operands[0] = converted;
-                    } else if alias_images.contains(&result) {
-                        return decline("a sampled image of an alias type".to_owned());
+                // The sampled image of an alias load is the keeper's type; one built from another
+                // binding's load is left as its module declared it.
+                let rooted = operands
+                    .get(2)
+                    .is_some_and(|image| alias_loads.contains(image));
+                if rooted {
+                    if let Some(result) = operands.first().copied() {
+                        if let Some(converted) = replaced(&sampled_map, result) {
+                            operands[0] = converted;
+                        }
+                    }
+                    if let Some(result) = operands.get(1).copied() {
+                        alias_sampled.push(result);
                     }
                 }
                 rewritten.push(((operands.len() as u32 + 1) << 16) | opcode);
@@ -464,9 +507,16 @@ pub fn unify_typed_aliases(words: &mut Vec<u32>) -> Option<String> {
             | OP_IMAGE_FETCH
             | OP_IMAGE_READ => {
                 let mut operands = operands;
-                if let Some(result) = operands.first().copied() {
-                    if let Some(converted) = replaced(&result_map, result) {
-                        operands[0] = converted;
+                // The result type follows the alias only for a sample of an alias-rooted image: the
+                // module-wide map would change an unrelated fetch whose result type matches.
+                let rooted = operands.get(2).is_some_and(|image| {
+                    alias_loads.contains(image) || alias_sampled.contains(image)
+                });
+                if rooted {
+                    if let Some(result) = operands.first().copied() {
+                        if let Some(converted) = replaced(&result_map, result) {
+                            operands[0] = converted;
+                        }
                     }
                 }
                 rewritten.push(((operands.len() as u32 + 1) << 16) | opcode);
