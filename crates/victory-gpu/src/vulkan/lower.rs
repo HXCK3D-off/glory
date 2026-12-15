@@ -769,7 +769,9 @@ pub fn lower_i64_island(words: &mut Vec<u32>) -> Result<String, String> {
         None => {
             let id = words[3];
             let at = constant_section_end(words);
-            words.splice(at..at, vec![(3 << 16) | OP_TYPE_STRUCT, id, uint, uint]);
+            // Four words: the header, the result id and two member types. A declared length of
+            // three makes the second member type the next instruction's header.
+            words.splice(at..at, vec![(4 << 16) | OP_TYPE_STRUCT, id, uint, uint]);
             words[3] = id + 1;
             id
         }
@@ -956,8 +958,22 @@ pub fn lower_i64_island(words: &mut Vec<u32>) -> Result<String, String> {
                 };
                 if amount == 0 {
                     halves.push((result, hi, lo));
-                } else if amount >= 32 {
+                } else if amount >= 64 {
+                    // Everything left shifts out.
+                    halves.push((result, zero, zero));
+                } else if amount >= 32 && amount == 32 {
                     halves.push((result, lo, zero));
+                } else if amount > 32 {
+                    // A shift of 32 + m, not of 32: the low half keeps its own shift and the high
+                    // half is that carry plus the high half shifted down by 32 - m.
+                    let m = amount - 32;
+                    let left = u32_of(m).ok_or_else(|| "no constant m".to_owned())?;
+                    let right = u32_of(32 - m).ok_or_else(|| "no constant 32-m".to_owned())?;
+                    let (low, carry, high) = (next(), next(), next());
+                    out.extend(emit(OP_SHIFT_LEFT_LOGICAL, &[uint, low, lo, left]));
+                    out.extend(emit(OP_SHIFT_RIGHT_LOGICAL, &[uint, carry, hi, right]));
+                    out.extend(emit(OP_BITWISE_OR, &[uint, high, low, carry]));
+                    halves.push((result, high, low));
                 } else {
                     let left = u32_of(amount).ok_or_else(|| "no constant k".to_owned())?;
                     let right = u32_of(32 - amount).ok_or_else(|| "no constant 32-k".to_owned())?;
@@ -979,8 +995,22 @@ pub fn lower_i64_island(words: &mut Vec<u32>) -> Result<String, String> {
                 };
                 if amount == 0 {
                     halves.push((result, hi, lo));
-                } else if amount >= 32 {
+                } else if amount >= 64 {
+                    halves.push((result, zero, zero));
+                } else if amount == 32 {
                     halves.push((result, zero, hi));
+                } else if amount > 32 {
+                    // A shift of 32 + m: the high half shifts down by m and the low half is that
+                    // carry along with its own shift by m.
+                    let m = amount - 32;
+                    let right = u32_of(m).ok_or_else(|| "no constant m".to_owned())?;
+                    let left = u32_of(32 - m).ok_or_else(|| "no constant 32-m".to_owned())?;
+                    let (high, carry, low_shifted, low) = (next(), next(), next(), next());
+                    out.extend(emit(OP_SHIFT_RIGHT_LOGICAL, &[uint, high, hi, right]));
+                    out.extend(emit(OP_SHIFT_LEFT_LOGICAL, &[uint, carry, hi, left]));
+                    out.extend(emit(OP_SHIFT_RIGHT_LOGICAL, &[uint, low_shifted, lo, right]));
+                    out.extend(emit(OP_BITWISE_OR, &[uint, low, low_shifted, carry]));
+                    halves.push((result, high, low));
                 } else {
                     let right = u32_of(amount).ok_or_else(|| "no constant k".to_owned())?;
                     let left = u32_of(32 - amount).ok_or_else(|| "no constant 32-k".to_owned())?;
@@ -1040,30 +1070,33 @@ pub fn lower_i64_island(words: &mut Vec<u32>) -> Result<String, String> {
             OP_U_GREATER_THAN_EQUAL | OP_U_GREATER_THAN | OP_U_LESS_THAN
             | OP_U_LESS_THAN_EQUAL | OP_I_EQUAL | OP_INOT_EQUAL => {
                 // One side must be a constant whose high half is zero; the low comparison then
-                // decides unless the high half answers it outright.
-                let constant = operands
-                    .iter()
-                    .find_map(|operand| longs.iter().find_map(|ty| value_of(*ty, *operand)));
-                let Some(constant) = constant else {
+                // decides unless the high half answers it outright. Both halves are read from the
+                // constant itself: a u32-shaped lookup drops the high half silently, which turns
+                // `x > 0x100000000` into `x > 0`.
+                let found = operands.iter().enumerate().find_map(|(position, operand)| {
+                    wide64
+                        .iter()
+                        .find(|(id, _, _)| id == operand)
+                        .map(|(_, low, high)| (position, *low, *high))
+                });
+                let Some((position, low, high)) = found else {
                     return Err(format!(
                         "word {start}: a 64-bit comparison against another 64-bit value, which this pass does not rewrite"
                     ));
                 };
-                if constant > u32::MAX {
+                if u32_of(high).unwrap_or(u32::MAX) != 0 {
                     return Err(format!(
-                        "word {start}: a 64-bit comparison against {constant}, whose high half is not zero"
+                        "word {start}: a 64-bit comparison against a constant whose high half is not zero"
                     ));
                 }
-                let value = if longs
-                    .iter()
-                    .any(|ty| value_of(*ty, operands[0]).is_some())
-                {
-                    operands[1]
+                // A constant on the left reverses the comparison: `k < x` is `x > k`.
+                let opcode = if position == 0 {
+                    reversed(opcode)
                 } else {
-                    operands[0]
+                    opcode
                 };
-                let k = u32_of(constant)
-                    .ok_or_else(|| format!("no u32 constant {constant} for word {start}"))?;
+                let value = operands[if position == 0 { 1 } else { 0 }];
+                let k = u32_of(low).ok_or_else(|| format!("no u32 constant {low} for word {start}"))?;
                 let (hi, lo) = pair(&halves, value)?;
                 let (test, low_test, answer) = (next(), next(), next());
                 match opcode {
@@ -1237,16 +1270,24 @@ pub fn lower_i64_multiplies(words: &mut Vec<u32>) -> Result<String, String> {
         bound += 1;
         id
     };
-    let struct_type = match struct_type {
-        Some(id) => id,
+    let (struct_type, inserted) = match struct_type {
+        Some(id) => (id, false),
         None => {
             let id = next();
-            let declaration = vec![(3 << 16) | OP_TYPE_STRUCT, id, uint, uint];
+            // Four words, the same count the island's declaration carries.
+            let declaration = vec![(4 << 16) | OP_TYPE_STRUCT, id, uint, uint];
             let at = constant_section_end(words);
             words.splice(at..at, declaration);
-            id
+            (id, true)
         }
     };
+    // The declaration lands above the functions, so every site recorded before it moved by
+    // its length: read at the old offset it takes another instruction's operands.
+    if inserted {
+        for site in &mut sites {
+            site.start += 4;
+        }
+    }
     let emit = |opcode: u32, operands: &[u32]| -> Vec<u32> {
         let mut words = vec![((operands.len() as u32 + 1) << 16) | opcode];
         words.extend_from_slice(operands);
@@ -1266,7 +1307,15 @@ pub fn lower_i64_multiplies(words: &mut Vec<u32>) -> Result<String, String> {
             next(),
             next(),
         );
-        let (p, p_hi, q, q_lo, r, r_lo) = (next(), next(), next(), next(), next(), next());
+        let (p, p_lo, p_hi, q, q_lo, r, r_lo) = (
+            next(),
+            next(),
+            next(),
+            next(),
+            next(),
+            next(),
+            next(),
+        );
         let (high1, high, high_wide, high_shifted, low_wide) = (next(), next(), next(), next(), next());
         let mut out: Vec<u32> = Vec::new();
         out.extend(emit(OP_U_CONVERT, &[uint, a_lo, a]));
@@ -1276,6 +1325,7 @@ pub fn lower_i64_multiplies(words: &mut Vec<u32>) -> Result<String, String> {
         out.extend(emit(OP_SHIFT_RIGHT_LOGICAL, &[long, b_hi_shifted, b, long_32]));
         out.extend(emit(OP_U_CONVERT, &[uint, b_hi, b_hi_shifted]));
         out.extend(emit(OP_UMUL_EXTENDED, &[struct_type, p, a_lo, b_lo]));
+        out.extend(emit(OP_COMPOSITE_EXTRACT, &[uint, p_lo, p, 0]));
         out.extend(emit(OP_COMPOSITE_EXTRACT, &[uint, p_hi, p, 1]));
         out.extend(emit(OP_UMUL_EXTENDED, &[struct_type, q, a_lo, b_hi]));
         out.extend(emit(OP_COMPOSITE_EXTRACT, &[uint, q_lo, q, 0]));
@@ -1285,7 +1335,9 @@ pub fn lower_i64_multiplies(words: &mut Vec<u32>) -> Result<String, String> {
         out.extend(emit(OP_I_ADD, &[uint, high, high1, r_lo]));
         out.extend(emit(OP_U_CONVERT, &[long, high_wide, high]));
         out.extend(emit(OP_SHIFT_LEFT_LOGICAL, &[long, high_shifted, high_wide, long_32]));
-        out.extend(emit(OP_U_CONVERT, &[long, low_wide, a_lo]));
+        // The low 64 bits are (a_lo * b_lo) in the low half and the two cross terms in the
+        // high one: widening a_lo here returns the operand rather than the product.
+        out.extend(emit(OP_U_CONVERT, &[long, low_wide, p_lo]));
         // The multiply's own result id is defined by the re-pack, so no use has to be rewritten.
         out.extend(emit(OP_BITWISE_OR, &[long, result, high_shifted, low_wide]));
         replacements.push((site.start, site.length, out));
@@ -1301,6 +1353,17 @@ pub fn lower_i64_multiplies(words: &mut Vec<u32>) -> Result<String, String> {
         "{} 64-bit multiply(s) replaced by 32-bit partial products",
         sites.len()
     ))
+}
+
+/// The comparison that means the same thing with its operands the other way round.
+fn reversed(opcode: u32) -> u32 {
+    match opcode {
+        OP_U_GREATER_THAN => OP_U_LESS_THAN,
+        OP_U_LESS_THAN => OP_U_GREATER_THAN,
+        OP_U_GREATER_THAN_EQUAL => OP_U_LESS_THAN_EQUAL,
+        OP_U_LESS_THAN_EQUAL => OP_U_GREATER_THAN_EQUAL,
+        other => other,
+    }
 }
 
 /// Whether a 64-bit integer type is unsigned.
