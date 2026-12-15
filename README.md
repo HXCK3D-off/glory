@@ -1,6 +1,6 @@
-# A GDK compatibility layer for Android
+# Glory — a GDK compatibility layer for Android
 
-An Android host, a Vulkan backend, and a high-level emulation layer for titles
+Glory is an Android host, a Vulkan backend, and a high-level emulation layer for titles
 built against the Microsoft GDK for Xbox, grown out of the Android fork of
 [VIctory](https://github.com/Marvisak/VIctory). Three pieces, in three states:
 the GPU half draws the title's own shaders on the phone, the CPU half now
@@ -145,9 +145,10 @@ builds `libvictory_android.so`, stages it beside the manifest and (with
 
 `-Ndk`, `-Sdk` and `-JavaHome` are optional when `ANDROID_NDK_HOME`,
 `ANDROID_HOME` and `JAVA_HOME` already point at them. There is no Gradle
-project to run by hand: `android/` is a two-file Gradle build whose only
-JNI library is the one the script stages, and the activity is the framework's
-own `android.app.NativeActivity`, so there is no Java or Kotlin in the app.
+project to run by hand: `android/` is a small Gradle build whose JNI libraries
+are the ones the script stages. The app has two activities — the launcher, which
+is ordinary Java, and the title's, which is the framework's own
+`android.app.NativeActivity`.
 
 To build the library alone, without the APK:
 
@@ -159,13 +160,16 @@ To build the library alone, without the APK:
 
 ```bash
 adb install -r android/app/build/outputs/apk/debug/app-debug.apk
-adb shell am start -n com.victory.android/android.app.NativeActivity
+adb shell am start -n com.victory.android/.LauncherActivity
 adb logcat -s victory:V
 ```
 
-The app is `com.victory.android`; its whole surface is `libvictory_android.so`
-plus a manifest. Dropping the title's own shaders in is optional — without them
-the host draws the shader it ships — but it is the point of the exercise:
+The app is `com.victory.android` (the package id predates the name and is kept
+because the loader's data directory, the run scripts and every existing window
+depend on it). What you see is the launcher: five tabs, one of which starts the
+title. The title's surface is `libvictory_android.so` plus its manifest entry.
+Dropping the title's own shaders in is optional — without them the host draws the
+shader it ships — but it is the point of the exercise:
 
 ```bash
 # one shader container per program, from your own dump
@@ -207,6 +211,28 @@ title's own barrier is not in the recorded list.
 A flat fill in the title's clear colour is what this host drew before the title
 was driving it. That is no longer what is on screen, and the difference is the
 point of the exercise.
+
+## The launcher
+
+The app opens on Glory's own launcher, which is where every setting lives. It is
+ordinary Java on platform views — no Compose, no AndroidX, no image assets, and
+no work on the frame path — and it writes the two files the loader already reads
+(`files/victory/loader.env` and `loader.args`) rather than inventing a channel.
+
+| tab | what it does |
+| --- | --- |
+| **Play** | starts a run and shows what the last one did: the title's size, the overlay permission, the tunnel, safe mode, the HUD, and the record of the last run |
+| **Settings** | the file source (on-device, adb stream, hybrid), the reported console and its two memory ranges, the reported resolution, safe mode, and the files the loader reads |
+| **Overlay** | the overlay permission, a preview of the HUD's own lines, and where the HUD sits, how big it is and which rows it shows |
+| **Tools** | exports a report, captures the launcher's window, and the logcat grant |
+| **Status** | how far the port has got — the figure, what works, what is blocked, what is next — plus the phone and the last run, read live |
+
+The Status tab's figure and lists are **generated**: they come from the `progress`
+block in `docs/bringup-state.md`, `cargo xtask progress` writes
+`android/app/src/main/assets/progress.properties` from it, the Android build runs
+that step itself, and a test fails when the committed asset and the block
+disagree. The number on the phone is the number in the record, or the build says
+so.
 ## Logs from the device
 
 ```
@@ -230,7 +256,7 @@ victory_android::render: presenting frames=312 fps=62.2 extent=3120x1440 queue=0
 ```
 cargo test -p victory-gpu vulkan::        19 passed
 cargo test -p victory-gpu                339 passed, 2 failed
-cargo test -p xtask                        6 passed
+cargo test -p xtask                       15 passed
 cargo check --workspace                   clean
 cargo check --workspace --exclude victory --target aarch64-linux-android
                                           clean
@@ -267,3 +293,12 @@ In the order it is being worked:
 3. **The submit question.** The title records and closes command lists and never
    calls `ExecuteCommandLists`: 20,878 sampled queue dispatches, none of them slot
    10. This port replays closed lists itself, which is why anything is drawn at
+   all — and every pixel number in this document is produced by that replay, not
+   by a submit the title made.
+4. **The UI thread's once-claim.** The startup gate hands its one-time claim to
+   whichever thread runs the predicate first and gives every other thread a false
+   for ever; the UI thread is one of the losers, so its per-thread gate byte is
+   never set and it submits no geometry. Nothing the pipeline does can put a menu
+   on screen until that thread is the winner.
+5. **Input.** Touch and key events reach the host and stop there; nothing builds
+   the title's own input manager, which is why the HUD has no latency row.
