@@ -281,6 +281,12 @@ const MAP_DRAWS_CAP: u64 = 12;
 const MAP_PAGES: u64 = 8192;
 
 /// The first dword of every scanned page that holds anything, and where the first of them is.
+///
+/// The sample is four bytes at each page boundary, not the whole page: a 174 MB buffer is
+/// 44,544 pages, and reading all of it on every draw costs more than the frame does. The
+/// returned count is pages sampled and the note says so in words, so an empty answer is a
+/// statement about the head dword of each sampled page and never a claim about the range.
+/// A page this host cannot read is counted as unreadable rather than as empty.
 fn map_scan(read: Reader<'_>, address: u64, bytes: u64) -> (u64, u64, u64, String) {
     let pages = bytes / 4096;
     if address == 0 || pages == 0 {
@@ -288,19 +294,30 @@ fn map_scan(read: Reader<'_>, address: u64, bytes: u64) -> (u64, u64, u64, Strin
     }
     let limit = pages.min(MAP_PAGES);
     let mut nonzero = 0u64;
+    let mut unreadable = 0u64;
     let mut first = String::new();
     let mut word = [0u8; 4];
     for page in 0..limit {
         let at = address + page * 4096;
-        if read(at, &mut word) && word != [0u8; 4] {
-            nonzero += 1;
-            if first.is_empty() {
-                first = format!("off=0x{:x} dword=0x{:08x}", page * 4096, u32::from_le_bytes(word));
+        if read(at, &mut word) {
+            if word != [0u8; 4] {
+                nonzero += 1;
+                if first.is_empty() {
+                    first = format!(
+                        "off=0x{:x} dword=0x{:08x}",
+                        page * 4096,
+                        u32::from_le_bytes(word)
+                    );
+                }
             }
+        } else {
+            unreadable += 1;
         }
     }
     if first.is_empty() {
-        first = "none: no scanned page holds a dword".to_owned();
+        first = format!(
+            "none: no sampled page's first four bytes are nonzero (head sample, unreadable={unreadable})"
+        );
     }
     (pages, limit, nonzero, first)
 }
@@ -490,8 +507,13 @@ fn enumerate_draw(
             offset = format_args!("0x{offset:x}"),
             bytes,
             pages,
-            read_pages,
-            nonzero_pages = %if read_pages == 0 { "cannot compute".to_owned() } else { format!("{nonzero}") },
+            sampled_pages = read_pages,
+            sample = "head 4 bytes of each page",
+            nonzero_sampled_pages = %if read_pages == 0 {
+                "cannot compute".to_owned()
+            } else {
+                format!("{nonzero}")
+            },
             first_nonzero = %first,
             how,
             note = %row.note,
@@ -4107,7 +4129,14 @@ impl Executor {
         let made = (|| -> Result<()> {
             let create = vk::BufferCreateInfo::default()
                 .size(wanted)
-                .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC)
+                // The fill below copies into this buffer, so a copy's destination has to be
+                // created with TRANSFER_DST: without it the upload is invalid and the data
+                // is undefined.
+                .usage(
+                    vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::TRANSFER_DST
+                        | vk::BufferUsageFlags::TRANSFER_SRC,
+                )
                 .sharing_mode(vk::SharingMode::EXCLUSIVE);
             let buffer = unsafe { device.create_buffer(&create, None) }.context("a resource buffer")?;
             let needs = unsafe { device.get_buffer_memory_requirements(buffer) };
@@ -7260,6 +7289,10 @@ impl Executor {
         // different one is a pass whose target this host has assigned, and the two numbers
         // beside each other say whether that assignment is the title's.
         let mut last_draw_target: Option<u64> = None;
+        // The rectangle the open pass was given: the title can set a viewport, draw, set
+        // another and draw again inside one pass, and a set made only at pass begin leaves the
+        // second draw in the first draw's rectangle.
+        let mut rect: Option<([f32; 6], [i32; 4])> = None;
         let mut bound: Option<u64> = None;
         // The trace's own budget: which frame a draw belongs to, which states that frame has
         // already printed, and the run's hard cap. Nothing decrements these, and `run_into` is
@@ -7783,11 +7816,15 @@ impl Executor {
                     },
                 ),
                 _ => (
+                    // The console's clip space has y up and Vulkan's has it down, and neither the title's
+                    // modules nor this host's stand-ins adjust y, so the flip is the viewport's: the origin
+                    // moves to the rect's bottom edge and the height is negated. A positive height here
+                    // draws the whole frame upside down.
                     vk::Viewport {
                         x: 0.0,
-                        y: 0.0,
+                        y: extent.height as f32,
                         width: extent.width as f32,
-                        height: extent.height as f32,
+                        height: -(extent.height as f32),
                         min_depth: 0.0,
                         max_depth: 1.0,
                     },
@@ -8110,6 +8147,22 @@ impl Executor {
                     );
                 }
             }
+            let rect_key = (
+                [
+                    draw_viewport.x,
+                    draw_viewport.y,
+                    draw_viewport.width,
+                    draw_viewport.height,
+                    draw_viewport.min_depth,
+                    draw_viewport.max_depth,
+                ],
+                [
+                    draw_area.offset.x,
+                    draw_area.offset.y,
+                    draw_area.extent.width as i32,
+                    draw_area.extent.height as i32,
+                ],
+            );
             let pass_begin = vk::RenderPassBeginInfo::default()
                 .render_pass(draw_pass)
                 .framebuffer(draw_framebuffer)
@@ -8122,9 +8175,13 @@ impl Executor {
                         bound = None;
                     }
                     device.cmd_begin_render_pass(self.command, &pass_begin, vk::SubpassContents::INLINE);
+                    open = Some(draw_pass);
+                    rect = None;
+                }
+                if rect != Some(rect_key) {
                     device.cmd_set_viewport(self.command, 0, &[draw_viewport]);
                     device.cmd_set_scissor(self.command, 0, &[draw_area]);
-                    open = Some(draw_pass);
+                    rect = Some(rect_key);
                 }
                 if bound != Some(key) {
                     device.cmd_bind_pipeline(self.command, vk::PipelineBindPoint::GRAPHICS, draw_pipeline);
@@ -14190,17 +14247,32 @@ impl Executor {
                                     at_180mi = %read_at(180 << 20),
                                     "texel-probe: the bound format, the range it covers, and the title's own dwords at eight offsets"
                                 );
-                                // One pass over the resource in 4 KiB pages: the first page that holds
-                                // anything answers "empty heap" against "data further in" in one line.
+                                // One pass over the resource in 4 KiB pages, each read whole: a page head is not a page,
+                                // and a record at +32 is invisible to a four-byte probe. The first page that holds
+                                // anything answers "empty heap" against "data further in" in one line, and a page this
+                                // host cannot read is counted rather than passed over as empty.
                                 let pages = size / 4096;
                                 let mut first = None;
                                 let mut page = 0u64;
-                                let mut word = [0u8; 4];
+                                let mut unreadable = 0u64;
+                                let mut block = vec![0u8; 4096];
                                 while page < pages {
-                                    if read(address + page * 4096, &mut word)
-                                        && word != [0u8, 0u8, 0u8, 0u8]
-                                    {
-                                        first = Some((page * 4096, u32::from_le_bytes(word)));
+                                    if !read(address + page * 4096, &mut block) {
+                                        unreadable += 1;
+                                        page += 1;
+                                        continue;
+                                    }
+                                    let held = block
+                                        .chunks_exact(4)
+                                        .position(|word| word != [0u8, 0u8, 0u8, 0u8]);
+                                    if let Some(at) = held {
+                                        let word = u32::from_le_bytes([
+                                            block[at * 4],
+                                            block[at * 4 + 1],
+                                            block[at * 4 + 2],
+                                            block[at * 4 + 3],
+                                        ]);
+                                        first = Some((page * 4096 + at as u64 * 4, word));
                                         break;
                                     }
                                     page += 1;
@@ -14212,9 +14284,15 @@ impl Executor {
                                     bytes = size,
                                     pages,
                                     scanned = page.min(pages),
+                                    sample = "every page read whole",
+                                    unreadable,
                                     first_nonzero = first
                                         .map(|(offset, word)| format!("off=0x{offset:x} dword=0x{word:08x}"))
-                                        .unwrap_or_else(|| "none: the resource is empty end to end".to_owned()),
+                                        .unwrap_or_else(|| {
+                                            format!(
+                                                "none: all {pages} pages read whole and every dword is zero (unreadable={unreadable})"
+                                            )
+                                        }),
                                     "texel-scan: the first 4 KiB page of the bound range that holds anything"
                                 );
                                 match super::interface::texel_index_constant(&pixel_words, index as u32, binding.binding) {
