@@ -1930,6 +1930,30 @@ impl Renderer {
                 list
             };
             took += 1;
+            // The batch's stamp is the first list's, and a list offered by a later present is the
+            // next frame's: replayed here it would put its draws and its writes in front of this
+            // frame's present. It is held for the next drain instead, and compared before replay.
+            if let Some(batch) = batch_stamp {
+                if list.present != batch {
+                    self.census.batches_cut += 1;
+                    static CROSSED: AtomicU64 = AtomicU64::new(0);
+                    let cut = CROSSED.fetch_add(1, Ordering::Relaxed);
+                    if cut < 8 || cut % 600 == 0 {
+                        tracing::info!(
+                            at_list = lists,
+                            of_lists = took,
+                            stamp = batch,
+                            next = list.present,
+            "batch ends at a present: the next list is held for the next drain"
+                        );
+                    }
+                    self.held_list = Some(list);
+                    why = "present";
+                    break;
+                }
+            } else {
+                batch_stamp = Some(list.present);
+            }
             // A list that does nothing but run a fullscreen triangle from a state whose
             // fragment module reads no console memory, into a target that already has
             // draws, is the title clearing the image it is about to present. Run in
@@ -2070,27 +2094,6 @@ impl Renderer {
                         );
                     }
                 }
-            }
-            if let Some(batch) = batch_stamp
-                && list.present != batch
-            {
-                self.census.batches_cut += 1;
-                static CROSSED: AtomicU64 = AtomicU64::new(0);
-                let cut = CROSSED.fetch_add(1, Ordering::Relaxed);
-                if cut < 8 || cut % 600 == 0 {
-                    tracing::info!(
-                        at_list = lists,
-                        of_lists = took,
-                        stamp = batch,
-                        next = list.present,
-                        "batch ends at a present: the next list was offered by a later one"
-                    );
-                }
-                why = "present";
-                break;
-            }
-            if batch_stamp.is_none() {
-                batch_stamp = Some(list.present);
             }
         }
         unsafe { executor.flush(&self.device)? };
