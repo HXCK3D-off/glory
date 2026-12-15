@@ -60,13 +60,19 @@ const EXCEPTIONS: &[(&str, &str)] = &[
         "android/gradle/wrapper/gradle-wrapper.jar",
         "Gradle's own bootstrap jar (43 KiB, SHA-256 recorded in docs/asset-policy.md), so `./gradlew` builds the APK without a system Gradle; it is third-party tooling, not data, and nothing else in the tree is a jar",
     ),
+];
+
+/// Paths over the source-size limit, with a reason. An entry here forgives `MAX_FILE_SIZE` and
+/// **nothing else**: every other check still runs, because a file exempted for its length is still
+/// a file that must hold no game data.
+const SIZE_EXCEPTIONS: &[(&str, &str)] = &[
     (
         "docs/bringup-state.md",
-        "the bring-up record, written by this crew: prose we wrote, no game data, and already 848 KiB at the base commit e9a7a4d, so the size check predates it. It is not to be split -- the record is the point, and a document assembled from fragments stops being one (owner's decision, 2026-12-15; docs/asset-policy.md)",
+        "the bring-up record, written by this crew: prose we wrote, no game data, and already 829 KiB at the base commit e9a7a4d, so the size check predates it. It is not to be split -- the record is the point, and a document assembled from fragments stops being one (owner's decision, 2026-12-15; docs/asset-policy.md)",
     ),
     (
         "crates/victory-gpu/src/vulkan/frame.rs",
-        "the Vulkan host's frame source: Rust we wrote, no game data -- the 688-byte captured state stream this check found was removed on 2026-12-15 and its test now builds its own. THIS ENTRY IS TEMPORARY: the file is 883 KiB, and the split into submodules (frame loop and present, descriptors, the draw path, the censuses, the lowering hooks) is the next commit, which removes this entry (owner's decision, 2026-12-15; docs/asset-policy.md)",
+        "the Vulkan host's frame source: Rust we wrote, no game data -- the 688-byte captured state stream this check found was removed on 2026-12-15 and its test now builds its own. THIS ENTRY IS TEMPORARY: the file is 862 KiB, and the split into submodules (frame loop and present, descriptors, the draw path, the censuses, the lowering hooks) is the next commit, which removes this entry (owner's decision, 2026-12-15; docs/asset-policy.md)",
     ),
 ];
 
@@ -92,7 +98,7 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
     // fresh clone. `--staged` sees a partial set, so only the whole tree is
     // checked.
     if !staged {
-        for (path, _) in EXCEPTIONS {
+        for (path, _) in EXCEPTIONS.iter().chain(SIZE_EXCEPTIONS.iter()) {
             if !files.iter().any(|file| file == path) {
                 bail!("{path} is a documented exception, but it is not in the tree");
             }
@@ -100,9 +106,6 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
     }
     let mut violations = Vec::new();
     for path in &files {
-        if EXCEPTIONS.iter().any(|(p, _)| p == path) {
-            continue;
-        }
         let content = if staged {
             let out = Command::new("git")
                 .args(["show", &format!(":{path}")])
@@ -119,6 +122,9 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
             }
         };
         for problem in check(path, &content) {
+            if forgiven(path, content.len(), &problem) {
+                continue;
+            }
             violations.push(format!("{path}: {problem}"));
         }
     }
@@ -191,6 +197,25 @@ fn list_files(root: &Path, staged: bool) -> Result<Vec<String>> {
 }
 
 /// All problems with one file. Pure, for testing.
+/// The one problem an entry in `EXCEPTIONS` forgives.
+fn size_problem(bytes: usize) -> String {
+    format!("{bytes} bytes exceeds the {MAX_FILE_SIZE}-byte limit")
+}
+
+/// Whether this problem is forgiven for this path.
+///
+/// An entry in `EXCEPTIONS` forgives the **size limit and nothing else**: the hex/base64 run, the
+/// literal-run check, the magic-signature check and the NUL check are what this policy exists for,
+/// and a file exempted for its length still has to pass them. Letting an entry switch those off
+/// would have disabled, for the repository's largest file, the detector that found the 688 bytes of
+/// the title's pipeline-state stream.
+fn forgiven(path: &str, bytes: usize, problem: &str) -> bool {
+    if EXCEPTIONS.iter().any(|(exempt, _)| *exempt == path) {
+        return true;
+    }
+    problem == size_problem(bytes) && SIZE_EXCEPTIONS.iter().any(|(exempt, _)| *exempt == path)
+}
+
 pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let mut problems = Vec::new();
     let name = path.rsplit('/').next().unwrap_or(path);
@@ -203,10 +228,7 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
         problems.push("file type not on the allowlist".to_owned());
     }
     if content.len() > MAX_FILE_SIZE {
-        problems.push(format!(
-            "{} bytes exceeds the {MAX_FILE_SIZE}-byte limit",
-            content.len()
-        ));
+        problems.push(size_problem(content.len()));
     }
     for (magic, what) in FORBIDDEN_MAGIC {
         if content.starts_with(magic) {
@@ -270,7 +292,7 @@ fn longest_hex_literal_run(content: &[u8]) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::check;
+    use super::{check, forgiven, size_problem, EXCEPTIONS, MAX_FILE_SIZE, SIZE_EXCEPTIONS};
 
     /// Enforces the policy wherever tests run, even in clones without the hook.
     #[test]
@@ -343,5 +365,36 @@ mod tests {
             table.join(",\n    ")
         );
         assert!(check("src/table.rs", src.as_bytes()).is_empty());
+    }
+
+    /// A size exemption forgives the size limit and nothing else; a data exemption still forgives
+    /// everything, which is the promise its reason makes.
+    #[test]
+    fn a_size_exemption_forgives_only_the_size_limit() {
+        let sized = "crates/victory-gpu/src/vulkan/frame.rs";
+        assert!(SIZE_EXCEPTIONS.iter().any(|(path, _)| *path == sized));
+        assert!(!EXCEPTIONS.iter().any(|(path, _)| *path == sized));
+        let big = MAX_FILE_SIZE + 1;
+        assert!(forgiven(sized, big, &size_problem(big)));
+        assert!(
+            !forgiven(sized, big, "800-character hex/base64 run (embedded data?)"),
+            "a size exemption must not forgive smuggled data"
+        );
+        assert!(!forgiven("crates/x/src/lib.rs", big, &size_problem(big)));
+
+        // The data kind keeps its old meaning: it forgives every check.
+        let data = "crates/victory-dxil/shaders/tri_vs.dxil";
+        assert!(EXCEPTIONS.iter().any(|(path, _)| *path == data));
+        assert!(forgiven(data, 4096, "looks like a shader container"));
+
+        // And the encoded-run check still fires on the size-exempt path, so the forgiveness above
+        // is the only thing between that file and the size limit.
+        let smuggled = format!("let s = \"{}\";", "ab".repeat(400));
+        assert!(
+            check(sized, smuggled.as_bytes())
+                .iter()
+                .any(|problem| problem.contains("embedded data")),
+            "the encoded-run check must still fire on a size-exempt file"
+        );
     }
 }

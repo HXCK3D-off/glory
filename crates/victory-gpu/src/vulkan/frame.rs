@@ -17140,9 +17140,12 @@ mod format_numbers {
         assert_eq!(stream.len(), 688);
         let walked = greedy(&stream).expect("a stream of this length walks");
         assert_eq!(walked.iter().map(|entry| entry.2).sum::<usize>(), 688);
-        let (at, count) = layout_pair(&stream, PipelineKind::Stream).expect("it names a layout subobject");
-        assert!(count <= 32, "a count this host can walk: {count}");
-        assert!(at == 0 || at > 0x10000, "a pair is either null or an address: 0x{at:x}");
+        // The stream is built here, so the pair is known: an exact assertion, because a read at
+        // the wrong offset answers inside any bounds a test could state.
+        assert_eq!(
+            layout_pair(&stream, PipelineKind::Stream),
+            Some((0x7f00100040, 3))
+        );
     }
 
     use super::*;

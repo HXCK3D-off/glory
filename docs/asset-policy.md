@@ -25,7 +25,9 @@ In any form (files, string literals, fixtures, snapshots, docs):
 
 ## The exceptions
 
-Four files, each entered in `xtask/src/policy.rs` with its reason:
+Six files, each entered in `xtask/src/policy.rs` with its reason. Four are data of a kind the
+policy exists to allow; the last two are **size-only** exemptions, and the section after the
+list says exactly what they forgive:
 
 * `crates/victory-formats/src/bcpack-tables.bin` (about 78 KB): the constant
   tables of the BCPack format (entropy models, index rank tables, control
@@ -78,15 +80,19 @@ user's dump), `test_titles`, and `cache_dir` for everything derived
 ## The two size exceptions, 2026-12-15
 
 - **`docs/bringup-state.md`** is over the 640 KiB source limit and stays there. It is
-  prose this crew wrote, it holds no game data, and it was already over at `e9a7a4d`.
+  prose this crew wrote, it holds no game data, and it was already 829 KiB at `e9a7a4d`.
   The record is the point: a document assembled from fragments stops being one.
 - **`crates/victory-gpu/src/vulkan/frame.rs`** is over the limit **temporarily**. The
   same commit that found this also removed the one thing the policy exists for: 688
   bytes of the title's own pipeline-state stream, which had been copied into a test as a
   1,376-character hex literal. That literal is gone and the test builds its own stream.
-  The file is 883 KiB because `impl Executor` is one block of 11,651 lines; splitting it
-  is a visibility sweep over its methods, and the entry comes out with the commit that
-  does it.
+  The file is 862 KiB (882,437 bytes) because `impl Executor` is one block of 11,651
+  lines; splitting it is a visibility sweep over its methods, and the entry comes out with
+  the commit that does it.
+
+Neither size exemption forgives anything else: the hex/base64 run, the literal-run check, the
+magic-signature check and the NUL check still run on both files, because a file exempted for
+its length is still a file that must hold no game data.
 
 ## If something slips through
 
