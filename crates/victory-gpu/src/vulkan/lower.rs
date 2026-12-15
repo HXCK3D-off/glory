@@ -747,6 +747,13 @@ pub fn lower_i64_island(words: &mut Vec<u32>) -> Result<String, String> {
                 if let Some(amount) = amount {
                     wanted.push(amount);
                     wanted.push(32u32.saturating_sub(amount));
+                    // A shift of 32 + m needs m and 32 - m, and `32 - amount` clamps those away above
+                    // 32: without them the branch below has no constant to shift by and declines.
+                    if amount > 32 && amount < 64 {
+                        let m = amount - 32;
+                        wanted.push(m);
+                        wanted.push(32 - m);
+                    }
                 }
             }
             _ => {}
@@ -964,16 +971,14 @@ pub fn lower_i64_island(words: &mut Vec<u32>) -> Result<String, String> {
                 } else if amount >= 32 && amount == 32 {
                     halves.push((result, lo, zero));
                 } else if amount > 32 {
-                    // A shift of 32 + m, not of 32: the low half keeps its own shift and the high
-                    // half is that carry plus the high half shifted down by 32 - m.
+                    // A left shift of 32 + m: every bit of the low word has left it, so the low word
+                    // is zero, and the high word is the low word shifted by m. The high word's own bits
+                    // land at 64 + m and are gone, so nothing of it survives.
                     let m = amount - 32;
                     let left = u32_of(m).ok_or_else(|| "no constant m".to_owned())?;
-                    let right = u32_of(32 - m).ok_or_else(|| "no constant 32-m".to_owned())?;
-                    let (low, carry, high) = (next(), next(), next());
-                    out.extend(emit(OP_SHIFT_LEFT_LOGICAL, &[uint, low, lo, left]));
-                    out.extend(emit(OP_SHIFT_RIGHT_LOGICAL, &[uint, carry, hi, right]));
-                    out.extend(emit(OP_BITWISE_OR, &[uint, high, low, carry]));
-                    halves.push((result, high, low));
+                    let high = next();
+                    out.extend(emit(OP_SHIFT_LEFT_LOGICAL, &[uint, high, lo, left]));
+                    halves.push((result, high, zero));
                 } else {
                     let left = u32_of(amount).ok_or_else(|| "no constant k".to_owned())?;
                     let right = u32_of(32 - amount).ok_or_else(|| "no constant 32-k".to_owned())?;
@@ -1084,7 +1089,9 @@ pub fn lower_i64_island(words: &mut Vec<u32>) -> Result<String, String> {
                         "word {start}: a 64-bit comparison against another 64-bit value, which this pass does not rewrite"
                     ));
                 };
-                if u32_of(high).unwrap_or(u32::MAX) != 0 {
+                // `high` is the word pulled from the module, so this is the value: u32_of returns an
+                // id, and an id is never zero.
+                if high != 0 {
                     return Err(format!(
                         "word {start}: a 64-bit comparison against a constant whose high half is not zero"
                     ));
