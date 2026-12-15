@@ -1312,7 +1312,10 @@ impl Renderer {
             let arena = (u64::from(pc2) << 32) | u64::from(pc1);
             let arena_page = arena & !0xFFFFu64;
             static ARENA_LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            if arena_page != 0 && ARENA_LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+            let arena_lines = ARENA_LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // The budget bounds the prints, not the work: gating the translation and the fill on it
+            // bound the window for eight calls and then quietly left it on the old range.
+            if arena_page != 0 {
                 // The arena is a console VA: translate it through the loader's own tables and fill from the
                 // range that answers. No silent fallback — a window filled from somewhere else has been
                 // masking this for hours, so an unbacked arena says so and leaves the window alone.
@@ -1335,15 +1338,17 @@ impl Renderer {
                         2 => "placed",
                         _ => "other",
                     };
-                    tracing::warn!(
-                        arena = format_args!("0x{arena:x}"),
-                        host = format_args!("0x{host:x}"),
-                        bytes = size,
-                        kind = source,
-                        covered,
-                        readable,
-                        "arena-va: the console VA the push constants name, and the host range it translates to"
-                    );
+                    if arena_lines < 8 {
+                        tracing::warn!(
+                            arena = format_args!("0x{arena:x}"),
+                            host = format_args!("0x{host:x}"),
+                            bytes = size,
+                            kind = source,
+                            covered,
+                            readable,
+                            "arena-va: the console VA the push constants name, and the host range it translates to"
+                        );
+                    }
                     if readable == 0 {
                         static UNBACKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                         if UNBACKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
@@ -1390,29 +1395,31 @@ impl Renderer {
                 } else {
                     [0u32; 4]
                 };
-                tracing::warn!(
-                    pc_base = format_args!("0x{arena:x}"),
-                    page = format_args!("0x{arena_page:x}"),
-                    bias = format_args!("0x{bias:016x}"),
-                    readable_pages = readable,
-                    source,
-                    base_from,
-                    first_dwords = %(0..4)
-                        .map(|at| format!("{:08x}", word(&bytes, at)))
-                        .collect::<Vec<_>>()
-                        .join(","),
-                    r0 = format_args!("0x{r0:08x}"),
-                    r1 = format_args!("0x{r1:08x}"),
-                    record_index = format_args!("0x{second:08x}"),
-                    within_window = if within { "yes" } else { "no" },
-                    colour_record_empty = if colour.iter().all(|word| *word == 0) { "yes" } else { "no" },
-                    colour = %colour
-                        .iter()
-                        .map(|word| format!("{word:08x}"))
-                        .collect::<Vec<_>>()
-                        .join(","),
-                    "window-bind: the window bound at the base the push constants name, and the record the module resolves from it"
-                );
+                if arena_lines < 8 {
+                    tracing::warn!(
+                        pc_base = format_args!("0x{arena:x}"),
+                        page = format_args!("0x{arena_page:x}"),
+                        bias = format_args!("0x{bias:016x}"),
+                        readable_pages = readable,
+                        source,
+                        base_from,
+                        first_dwords = %(0..4)
+                            .map(|at| format!("{:08x}", word(&bytes, at)))
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        r0 = format_args!("0x{r0:08x}"),
+                        r1 = format_args!("0x{r1:08x}"),
+                        record_index = format_args!("0x{second:08x}"),
+                        within_window = if within { "yes" } else { "no" },
+                        colour_record_empty = if colour.iter().all(|word| *word == 0) { "yes" } else { "no" },
+                        colour = %colour
+                            .iter()
+                            .map(|word| format!("{word:08x}"))
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        "window-bind: the window bound at the base the push constants name, and the record the module resolves from it"
+                    );
+                }
                 arena_bind = Some((arena_page, bias, bytes));
             }
         }
