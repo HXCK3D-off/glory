@@ -333,14 +333,17 @@ final class Ui {
     static LinearLayout check(Context context, String text) {
         LinearLayout row = new LinearLayout(context);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
+        // The tick belongs on the first line of a paragraph that may run to three.
+        row.setGravity(Gravity.TOP);
         row.setPadding(0, dp(context, 9), 0, 0);
         TextView mark = text(context, "\u2713", 12, ON_ACCENT);
         mark.setGravity(Gravity.CENTER);
         mark.setTypeface(Typeface.DEFAULT_BOLD);
         mark.setBackground(circle(ACCENT));
         int size = dp(context, 20);
-        row.addView(mark, new LinearLayout.LayoutParams(size, size));
+        LinearLayout.LayoutParams markParams = new LinearLayout.LayoutParams(size, size);
+        markParams.topMargin = dp(context, 1);
+        row.addView(mark, markParams);
         TextView words = text(context, text, 14, TEXT);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0,
             ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
@@ -583,7 +586,9 @@ final class Ui {
         Switch control = new Switch(context);
         int[][] states = {{android.R.attr.state_checked}, {}};
         control.setThumbTintList(new ColorStateList(states, new int[]{0xFFFFFFFF, FAINT}));
-        control.setTrackTintList(new ColorStateList(states, new int[]{ACCENT, 0xFF2A2F31}));
+        // The platform draws the track at half alpha, so the tint is a lighter green than
+        // the rest of the screen to come out looking like it.
+        control.setTrackTintList(new ColorStateList(states, new int[]{0xFF74DF85, 0xFF2A2F31}));
         control.setChecked(checked);
         control.setOnCheckedChangeListener(listener);
         row.addView(control, new LinearLayout.LayoutParams(
