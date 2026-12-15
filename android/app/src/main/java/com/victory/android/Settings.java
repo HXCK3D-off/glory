@@ -29,11 +29,11 @@ public final class Settings {
     /** How the title's data reaches it. */
     public enum Streaming {
         /** Files on the phone, read directly. {@code source:local}. */
-        LOCAL("source:local", "On-device files"),
+        LOCAL("source:local", "On-Device"),
         /** The tunnel's file service. {@code source:stream}. */
-        STREAM("source:stream", "File streaming"),
+        STREAM("source:stream", "ADB Stream"),
         /** Local first, tunnel when the file is not there. {@code source:fallback}. */
-        FALLBACK("source:fallback", "Local, then streaming");
+        FALLBACK("source:fallback", "Hybrid");
 
         public final String argument;
         public final String label;
@@ -55,20 +55,25 @@ public final class Settings {
 
     /** What we report to the title as the console it is running on. */
     public enum Profile {
-        SERIES_X("series_x", "Xbox Series X", 10L << 30, "10 GiB GPU-optimal, 3.5 GiB standard",
-            (10L << 30) + (7L << 29)),
-        SERIES_S("series_s", "Xbox Series S", 7_776L << 20, "7.6 GiB, one range", 7_776L << 20);
+        SERIES_X("series_x", "Xbox Series X", "Series X", 10L << 30,
+            "10 GiB GPU-optimal, 3.5 GiB standard", (10L << 30) + (7L << 29)),
+        SERIES_S("series_s", "Xbox Series S", "Series S", 7_776L << 20,
+            "7.6 GiB, one range", 7_776L << 20);
 
         public final String key;
         public final String label;
+        /** The name that fits in a row of three chips. */
+        public final String shortLabel;
         public final long titleMemoryBytes;
         public final String memoryLabel;
         /** The limit the loader answers with: GPU-optimal plus standard, as a console reports it. */
         public final long titleLimitBytes;
 
-        Profile(String key, String label, long titleMemoryBytes, String memoryLabel, long titleLimitBytes) {
+        Profile(String key, String label, String shortLabel, long titleMemoryBytes,
+                String memoryLabel, long titleLimitBytes) {
             this.key = key;
             this.label = label;
+            this.shortLabel = shortLabel;
             this.titleMemoryBytes = titleMemoryBytes;
             this.memoryLabel = memoryLabel;
             this.titleLimitBytes = titleLimitBytes;
