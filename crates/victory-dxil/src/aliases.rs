@@ -488,8 +488,12 @@ pub fn unify_typed_aliases(words: &mut Vec<u32>) -> Option<String> {
                     .is_some_and(|image| alias_loads.contains(image));
                 if rooted {
                     if let Some(result) = operands.first().copied() {
-                        if let Some(converted) = replaced(&sampled_map, result) {
-                            operands[0] = converted;
+                        match replaced(&sampled_map, result) {
+                            Some(converted) => operands[0] = converted,
+                            // A sampled image of an aliased type that the maps do not carry would leave a
+                            // module the driver rejects, so this pass declines it rather than guessing.
+                            None if alias_images.contains(&result) => return decline("a sampled image of an alias type".to_owned()),
+                            None => {}
                         }
                     }
                     if let Some(result) = operands.get(1).copied() {
