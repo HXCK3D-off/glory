@@ -113,7 +113,13 @@ public final class LauncherActivity extends Activity {
         progress = Progress.load(this);
         reset();
         buildShell();
-        handleLaunchAction();
+        // Only a fresh start acts on the intent. A restored activity carries the intent it
+        // was created with, and the system can recreate a backgrounded launcher at any
+        // time: replaying the action there would start a run nobody asked for and overwrite
+        // the record of the run that just finished. A new request arrives at onNewIntent.
+        if (savedInstanceState == null) {
+            handleLaunchAction();
+        }
     }
 
     @Override
@@ -164,10 +170,14 @@ public final class LauncherActivity extends Activity {
      * <p>It routes through {@link #play()} and not around it: the record the run leaves,
      * the overlay it starts and the guard on the title are the button's, and a scripted
      * launch that skipped them would measure a different app than the person's.
+     *
+     * <p>A launcher reopened from Recents carries its original intent, action and all, so
+     * that flag is refused here too: coming back to the screen is not asking for a run.
      */
     private void handleLaunchAction() {
         Intent intent = getIntent();
-        if (intent == null || !ACTION_LAUNCH.equals(intent.getAction())) {
+        if (intent == null || !ACTION_LAUNCH.equals(intent.getAction())
+            || (intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) {
             return;
         }
         setTab(TAB_PLAY);
