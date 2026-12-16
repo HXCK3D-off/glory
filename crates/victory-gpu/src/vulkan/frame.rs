@@ -2257,6 +2257,64 @@ fn apply_root_constants() -> bool {
 /// the page the fragment actually reads rather than with the page the write aimed at.
 static WINDOW_DATA_PAGE: AtomicU64 = AtomicU64::new(0);
 
+/// The page and the push-constant pair the last window fill used, captured inside the fill itself.
+/// `WINDOW_DATA_PAGE` above is written from the fill path and read by the arena gate, so a gate that
+/// consults it is written by the code it gates and the arena branch is impossible by construction.
+/// This copy is taken before any gate is evaluated, so the next frame's gate reads what the last fill
+/// actually used instead of asking the fill to have happened.
+static CAPTURED_WINDOW: std::sync::Mutex<(u64, Option<(u32, u32)>)> = std::sync::Mutex::new((0, None));
+
+/// Records what a fill used, called from the fill path itself rather than from a consumer of it.
+pub fn capture_window_fill(page: u64, pair: Option<(u32, u32)>) {
+    if let Ok(mut held) = CAPTURED_WINDOW.lock() {
+        *held = (page, pair);
+    }
+}
+
+/// The resource the fragment's own texel binding names, captured where the descriptor is bound.
+/// This is the page the frame selects, so it is what a window must hold; the walk's page is a guess
+/// about where the title put its data and the arena base is a guess about how the module indexes it,
+/// while this is the address the bound view actually covers.
+static CAPTURED_TEXEL: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
+static TEXEL_CAPTURES: AtomicU64 = AtomicU64::new(0);
+
+/// How many times a sampled binding's address has been captured, so a window can say whether the
+/// capture ever ran rather than leaving a zero to mean either "no binding" or "never reached".
+pub fn texel_captures() -> u64 {
+    TEXEL_CAPTURES.load(Ordering::Relaxed)
+}
+
+pub fn note_texel_resource(address: u64, bytes: u64) {
+    if let Ok(mut held) = CAPTURED_TEXEL.lock() {
+        *held = (address, bytes);
+    }
+    let seen = TEXEL_CAPTURES.fetch_add(1, Ordering::Relaxed);
+    if seen < 3 {
+        tracing::warn!(
+            address = format_args!("0x{address:x}"),
+            bytes,
+            "window-capture: the sampled binding's address, recorded for the window to fill from"
+        );
+    }
+}
+
+/// The texel binding's address and covered size, or `(0, 0)` before a descriptor is bound.
+pub fn captured_texel() -> (u64, u64) {
+    CAPTURED_TEXEL.lock().map(|held| *held).unwrap_or((0, 0))
+}
+
+/// `GDK_WINDOW_RESOURCE=1`: fill the data window from the page the fragment's own texel binding names,
+/// so the window holds the bytes the draw reads rather than the page a walk guessed.
+pub fn window_resource() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("GDK_WINDOW_RESOURCE").ok().as_deref() == Some("1"))
+}
+
+/// The page and pair the last fill used, or `(0, None)` before any fill has run.
+pub fn captured_window() -> (u64, Option<(u32, u32)>) {
+    CAPTURED_WINDOW.lock().map(|held| *held).unwrap_or((0, None))
+}
+
 /// Every replayed console write, classified against the window that existed at the time:
 /// inside it, before there was one, and where its page fell. Uncapped, because a sample
 /// of the first sixteen writes is a sample of the frames before the window is filled.
@@ -3796,6 +3854,11 @@ impl Executor {
     /// The resource a sampled slot reads, as it was when the image was made, and the hash of its
     /// first page at that instant.
     fn remember_sample(&mut self, resource: u64, entry: &Resource) {
+        // Every sampled binding passes through here whichever arm bound it, so this is the one place the
+        // window can learn the address the fragment will read without depending on a format being mapped.
+        if entry.address != 0 {
+            note_texel_resource(entry.address, entry.bytes.max(4));
+        }
         if self.sample_memory.contains_key(&resource) {
             return;
         }
@@ -4072,6 +4135,7 @@ impl Executor {
         if binding == DATA_BINDING {
             WINDOW_DATA_PAGE.store(page, Ordering::Relaxed);
         }
+        capture_window_fill(page, pushed_pc1_pc2());
         {
             static PAGE_LINES: AtomicU64 = AtomicU64::new(0);
             let seen = PAGE_LINES.fetch_add(1, Ordering::Relaxed);
@@ -9327,6 +9391,39 @@ impl Executor {
                     );
                 }
             }
+            // The bindings this draw actually reads, captured where they are in hand: `made.sampled` is the
+            // pipeline's own list, so this needs neither a mapped format nor an armed walk. A state that
+            // samples nothing says so here, which is itself the answer a window cannot give.
+            {
+                static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+                let seen = ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+                if seen < 4 {
+                    let first = made
+                        .sampled
+                        .first()
+                        .map(|(_, _, sampled, _)| format!("0x{sampled:x}"))
+                        .unwrap_or_else(|| "none".to_string());
+                    let entry = made
+                        .sampled
+                        .first()
+                        .and_then(|(_, _, sampled, _)| resources.get(sampled))
+                        .map(|entry| format!("0x{:x}/{}", entry.address, entry.bytes))
+                        .unwrap_or_else(|| "no-entry".to_string());
+                    tracing::warn!(
+                        sampled = made.sampled.len(),
+                        first = %first,
+                        entry = %entry,
+                        state = format_args!("0x{key:x}"),
+                        "window-capture: the bindings this draw reads, and the first one's host range"
+                    );
+                }
+                if let Some((_, _, sampled, _)) = made.sampled.first()
+                    && let Some(entry) = resources.get(sampled)
+                    && entry.address != 0
+                {
+                    note_texel_resource(entry.address, entry.bytes.max(4));
+                }
+            }
             // What the presented target samples this frame: the question "does the image this
             // draw painted ever reach the screen" is answered from the bindings of the passes
             // that paint the presented target, not from this draw's own.
@@ -14217,6 +14314,13 @@ impl Executor {
                         };
                         if let Some((resource, _)) = readable {
                             note_resource_op(resource, "reads", self.frames);
+                        }
+                        // Captured here, before any format mapping decides whether this binding can be bound at
+                        // all: the page the fragment samples is a property of the descriptor, not of the host's
+                        // ability to guess a Vulkan format for it, and a capture that only ran when a format was
+                        // guessed was silent in exactly the arms that needed it.
+                        if address != 0 {
+                            note_texel_resource(address, size);
                         }
                         let cached = self.texel_cache.get(&(address, size, format)).copied();
                         let (buffer, allocated, view) = match cached {

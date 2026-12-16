@@ -1087,6 +1087,88 @@ impl Renderer {
                     offset = format_args!("0x{offset:x}"), range, "resource-binding: a storage binding the object took");
             }
         }
+        // The fragment's own binding is the page the frame reads, so it outranks every guess below and runs
+        // before them: the walk's page and the arena base are inferences about where the title put its data,
+        // while this is the address the bound view actually covers. It also runs before the walk's own guard,
+        // because a disarmed walk used to return from this function with the window never filled at all —
+        // `painter-bias: source=unrecorded window_page=0x0` was the whole transparent frame, and no switch
+        // could reach past a guard it did not know about.
+        // One line at entry, before any guard: an arm that shows no window work at all has to say whether this
+        // function was reached, whether the walk was armed, and whether the sampled binding was ever captured.
+        {
+            static ENTERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if ENTERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+                let (captured, captured_bytes) = victory_gpu::vulkan::frame::captured_texel();
+                tracing::warn!(
+                    "window-fill: entered yes armed={} ranges={} frames={} captured=0x{:x} captured_bytes={} captures={}",
+                    self.window.armed(),
+                    self.window.ranges.len(),
+                    self.frames,
+                    captured,
+                    captured_bytes,
+                    victory_gpu::vulkan::frame::texel_captures()
+                );
+            }
+        }
+        if victory_gpu::vulkan::frame::window_resource() {
+            let (address, size) = victory_gpu::vulkan::frame::captured_texel();
+            if address != 0 && size >= 4096 {
+                let page = address & !0xFFFFu64;
+                let mut bytes = vec![0u8; 1 << 17];
+                let mut readable = 0u32;
+                for step in 0..32usize {
+                    let at = page + (step as u64) * 4096;
+                    if at + 4096 <= address.saturating_add(size)
+                        && crate::bridge::read_guest(at, &mut bytes[step * 4096..(step + 1) * 4096])
+                    {
+                        readable += 1;
+                    }
+                }
+                let nonzero = bytes
+                    .chunks_exact(4)
+                    .filter(|word| *word != [0u8, 0u8, 0u8, 0u8])
+                    .count();
+                let word = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+                let bias = 0u64.wrapping_sub(page);
+                static RES_LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let seen = RES_LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if seen < 4 || seen % 600 == 0 {
+                    tracing::warn!(
+                        window = format_args!("0x{page:x}"),
+                        resource = format_args!("0x{address:x}"),
+                        bytes = size,
+                        readable,
+                        nonzero_dwords = nonzero,
+                        bias = format_args!("0x{bias:x}"),
+                        first_dwords = %format!(
+                            "0x{:08x},0x{:08x},0x{:08x},0x{:08x}",
+                            word(0), word(4), word(8), word(0xc)
+                        ),
+                        tail_dwords = %format!(
+                            "0x{:08x},0x{:08x}",
+                            word((1 << 17) - 8), word((1 << 17) - 4)
+                        ),
+                        "window-cover: the fragment's own binding, 128 KiB read whole and biassed at its page"
+                    );
+                }
+                if readable != 0 {
+                    self.window.base = Some(page);
+                    self.window.bias = bias;
+                    if let Some(executor) = self.executor.as_mut() {
+                        let console = victory_gpu::vulkan::frame::Console {
+                            table_base: None,
+                            user_data: [0u32; 32],
+                            window_offset: bias,
+                        };
+                        unsafe {
+                            executor.set_window(&self.device, &self.memory, &bytes, console)?;
+                            executor.seed(Some(console));
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
         let resolved = self
             .executor
             .as_ref()
@@ -1267,6 +1349,26 @@ impl Renderer {
         // bound at the base the push constants name — `(pc[2] << 32) | pc[1]` from the block this host last
         // pushed — and filled from guest memory there. A window biased anywhere else reads out of its own
         // binding and returns zero, which is what every transparent frame tonight was.
+        // The arena branch has never run in a window, so it says what it needs where it decides:
+        // the switch, a pushed pair, and the page the writers fill are three separate facts, and a
+        // window that shows none of the three cannot be read as "the arena is empty".
+        {
+            static GATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if GATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+                let (captured_page, captured_pair) = victory_gpu::vulkan::frame::captured_window();
+                let pair_text = match captured_pair {
+                    Some((lo, hi)) => format!("(0x{lo:08x}, 0x{hi:08x})"),
+                    None => "(none)".to_string(),
+                };
+                tracing::warn!(
+                    "window-gate: arena={} captured_page=0x{:x} captured_pair={} pushed_pair={} evaluated=yes",
+                    victory_gpu::vulkan::frame::window_arena(),
+                    captured_page,
+                    pair_text,
+                    victory_gpu::vulkan::frame::pushed_pc1_pc2().is_some()
+                );
+            }
+        }
         let mut arena_bind: Option<(u64, u64, Vec<u8>)> = None;
         let arena_words = if victory_gpu::vulkan::frame::window_arena() {
             // The base the push constants name, from the block this host last pushed; with no push yet — or a
@@ -1310,7 +1412,12 @@ impl Renderer {
         if let Some(((pc1, pc2), base_from)) = arena_words
         {
             let arena = (u64::from(pc2) << 32) | u64::from(pc1);
-            let arena_page = arena & !0xFFFFu64;
+            // The page the frame's own index selects, when the host knows it: the whole-page scan
+            // found the title's data at the tail of a 128 KiB ring page (`off=0x1fff0`), and a
+            // window bound at the arena base with sixteen pages never reaches it.
+            let ring_index = victory_gpu::vulkan::frame::window_data_page();
+            let arena_page = if ring_index != 0 { ring_index & !0xFFFFu64 } else { arena & !0xFFFFu64 };
+            let arena_va = if ring_index != 0 { ring_index } else { arena };
             static ARENA_LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let arena_lines = ARENA_LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // The budget bounds the prints, not the work: gating the translation and the fill on it
@@ -1319,13 +1426,14 @@ impl Renderer {
                 // The arena is a console VA: translate it through the loader's own tables and fill from the
                 // range that answers. No silent fallback — a window filled from somewhere else has been
                 // masking this for hours, so an unbacked arena says so and leaves the window alone.
-                let translated = crate::bridge::translate_guest(arena);
-                let mut bytes = vec![0u8; 1 << 16];
+                let translated = crate::bridge::translate_guest(arena_va);
+                // 128 KiB, the ring page's own size: the data sits in its last sixteen bytes.
+                let mut bytes = vec![0u8; 1 << 17];
                 let mut readable = 0u32;
                 if let Some((host, size, kind)) = translated {
                     let host_page = host & !0xFFFFu64;
-                    let covered = host.saturating_add(size).saturating_sub(arena).min(1 << 16);
-                    for page in 0..16usize {
+                    let covered = host.saturating_add(size).saturating_sub(arena_va).min(1 << 17);
+                    for page in 0..32usize {
                         let at = host_page + (page as u64) * 4096;
                         if at + 4096 <= host.saturating_add(size)
                             && crate::bridge::read_guest(at, &mut bytes[page * 4096..(page + 1) * 4096])
@@ -1418,6 +1526,48 @@ impl Renderer {
                             .collect::<Vec<_>>()
                             .join(","),
                         "window-bind: the window bound at the base the push constants name, and the record the module resolves from it"
+                    );
+                }
+                // The window page, read whole, and the offsets the frame's own module computes from it:
+                // a page whose data sits at the end while the index names the start is the picture's
+                // answer, and the dwords beside each offset say which it is.
+                {
+                    let mut firsts: Vec<String> = Vec::new();
+                    let mut nonzero = 0u64;
+                    for at in 0..bytes.len() / 4 {
+                        let held = word(&bytes, at);
+                        if held != 0 {
+                            nonzero += 1;
+                            if firsts.len() < 16 {
+                                firsts.push(format!("0x{:x}=0x{:08x}", at * 4, held));
+                            }
+                        }
+                    }
+                    let at_record = if colour_at + 4 <= bytes.len() {
+                        word(&bytes, colour_at / 4)
+                    } else {
+                        0
+                    };
+                    let mut tail_dwords: Vec<String> = Vec::new();
+                    for step in 0..4 {
+                        let at = 0x1fff0 / 4 + step;
+                        if at * 4 + 4 <= bytes.len() {
+                            tail_dwords.push(format!("0x{:x}=0x{:08x}", at * 4, word(&bytes, at)));
+                        }
+                    }
+                    tracing::warn!(
+                        window = format_args!("0x{arena_page:x}"),
+                        arena = format_args!("0x{arena:x}"),
+                        ring_index = format_args!("0x{ring_index:x}"),
+                        bytes = bytes.len(),
+                        base = base_from,
+                        record_index = format_args!("0x{second:08x}"),
+                        record_offset = format_args!("0x{colour_at:x}"),
+                        dword_at_record = format_args!("0x{at_record:08x}"),
+                        nonzero_dwords = nonzero,
+                        first_dwords = %firsts.join(","),
+                        tail_dwords = %tail_dwords.join(","),
+                        "window-cover: the page the frame reads, whole, and the offsets its own index names"
                     );
                 }
                 arena_bind = Some((arena_page, bias, bytes));
