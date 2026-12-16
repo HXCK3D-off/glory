@@ -252,6 +252,30 @@ block in `docs/bringup-state.md`, `cargo xtask progress` writes
 that step itself, and a test fails when the committed asset and the block
 disagree. The number on the phone is the number in the record, or the build says
 so.
+
+### While the port is compiling
+
+The load is minutes long and, until the first frame, the HUD has nothing to measure. The
+port can publish what it has compiled to `files/victory/compile-progress`, which the HUD
+reads on its 2 Hz tick:
+
+```
+done=6051
+total=95369
+state=compiling
+```
+
+`state` is `compiling`, `done` or `idle`; the port rewrites the file at most twice a
+second. While `state=compiling` **and** the file has been written within the last 1.5 s,
+the HUD is one strip — `Compiling pipelines` on the left, `done / total` in mono on the
+right, a thin green bar under both — and the launcher's Play tab shows the same count as
+a row. Outside that the HUD is exactly what it was.
+
+Two cases are drawn as unknown rather than filled in: no total (or `total=0`) shows the
+count alone with an indeterminate bar, and a file that says `compiling` but has stopped
+being rewritten is no progress at all, so the ordinary HUD returns. Nothing here ever
+invents a denominator.
+
 ## Logs from the device
 
 ```

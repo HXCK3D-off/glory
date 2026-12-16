@@ -59,6 +59,11 @@ public final class Store {
         return new File(titleDir(), "game_scarlett_master.exe");
     }
 
+    /** Where the port publishes what it has compiled: {@code progress} in {@link CompileProgress}. */
+    public File compileProgress() {
+        return new File(victory, "compile-progress");
+    }
+
     /** Where a log exported from logcat is written. */
     public File exportedLog() {
         return new File(root, "victory-last-run.txt");
