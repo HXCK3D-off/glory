@@ -13,6 +13,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -54,6 +55,19 @@ import java.util.function.Consumer;
  * view that is no longer on screen.
  */
 public final class LauncherActivity extends Activity {
+
+    /**
+     * Starts the same run the Play control starts, for a script that cannot tap.
+     *
+     * <p>A tap is a coordinate, and a coordinate is a position in a layout that moves
+     * whenever the UI is redesigned: the 2026-12-15 redesign moved Play and four run
+     * scripts went silent, leaving the launcher up and the window with nothing in it.
+     * An action survives that, because it names the work and not the pixel.
+     */
+    public static final String ACTION_LAUNCH = "com.victory.android.LAUNCH";
+
+    /** What a script greps to learn what the action did. */
+    public static final String TAG = "victory-launcher";
 
     private static final String TAB_PLAY = "play";
     private static final String TAB_SETTINGS = "settings";
@@ -99,6 +113,7 @@ public final class LauncherActivity extends Activity {
         progress = Progress.load(this);
         reset();
         buildShell();
+        handleLaunchAction();
     }
 
     @Override
@@ -130,6 +145,34 @@ public final class LauncherActivity extends Activity {
     protected void onDestroy() {
         ticker.removeCallbacksAndMessages(null);
         super.onDestroy();
+    }
+
+    /**
+     * The launcher is single-task, so a script that sends the action to an app already
+     * in memory arrives here instead of at {@code onCreate}, and must still start a run.
+     */
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleLaunchAction();
+    }
+
+    /**
+     * Starts a run when the intent that brought the launcher up asks for one.
+     *
+     * <p>It routes through {@link #play()} and not around it: the record the run leaves,
+     * the overlay it starts and the guard on the title are the button's, and a scripted
+     * launch that skipped them would measure a different app than the person's.
+     */
+    private void handleLaunchAction() {
+        Intent intent = getIntent();
+        if (intent == null || !ACTION_LAUNCH.equals(intent.getAction())) {
+            return;
+        }
+        setTab(TAB_PLAY);
+        Log.i(TAG, "launch: the action was sent, starting the run");
+        play();
     }
 
     private void reset() {
@@ -371,10 +414,14 @@ public final class LauncherActivity extends Activity {
     }
 
     private void play() {
-        if (!store.titleExecutable().isFile()) {
-            toast("No title at " + store.titleExecutable().getAbsolutePath());
+        File title = store.titleExecutable();
+        if (!title.isFile()) {
+            Log.w(TAG, "launch: no title at " + title.getAbsolutePath());
+            toast("No title at " + title.getAbsolutePath());
             return;
         }
+        Log.i(TAG, "launch: title " + title.length() + " bytes at " + title.getAbsolutePath()
+            + ", starting GameActivity");
         lastRun.started();
         if (!settings.safeMode() && overlayEnabled() && Diagnostics.overlayPermission(this)) {
             startService(OverlayService.startIntent(this));

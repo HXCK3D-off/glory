@@ -166,8 +166,22 @@ To build the library alone, without the APK:
 ```bash
 adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 adb shell am start -n com.victory.android/.LauncherActivity
-adb logcat -s victory:V
+adb logcat -s victory:V victory-launcher:I
 ```
+
+To start a run from a script, send the launcher's launch action instead of tapping
+**Play**:
+
+```bash
+adb shell am start -a com.victory.android.LAUNCH -n com.victory.android/.LauncherActivity
+```
+
+It does what the control does — the title guard, the run record, the overlay
+service — and logs both outcomes under `victory-launcher`: the title's size and
+that `GameActivity` is starting, or `launch: no title at <path>`. A tap is a
+position in a layout and stops naming the right control the moment the layout
+moves; four run scripts went silent that way on 2026-12-15, leaving the launcher
+up and a window with nothing in it.
 
 The app is `com.victory.android` (the package id predates the name and is kept
 because the loader's data directory, the run scripts and every existing window
