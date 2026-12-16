@@ -2278,6 +2278,27 @@ pub fn capture_window_fill(page: u64, pair: Option<(u32, u32)>) {
 static CAPTURED_TEXEL: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
 static TEXEL_CAPTURES: AtomicU64 = AtomicU64::new(0);
 
+/// The constant buffer the root descriptor table names, recorded where the table is in hand so a fill
+/// can supply the 144-byte block from the title's own memory instead of forty zeros.
+static PC_CBV: AtomicU64 = AtomicU64::new(0);
+
+pub fn note_pc_cbv(address: u64) {
+    if address != 0 {
+        PC_CBV.store(address, Ordering::Relaxed);
+    }
+}
+
+pub fn pc_cbv_address() -> u64 {
+    PC_CBV.load(Ordering::Relaxed)
+}
+
+/// `GDK_PC_FROM_CBV=1`: fill the console's user data from the constant buffer the table names, so the
+/// block the module loads thirty-four times carries the title's bytes rather than zeros.
+pub fn pc_from_cbv() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("GDK_PC_FROM_CBV").ok().as_deref() == Some("1"))
+}
+
 /// How many times a sampled binding's address has been captured, so a window can say whether the
 /// capture ever ran rather than leaving a zero to mean either "no binding" or "never reached".
 pub fn texel_captures() -> u64 {
@@ -9059,6 +9080,85 @@ impl Executor {
                         push_block = %sent.join(","),
                         "painter-constants: the push block as sent, and every root write this list made"
                     );
+                    // What the fragment would compute from, and what the table actually names: the constant
+                    // buffer behind a descriptor slot, its first dwords in the title's own memory, and the
+                    // window's bytes at the page and at the offset the whole-page scan found data at.
+                    {
+                        static TERMS: AtomicU64 = AtomicU64::new(0);
+                        if TERMS.fetch_add(1, Ordering::Relaxed) < 6 {
+                            let mut slots: Vec<String> = Vec::new();
+                            let mut cvb_found = 0u64;
+                            if let Some(table_address) = table {
+                                for slot in 0..8u64 {
+                                    let at = table_address + slot * 32;
+                                    let mut buf = [0u8; 32];
+                                    if !read(at, &mut buf) {
+                                        slots.push(format!("s{slot}:unreadable"));
+                                        continue;
+                                    }
+                                    let value = u64::from_le_bytes(buf[0..8].try_into().expect("eight bytes"));
+                                    let looks = value >= 0x1_0000 && value < 0x8000_0000_0000 && value & 0xf == 0;
+                                    slots.push(format!("s{slot}:0x{value:x}{}", if looks { "*" } else { "" }));
+                                    if looks && cvb_found == 0 {
+                                        cvb_found = value;
+                                    }
+                                }
+                            }
+                            let mut cbv_dwords: Vec<String> = Vec::new();
+                            if cvb_found != 0 {
+                                let mut buf = [0u8; 32];
+                                if read(cvb_found, &mut buf) {
+                                    for at in 0..8usize {
+                                        cbv_dwords.push(format!(
+                                            "{:08x}",
+                                            u32::from_le_bytes(buf[at * 4..at * 4 + 4].try_into().expect("four"))
+                                        ));
+                                    }
+                                } else {
+                                    cbv_dwords.push("unreadable".to_owned());
+                                }
+                                note_pc_cbv(cvb_found);
+                            }
+                            let window = self
+                                .windows()
+                                .find(|(binding, _, _)| *binding == DATA_BINDING)
+                                .map(|(_, page, _)| page)
+                                .unwrap_or(0);
+                            let mut window_dwords: Vec<String> = Vec::new();
+                            let mut tail_dwords: Vec<String> = Vec::new();
+                            if window != 0 {
+                                let mut buf = [0u8; 32];
+                                if read(window, &mut buf) {
+                                    for at in 0..8usize {
+                                        window_dwords.push(format!(
+                                            "{:08x}",
+                                            u32::from_le_bytes(buf[at * 4..at * 4 + 4].try_into().expect("four"))
+                                        ));
+                                    }
+                                }
+                                let mut buf = [0u8; 32];
+                                if read(window + 0x1fff0, &mut buf) {
+                                    for at in 0..8usize {
+                                        tail_dwords.push(format!(
+                                            "{:08x}",
+                                            u32::from_le_bytes(buf[at * 4..at * 4 + 4].try_into().expect("four"))
+                                        ));
+                                    }
+                                }
+                            }
+                            tracing::warn!(
+                                state = format_args!("0x{key:x}"),
+                                table = format_args!("0x{:x}", table.unwrap_or(0)),
+                                slots = %slots.join(","),
+                                cbv = format_args!("0x{cvb_found:x}"),
+                                cbv_dwords = %cbv_dwords.join(","),
+                                window = format_args!("0x{window:x}"),
+                                window_dwords = %window_dwords.join(","),
+                                window_tail = %tail_dwords.join(","),
+                                "painter-terms: the constant buffer the table names and the window's own bytes"
+                            );
+                        }
+                    }
                     tracing::warn!(
                         state = format_args!("0x{key:x}"),
                         root_cbv = format_args!("0x{:x}", root_cbv.unwrap_or(0)),
@@ -12633,6 +12733,39 @@ impl Executor {
                         .join(","),
                     "colour-source: the descriptors each module declares"
                 );
+                // What the pixel module itself declares, and its own bytes on disk for an offline read:
+                // `colour-source` says how many bindings there are, this says which, what kind, and whether
+                // the module declares a push block at all — the difference between "reads a binding" and
+                // "computes from constants that were never written" in one line.
+                if let Ok(module) = super::reflect::module(&pixel_words) {
+                    let declared: Vec<String> = module
+                        .bindings
+                        .iter()
+                        .map(|binding| {
+                            format!(
+                                "set{}:b{}({:?},x{},format{})",
+                                binding.set, binding.binding, binding.kind, binding.count, binding.format
+                            )
+                        })
+                        .collect();
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        push_constants = module.push_constants,
+                        bindings = %declared.join(","),
+                        "painter-module: every binding and the push block the pixel module declares"
+                    );
+                    let path = format!("/data/user/0/com.victory.android/files/victory/module-{}.spv", pixel_words.len());
+                    if !std::path::Path::new(&path).exists() {
+                        let mut body = Vec::with_capacity(pixel_words.len() * 4);
+                        for word in &pixel_words {
+                            body.extend_from_slice(&word.to_le_bytes());
+                        }
+                        match std::fs::write(&path, &body) {
+                            Ok(()) => tracing::warn!(path = %path, "dump-module"),
+                            Err(error) => tracing::warn!(path = %path, %error, "dump-module failed"),
+                        }
+                    }
+                }
             }
         }
         // Where this state's vertex stage reads geometry from, once per state: a state that

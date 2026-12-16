@@ -865,6 +865,50 @@ pub struct Renderer {
 /// The non-black texels and distinct dwords in a stretch of guest memory: what the
 /// title left behind, counted the way the GPU image is counted. Reads stop at the
 /// first failure rather than the frame, and at `cap` bytes.
+/// The console's own constants. `GDK_PC_FROM_CBV=1` fills them from the constant buffer the root
+/// descriptor table names, taken from guest memory at the address the table's slot holds, so the
+/// 144-byte block the painter's module loads thirty-four times carries the title's bytes instead of
+/// the forty zeros every arm has sent.
+fn console_user_data() -> [u32; 32] {
+    let mut words = [0u32; 32];
+    if !victory_gpu::vulkan::frame::pc_from_cbv() {
+        return words;
+    }
+    let cbv = victory_gpu::vulkan::frame::pc_cbv_address();
+    if cbv == 0 {
+        return words;
+    }
+    let mut bytes = [0u8; 128];
+    if !crate::bridge::read_guest(cbv, &mut bytes) {
+        static UNREADABLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if UNREADABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            tracing::warn!(
+                cbv = format_args!("0x{cbv:x}"),
+                "window-cbv: the constant buffer the table names is not readable here; the block stays zero"
+            );
+        }
+        return words;
+    }
+    for (at, word) in words.iter_mut().enumerate() {
+        *word = u32::from_le_bytes([
+            bytes[at * 4],
+            bytes[at * 4 + 1],
+            bytes[at * 4 + 2],
+            bytes[at * 4 + 3],
+        ]);
+    }
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+        tracing::warn!(
+            cbv = format_args!("0x{cbv:x}"),
+            first = format_args!("0x{:08x}", words[0]),
+            third = format_args!("0x{:08x}", words[2]),
+            "window-cbv: the console's user data now come from the constant buffer the table names"
+        );
+    }
+    words
+}
+
 fn count_guest(address: u64, bytes: u64, cap: u64) -> (u64, usize, u64) {
     let mut nonblack = 0u64;
     let mut colours = std::collections::HashMap::<u32, u64>::new();
@@ -1157,7 +1201,7 @@ impl Renderer {
                     if let Some(executor) = self.executor.as_mut() {
                         let console = victory_gpu::vulkan::frame::Console {
                             table_base: None,
-                            user_data: [0u32; 32],
+                            user_data: console_user_data(),
                             window_offset: bias,
                         };
                         unsafe {
@@ -1652,7 +1696,7 @@ impl Renderer {
         self.window.bias = bias;
         let console = victory_gpu::vulkan::frame::Console {
             table_base: None,
-            user_data: [0u32; 32],
+            user_data: console_user_data(),
             window_offset: bias,
         };
         let Some(executor) = self.executor.as_mut() else {
