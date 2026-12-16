@@ -132,6 +132,11 @@ impl Launcher {
             self.note = Some((error, false));
             return;
         }
+        // A committed value wins over whatever a field was still holding: a draft
+        // that outlived its field (the first-run card stops being drawn the moment
+        // the path it holds becomes a checkout) would otherwise keep showing the
+        // old text while the build used the new setting.
+        self.edits.remove(key);
         self.save();
         // A saved path changes what detection would find, so the panes and the
         // jobs must not keep reading the snapshot the old value produced.

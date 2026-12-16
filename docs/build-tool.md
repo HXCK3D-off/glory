@@ -33,6 +33,11 @@ that a desktop normally has already:
 sudo apt install libxkbcommon-x11-0 libgl1 libxcursor1 libxrandr2 libxi6
 ```
 
+The Utilities pane's one install button that needs a program of its own is
+command-line tools: Google ships them as a ZIP, which GNU tar cannot read, so on
+Linux and macOS the row unpacks with `unzip` (`sudo apt install unzip`). Every
+other row uses `curl`, the platform's package manager, or `sdkmanager`.
+
 A headless machine runs everything except the window:
 
 ```sh
