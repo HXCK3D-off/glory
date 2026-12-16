@@ -20,6 +20,9 @@
 #
 # Coordinates come from `uiautomator dump`, not from remembered pixels, so a
 # layout change makes this script fail loudly instead of tapping the wrong thing.
+# The run itself is started by the app's own launch action and not by a tap: a tap
+# is a position, and the 2026-12-15 redesign moved Play and left four run scripts
+# tapping empty screen.
 set -e
 ADB="${ADB:-adb}"
 SERIAL="${SERIAL:-R3GYB059FHF}"
@@ -28,6 +31,7 @@ APK="$REPO/android/app/build/outputs/apk/debug/app-debug.apk"
 OUT="${OUT:-I:/tmp/launcher-acceptance}"
 PACKAGE=com.victory.android
 ACTIVITY=$PACKAGE/.LauncherActivity
+LAUNCH_ACTION=$PACKAGE.LAUNCH
 BACKUP_FILE="$OUT/loader.env.before"
 PROPERTIES_BACKUP="$OUT/launcher.properties.before"
 SCREENSHOT="$OUT/launcher-settings.png"
@@ -89,8 +93,20 @@ fi
 
 dump() {
     # One uiautomator dump, on the device, read back as XML into a local file.
-    device shell uiautomator dump /sdcard/victory-ui.xml > /dev/null
-    device shell cat /sdcard/victory-ui.xml > "$OUT/ui.xml"
+    # uiautomator waits for an idle window, and the launcher's ticker repaints once a
+    # second, so the dump times out after its ten seconds and writes nothing: one
+    # retry covers a tick that landed mid-dump, and past that the tree cannot be read
+    # at all. Say that, in words, rather than report the app as absent.
+    attempt=1
+    while :; do
+        device shell rm -f /sdcard/victory-ui.xml > /dev/null 2>&1 || true
+        device shell uiautomator dump /sdcard/victory-ui.xml > /dev/null 2>&1 || true
+        device shell cat /sdcard/victory-ui.xml > "$OUT/ui.xml" 2>/dev/null || : > "$OUT/ui.xml"
+        head -c 5 "$OUT/ui.xml" | grep -q '<?xml' && break
+        [ "$attempt" -lt 2 ] || die "uiautomator cannot read this screen: it waits for an idle window and the launcher repaints once a second, so no tree is written after ten seconds. The taps that use this dump need another way to find controls; the run no longer does."
+        attempt=$((attempt + 1))
+        sleep 1
+    done
     cat "$OUT/ui.xml"
 }
 
@@ -129,7 +145,7 @@ say "launch the launcher"
 device shell am force-stop $PACKAGE
 device shell am start -n $ACTIVITY > /dev/null
 sleep 2
-dump | grep -q "Victory" || die "the launcher did not come up"
+dump | grep -q "Settings" || die "the launcher did not come up"
 echo "  the launcher is up"
 
 say "it is the home screen entry"
@@ -182,9 +198,12 @@ device exec-out run-as $PACKAGE cat files/victory-last-run.txt | head -12 | sed 
 
 if [ "$play" = yes ]; then
     say "start the title"
-    tap_text "Play"
+    # The action, not a tap: it does what the Play control does, and it still names
+    # the right work after a layout moves the control.
+    device shell am start -W -a $LAUNCH_ACTION -n $ACTIVITY > /dev/null
     sleep 20
-    device exec-out logcat -d -t 400 | grep -E "victory|present|loader" | tail -15 | sed 's/^/  /'
+    device shell dumpsys window | grep mCurrentFocus | sed 's/^/  /'
+    device exec-out logcat -d -t 400 | grep -E "victory-launcher|victory|present|loader" | tail -15 | sed 's/^/  /'
     echo "  (a run is a phone-side check: the script only reports what the log said)"
 else
     say "the title was not started"

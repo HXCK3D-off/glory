@@ -62,6 +62,8 @@ Two runs, ten minutes, and the question stays answerable.
 | **HUD** row | `on, top left` by default |
 | **Play** with no title | disabled, says `Title missing` |
 | **Play** with a title | starts the title; the pill goes `running` once frames arrive **[script --play]** |
+| the launch action, `am start -a com.victory.android.LAUNCH -n com.victory.android/.LauncherActivity` | the same run as **Play**, reached with no tap: `victory-launcher` logs the title's size and that `GameActivity` is starting **[script --play]** |
+| the launch action with no title | nothing starts, and the same tag logs `launch: no title at <path>` |
 | **Last run**, fresh install | `No run has been recorded since this app was installed.` |
 | **Last run** after a title run that ended | the start time, the frames presented, and `The game activity finished at ...` |
 | **Last run** after a run that was killed | the same, plus `No ending was written: the process was killed or the phone restarted` in amber |
