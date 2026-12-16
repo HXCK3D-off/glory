@@ -4024,7 +4024,52 @@ impl Renderer {
     }
 
     /// Acquires, draws and presents one frame.
+/// The compile HUD's numbers, published where the launcher can read them: a small file under the app's
+/// own `files/victory/`, rewritten at most twice a second, plus one log line whenever the count moves.
+/// `done / (done + in flight)` is the only honest fraction while the host compiles serially inside the
+/// draw path; `state=idle` with `done=0` is a real reading, not a placeholder.
+fn publish_compile_progress() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_DONE: AtomicU64 = AtomicU64::new(u64::MAX);
+    let (done, failed, in_flight) = victory_gpu::vulkan::pipeline::compile_progress();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if now.saturating_sub(LAST_MS.load(Ordering::Relaxed)) < 500 {
+        return;
+    }
+    LAST_MS.store(now, Ordering::Relaxed);
+    let total = done + in_flight;
+    let state = if in_flight > 0 {
+        "compiling"
+    } else if done > 0 {
+        "done"
+    } else {
+        "idle"
+    };
+    let body = format!("done={done} total={total} state={state} failed={failed}\n");
+    let path = "/data/user/0/com.victory.android/files/victory/compile-progress";
+    if let Err(error) = std::fs::write(path, body.as_bytes()) {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::warn!(path = %path, %error, "compile-progress: the file could not be written");
+        }
+    }
+    if LAST_DONE.swap(done, Ordering::Relaxed) != done {
+        tracing::warn!(
+            done,
+            total,
+            state,
+            failed,
+            "compile: the host's pipeline count, as the HUD publishes it"
+        );
+    }
+}
+
     pub fn draw(&mut self, size: (u32, u32)) -> Result<Frame> {
+        publish_compile_progress();
         if size.0 == 0 || size.1 == 0 {
             return Ok(Frame::Presented);
         }

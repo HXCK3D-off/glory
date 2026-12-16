@@ -405,6 +405,39 @@ pub struct VertexInput<'a> {
 /// Every handle in `graphics` must belong to the device the pipeline is created
 /// on, and the render pass must have a subpass whose attachments agree with
 /// `state.targets` and its depth format.
+
+/// What the host is compiling, counted where the pipelines are actually made. The HUD's fraction is
+/// `done / (done + in flight)` and it is only honest if both numbers come from these two calls: a
+/// count taken anywhere else reports the probe runs rather than the title's work.
+static PIPELINES_DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PIPELINES_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COMPILES_IN_FLIGHT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `(done, failed, in flight)` as the last pipeline creation left them.
+pub fn compile_progress() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        PIPELINES_DONE.load(Relaxed),
+        PIPELINES_FAILED.load(Relaxed),
+        COMPILES_IN_FLIGHT.load(Relaxed),
+    )
+}
+
+struct InFlight;
+
+impl InFlight {
+    fn begin() -> Self {
+        COMPILES_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        InFlight
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        COMPILES_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub unsafe fn create(device: &ash::Device, graphics: &Graphics<'_>) -> Result<vk::Pipeline> {
     let Graphics {
         target,
@@ -458,8 +491,14 @@ pub unsafe fn create(device: &ash::Device, graphics: &Graphics<'_>) -> Result<vk
     if let Some(depth) = &depth {
         create = create.depth_stencil_state(depth);
     }
-    let pipelines = unsafe { device.create_graphics_pipelines(target.cache, &[create], None) }
-        .map_err(|(_, error)| anyhow!("creating the graphics pipeline: {error} (VkResult {})", error.as_raw()))?;
+    let in_flight = InFlight::begin();
+    let made = unsafe { device.create_graphics_pipelines(target.cache, &[create], None) };
+    drop(in_flight);
+    let pipelines = made.map_err(|(_, error)| {
+        PIPELINES_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        anyhow!("creating the graphics pipeline: {error} (VkResult {})", error.as_raw())
+    })?;
+    PIPELINES_DONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     pipelines
         .into_iter()
         .next()
@@ -485,10 +524,14 @@ pub unsafe fn create_compute(device: &ash::Device, compute: &Compute<'_>) -> Res
     let create = vk::ComputePipelineCreateInfo::default()
         .stage(stage)
         .layout(compute.layout);
-    let pipelines = unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &[create], None) }
-        .map_err(|(_, error)| {
-            anyhow!("creating the compute pipeline: {error} (VkResult {})", error.as_raw())
-        })?;
+    let in_flight = InFlight::begin();
+    let made = unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &[create], None) };
+    drop(in_flight);
+    let pipelines = made.map_err(|(_, error)| {
+        PIPELINES_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        anyhow!("creating the compute pipeline: {error} (VkResult {})", error.as_raw())
+    })?;
+    PIPELINES_DONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     pipelines
         .into_iter()
         .next()
