@@ -10,7 +10,6 @@ import android.os.Looper;
 import android.util.Log;
 import android.view.WindowManager;
 
-import java.util.List;
 import java.util.Properties;
 
 /**
@@ -137,8 +136,16 @@ public final class OverlayService extends Service {
         lastPresentAge = presentAgeMillis(sample);
         String stallLine = HudLayout.stall(lastPresentAge, sample.presents);
         if (hud != null) {
-            List<String> lines = layout.lines(sample);
-            hud.setContent(lines, stallLine == null ? null : "stall " + stallLine);
+            // The load is the one time the panel says something other than the run's
+            // numbers: while the port compiles, nothing it could measure has happened yet.
+            CompileProgress compiling = CompileProgress.read(store.compileProgress(),
+                System.currentTimeMillis(), CompileProgress.STALE_MS);
+            if (compiling.compiling()) {
+                hud.showCompiling(compiling);
+            } else {
+                hud.setContent(layout.lines(sample),
+                    stallLine == null ? null : "stall " + stallLine);
+            }
         }
         // The first stall of a run is the one worth keeping: a title that stalls
         // repeatedly has already said the same thing.

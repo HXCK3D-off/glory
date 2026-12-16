@@ -351,6 +351,22 @@ public final class LauncherActivity extends Activity {
 
     private View beforePlayCard() {
         LinearLayout card = Ui.card(this, "Before play");
+        // The load is the one thing worth a row before a run has started, and only while it
+        // is happening: absent the rest of the time rather than a zero that never moves.
+        Ui.Row compiling = Ui.row(this, Ui.ACCENT, "Compiling pipelines", "", Ui.TEXT);
+        compiling.setVisibility(View.GONE);
+        card.addView(compiling);
+        onLive(() -> {
+            CompileProgress progress = CompileProgress.read(store.compileProgress(),
+                System.currentTimeMillis(), CompileProgress.STALE_MS);
+            if (progress.compiling()) {
+                compiling.setVisibility(View.VISIBLE);
+                compiling.value(progress.count().isEmpty() ? "compiling" : progress.count(),
+                    Ui.ACCENT);
+            } else {
+                compiling.setVisibility(View.GONE);
+            }
+        });
         File title = store.titleExecutable();
         boolean ready = title.isFile();
         card.addView(Ui.row(this, ready ? Ui.ACCENT : Ui.BAD, "Title",

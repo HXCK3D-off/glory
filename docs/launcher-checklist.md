@@ -114,6 +114,10 @@ is.
 | a row toggle off | that line is gone from the HUD on the next run |
 | the GPU row on a kernel that publishes no busy counter | `gpu --`; the Diagnostics report says `unavailable` |
 | the title stalls for more than 1.2 s | the HUD gains an amber `stall no present for X s` line, and the last-run panel records it |
+| `files/victory/compile-progress` with `state=compiling`, `done`, `total`, rewritten twice a second | the HUD is one strip: `Compiling pipelines` left, `done / total` in mono right, a thin green bar under both; the Play tab's Before play card gains the same count |
+| the same file with `total=0` or no `total` | the count alone and an indeterminate bar — never a denominator the port did not give |
+| the file left at `state=compiling` and not rewritten for 1.5 s | the ordinary HUD returns: a stopped port is not progress |
+| no such file, or `state=done`/`idle` | the HUD is exactly what it was before this existed |
 | the HUD while the launcher is in front | nothing: it is removed when the run ends |
 
 The HUD samples at 2 Hz and draws only when it is on. It must never be the reason a
