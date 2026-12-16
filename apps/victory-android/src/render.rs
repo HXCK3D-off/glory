@@ -4069,7 +4069,7 @@ fn publish_compile_progress() {
 }
 
     pub fn draw(&mut self, size: (u32, u32)) -> Result<Frame> {
-        publish_compile_progress();
+        Self::publish_compile_progress();
         if size.0 == 0 || size.1 == 0 {
             return Ok(Frame::Presented);
         }
