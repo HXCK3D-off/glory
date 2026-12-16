@@ -156,6 +156,20 @@ pub fn apk_path(repo: &Path, variant: Variant) -> PathBuf {
         .join(name)
 }
 
+/// The other name a variant's APK can carry. Without `VICTORY_KEYSTORE`,
+/// `android/app/build.gradle.kts` leaves release signing unset and AGP writes
+/// `app-release-unsigned.apk`; a release build that produced that is a build
+/// that worked, not one with a missing artifact.
+pub fn apk_alternates(repo: &Path, variant: Variant) -> Vec<PathBuf> {
+    match variant {
+        Variant::Release => vec![
+            repo.join("android/app/build/outputs/apk/release")
+                .join("app-release-unsigned.apk"),
+        ],
+        Variant::Debug => Vec::new(),
+    }
+}
+
 /// The folders a clean removes: Gradle's output and the staged library.
 pub fn clean_paths(repo: &Path) -> Vec<PathBuf> {
     vec![
@@ -245,6 +259,18 @@ mod tests {
             apk_path(repo, Variant::Release),
             PathBuf::from("/home/me/glory/android/app/build/outputs/apk/release/app-release.apk")
         );
+    }
+
+    #[test]
+    fn a_release_without_a_keystore_is_looked_for_under_its_unsigned_name() {
+        let repo = Path::new("/home/me/glory");
+        assert_eq!(
+            apk_alternates(repo, Variant::Release),
+            vec![PathBuf::from(
+                "/home/me/glory/android/app/build/outputs/apk/release/app-release-unsigned.apk"
+            )]
+        );
+        assert!(apk_alternates(repo, Variant::Debug).is_empty());
     }
 
     #[test]

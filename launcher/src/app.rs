@@ -9,6 +9,7 @@
 //! Nothing here talks to a phone. This tool compiles the APK; the app on the
 //! device is somebody else's screen.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::mpsc;
@@ -82,6 +83,7 @@ pub struct Launcher {
     repo_scan: Option<Vec<PathBuf>>,
     confirm: Option<Confirm>,
     last_artifact: Option<Artifact>,
+    edits: BTreeMap<&'static str, String>,
     written: Instant,
 }
 
@@ -106,6 +108,7 @@ impl Launcher {
             repo_scan: None,
             confirm: None,
             last_artifact: None,
+            edits: BTreeMap::new(),
             written: Instant::now(),
         };
         launcher.detect_deps();
@@ -130,9 +133,23 @@ impl Launcher {
             return;
         }
         self.save();
+        // A saved path changes what detection would find, so the panes and the
+        // jobs must not keep reading the snapshot the old value produced.
+        if matches!(key, "repo" | "sdk" | "ndk" | "jdk" | "cmake" | "cargo") {
+            self.detect_deps();
+        }
     }
 
     fn save(&mut self) {
+        self.note = Some(match self.save_quiet() {
+            Some(error) => (error, false),
+            None => ("Saved.".into(), true),
+        });
+    }
+
+    /// Writes the settings file and hands back the error, if any. Quiet because
+    /// it runs once per keystroke, which is not worth six seconds of "Saved.".
+    fn save_quiet(&mut self) -> Option<String> {
         let path = sys::config_file();
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -140,9 +157,38 @@ impl Launcher {
         match std::fs::write(&path, self.settings.to_text()) {
             Ok(()) => {
                 self.written = Instant::now();
-                self.note = Some(("Saved.".into(), true));
+                None
             }
-            Err(error) => self.note = Some((format!("Cannot write {}: {error}", path.display()), false)),
+            Err(error) => Some(format!("Cannot write {}: {error}", path.display())),
+        }
+    }
+
+    /// What a field shows: the text being typed, or the setting it mirrors. The
+    /// field's buffer used to be a clone of the setting thrown away at the end of
+    /// the frame unless focus was lost in that same frame, so typing a path went
+    /// nowhere; the draft is what survives between frames.
+    fn draft(&self, key: &'static str, from: &str) -> String {
+        self.edits
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| from.to_string())
+    }
+
+    /// Keeps a field's text while it is being typed, writes the setting as soon as
+    /// the text is one, and hands the field back to the setting when focus leaves
+    /// it: a half-typed value is kept in the draft and only reported as an error
+    /// when the person stops typing.
+    fn edited(&mut self, key: &'static str, text: String, response: &egui::Response) {
+        if response.lost_focus() {
+            self.edits.remove(key);
+            self.change(key, &text);
+        } else if response.changed() {
+            if self.settings.apply(key, &text).is_ok() {
+                if let Some(error) = self.save_quiet() {
+                    self.note = Some((error, false));
+                }
+            }
+            self.edits.insert(key, text);
         }
     }
 
@@ -164,6 +210,13 @@ impl Launcher {
     fn build_running(&self) -> bool {
         self.jobs
             .latest_of(&["apk"])
+            .map(|job| job.state == JobState::Running)
+            .unwrap_or(false)
+    }
+
+    fn clean_running(&self) -> bool {
+        self.jobs
+            .latest_of(&["clean"])
             .map(|job| job.state == JobState::Running)
             .unwrap_or(false)
     }
@@ -204,6 +257,13 @@ impl Launcher {
     // ---- the build ---------------------------------------------------
 
     fn start_build(&mut self) {
+        if self.clean_running() {
+            self.note = Some((
+                "A clean is running: it is emptying the output this build would read.".into(),
+                false,
+            ));
+            return;
+        }
         let Some(repo) = self.repo() else {
             self.note = Some(("Point at your checkout first: the Build pane's first row.".into(), false));
             return;
@@ -225,7 +285,6 @@ impl Launcher {
         let settings = self.settings.clone();
         let snapshot = self.snapshot.clone();
         let line = build::apk_command(Os::here(), &repo, settings.variant, settings.library);
-        let expected = build::apk_path(&repo, settings.variant);
         let handle = self.jobs.start("apk", "build the APK");
         let job_id = handle.id;
         self.selected_job = Some(job_id);
@@ -262,13 +321,22 @@ impl Launcher {
             }
             match handle.run(command) {
                 Ok(status) if status.success() => {
-                    if !expected.is_file() {
-                        handle.fail(&format!(
-                            "the script reported success but {} is missing",
-                            expected.display()
-                        ));
-                        return;
-                    }
+                    let expected = match build::apk_path(&repo, settings.variant) {
+                        signed if signed.is_file() => signed,
+                        signed => match build::apk_alternates(&repo, settings.variant)
+                            .into_iter()
+                            .find(|path| path.is_file())
+                        {
+                            Some(other) => other,
+                            None => {
+                                handle.fail(&format!(
+                                    "the script reported success but {} is missing",
+                                    signed.display()
+                                ));
+                                return;
+                            }
+                        },
+                    };
                     let size = std::fs::metadata(&expected).map(|meta| meta.len()).unwrap_or(0);
                     let digest = match md5::file_hex(&expected) {
                         Ok(digest) => digest,
@@ -324,6 +392,13 @@ impl Launcher {
     }
 
     fn start_clean(&mut self) {
+        if self.build_running() {
+            self.note = Some((
+                "A build is running: a clean now would remove what it is packaging.".into(),
+                false,
+            ));
+            return;
+        }
         let Some(repo) = self.repo() else {
             self.note = Some(("There is no checkout to clean.".into(), false));
             return;
@@ -403,6 +478,15 @@ impl Launcher {
             let _ = std::fs::write(&yes_file, "y\n".repeat(64));
             let _ = std::fs::create_dir_all(sys::managed_root());
             let _ = std::fs::create_dir_all(sys::managed_jdk());
+            for dir in deps::install_dirs(&id_for_thread) {
+                if let Err(error) = std::fs::create_dir_all(&dir) {
+                    handle.fail(&format!(
+                        "cannot create {} for the install: {error}",
+                        dir.display()
+                    ));
+                    return;
+                }
+            }
             let _ = std::fs::create_dir_all(&sdk);
             handle.line(&format!(
                 "installing {} into {} (nothing outside that folder is touched)",
@@ -553,7 +637,9 @@ impl Launcher {
             ));
         }
         text.push_str("\n[settings]\n");
-        text.push_str(&settings.to_text());
+        // This file's UI tells the person to paste it into a bug report, so the
+        // copy carries the settings with credentials taken out, not the real file.
+        text.push_str(&settings.redacted_text());
         if let Some(job) = self.jobs.latest_of(&["apk"]) {
             text.push_str("\n[last build]\n");
             text.push_str(&format!("state: {}\n", job.state.key()));
@@ -664,7 +750,7 @@ impl Launcher {
                 value
             };
 
-            let mut repo = self.settings.repo.clone();
+            let mut repo = self.draft("repo", &self.settings.repo);
             let alternate_row = alternate(&mut row_index);
             let mut scan = false;
             theme::setting_row(
@@ -676,9 +762,8 @@ impl Launcher {
                     if theme::ghost_button(ui, "Find") {
                         scan = true;
                     }
-                    if theme::field(ui, &mut repo, "/home/you/glory", 330.0).lost_focus() {
-                        self.change("repo", &repo);
-                    }
+                    let response = theme::field(ui, &mut repo, "/home/you/glory", 330.0);
+                    self.edited("repo", repo.clone(), &response);
                 },
             );
             if scan {
@@ -745,7 +830,7 @@ impl Launcher {
                 self.change("library", library.key());
             }
 
-            let mut output = self.settings.output_dir.clone();
+            let mut output = self.draft("output_dir", &self.settings.output_dir);
             let alternate_row = alternate(&mut row_index);
             theme::setting_row(
                 ui,
@@ -753,9 +838,8 @@ impl Launcher {
                 "Copy the APK to",
                 "Optional. A finished APK is also copied here as glory-<variant>-<stamp>.apk.",
                 |ui| {
-                    if theme::field(ui, &mut output, "leave empty", 330.0).lost_focus() {
-                        self.change("output_dir", &output);
-                    }
+                    let response = theme::field(ui, &mut output, "leave empty", 330.0);
+                    self.edited("output_dir", output.clone(), &response);
                 },
             );
             let _ = alternate(&mut row_index);
@@ -847,11 +931,10 @@ impl Launcher {
                 theme::TEXT,
             );
             ui.add_space(10.0);
-            let mut repo = self.settings.repo.clone();
+            let mut repo = self.draft("repo", &self.settings.repo);
             ui.horizontal(|ui| {
-                if theme::field(ui, &mut repo, "/home/you/glory", 380.0).lost_focus() {
-                    self.change("repo", &repo);
-                }
+                let response = theme::field(ui, &mut repo, "/home/you/glory", 380.0);
+                self.edited("repo", repo.clone(), &response);
                 if theme::ghost_button(ui, "Use this folder") {
                     self.change("repo", &repo);
                 }
@@ -919,13 +1002,12 @@ impl Launcher {
                 ),
             ];
             for (index, (key, label, description, value, found)) in rows.into_iter().enumerate() {
-                let mut text = value;
+                let mut text = self.draft(key, &value);
                 let alternate = index % 2 == 1;
                 let hint = found.clone().unwrap_or_else(|| "not found".into());
                 theme::setting_row(ui, alternate, label, description, |ui| {
-                    if theme::field(ui, &mut text, &hint, 330.0).lost_focus() {
-                        self.change(key, &text);
-                    }
+                    let response = theme::field(ui, &mut text, &hint, 330.0);
+                    self.edited(key, text.clone(), &response);
                 });
             }
         });
@@ -934,28 +1016,26 @@ impl Launcher {
         theme::section_label(ui, "Build");
         ui.add_space(6.0);
         theme::card(ui, |ui| {
-            let mut gradle = self.settings.gradle_opts.clone();
+            let mut gradle = self.draft("gradle_opts", &self.settings.gradle_opts);
             theme::setting_row(
                 ui,
                 false,
                 "Gradle JVM options",
                 "Exported as GRADLE_OPTS for the Gradle the project's script runs. Not task flags: the script chooses the task.",
                 |ui| {
-                    if theme::field(ui, &mut gradle, "-Xmx4g", 330.0).lost_focus() {
-                        self.change("gradle_opts", &gradle);
-                    }
+                    let response = theme::field(ui, &mut gradle, "-Xmx4g", 330.0);
+                    self.edited("gradle_opts", gradle.clone(), &response);
                 },
             );
-            let mut tests = self.settings.test_args.clone();
+            let mut tests = self.draft("test_args", &self.settings.test_args);
             theme::setting_row(
                 ui,
                 true,
                 "cargo test arguments",
                 "What the Utilities pane's test runner passes after `cargo test`, run in the checkout.",
                 |ui| {
-                    if theme::field(ui, &mut tests, "-p victory", 330.0).lost_focus() {
-                        self.change("test_args", &tests);
-                    }
+                    let response = theme::field(ui, &mut tests, "-p victory", 330.0);
+                    self.edited("test_args", tests.clone(), &response);
                 },
             );
             let mut verbose = self.settings.verbose;
@@ -984,10 +1064,9 @@ impl Launcher {
                 "Extra KEY=value pairs, exported to the build and every tool it runs. Comments and blank lines are kept.",
             );
             ui.add_space(6.0);
-            let mut text = self.settings.env_text.clone();
-            if theme::text_area(ui, &mut text, 7).lost_focus() {
-                self.change("env_text", &text);
-            }
+            let mut text = self.draft("env_text", &self.settings.env_text);
+            let response = theme::text_area(ui, &mut text, 7);
+            self.edited("env_text", text, &response);
             let (pairs, bad) = self.settings.environment_pairs();
             if !bad.is_empty() {
                 theme::caption(
@@ -1280,11 +1359,12 @@ impl Launcher {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let building = self.build_running();
-                if theme::primary_button(ui, if building { "Building…" } else { "Build APK" }, !building) {
+                let busy = building || self.clean_running();
+                if theme::primary_button(ui, if building { "Building…" } else { "Build APK" }, !busy) {
                     self.start_build();
                 }
                 ui.add_space(6.0);
-                if theme::ghost_button(ui, "Clean") {
+                if theme::ghost_button_enabled(ui, "Clean", !busy) {
                     self.confirm = Some(Confirm {
                         title: "Clean the build output".into(),
                         body: "Removes android/app/build, android/build and the staged libvictory_android.so, then runs Gradle's clean. The checkout's sources are untouched; the next build takes as long as a first build.".into(),
@@ -1378,6 +1458,7 @@ impl Launcher {
                 Some(ConfirmAction::Clean) => self.start_clean(),
                 Some(ConfirmAction::Reset) => {
                     self.settings = Settings::defaults();
+                    self.edits.clear();
                     self.save();
                     self.detect_deps();
                 }
@@ -1402,7 +1483,10 @@ impl eframe::App for Launcher {
             context.request_repaint_after(Duration::from_millis(200));
         }
         if let Some(job) = self.latest_apk_job() {
-            if job.state == JobState::Done && self.last_artifact.is_none() {
+            // The newest finished build is the one the card shows: a second build
+            // that produced different bytes must replace the first one's path,
+            // size and md5, and a build that failed shows nothing built.
+            if job.state != JobState::Running {
                 self.last_artifact = job.artifact.clone();
             }
         }

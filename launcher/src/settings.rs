@@ -188,8 +188,24 @@ impl Settings {
     }
 
     pub fn to_text(&self) -> String {
+        self.text_with(false)
+    }
+
+    /// The same file, with credentials taken out of the extra environment. This
+    /// is the copy that goes into a diagnostics file a person is told to paste
+    /// into a bug report, so a signing password in `env_text` must not go with it.
+    pub fn redacted_text(&self) -> String {
+        self.text_with(true)
+    }
+
+    fn text_with(&self, redact: bool) -> String {
         // Every value is escaped: a Windows path is full of backslashes, and a
         // `\n` in one must not come back as a newline on the next start.
+        let env_text = if redact {
+            redact_env(&self.env_text)
+        } else {
+            self.env_text.clone()
+        };
         let entries: Vec<(&str, String)> = vec![
             ("repo", escape(&self.repo)),
             ("variant", self.variant.key().to_string()),
@@ -203,7 +219,7 @@ impl Settings {
             ("gradle_opts", escape(&self.gradle_opts)),
             ("test_args", escape(&self.test_args)),
             ("verbose", bool_text(self.verbose)),
-            ("env_text", escape(&self.env_text)),
+            ("env_text", escape(&env_text)),
         ];
         let mut text = String::from(
             "# victory build tool: one key=value per line. The tool rewrites this\n\
@@ -292,6 +308,40 @@ pub fn valid_name(name: &str) -> bool {
         && name
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || character == '_')
+}
+
+/// A name that says it carries a credential. The signed release reads
+/// `VICTORY_KEYSTORE_PASSWORD` and `VICTORY_KEY_PASSWORD`; a keystore *path* is
+/// not a secret and keeps its value.
+fn secret_name(name: &str) -> bool {
+    let upper = name.trim().to_ascii_uppercase();
+    ["PASS", "SECRET", "TOKEN"]
+        .iter()
+        .any(|marker| upper.contains(marker))
+        || upper.ends_with("_KEY")
+}
+
+/// The same environment text with every credential's value replaced in place.
+/// Lines that are not `NAME=value` (comments, blanks) come back untouched, and a
+/// trailing newline survives, because this is a copy of a file people edit.
+fn redact_env(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (index, line) in text.lines().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        match line.split_once('=') {
+            Some((name, _)) if secret_name(name) => {
+                out.push_str(name);
+                out.push_str("=(redacted)");
+            }
+            _ => out.push_str(line),
+        }
+    }
+    if text.ends_with('\n') {
+        out.push('\n');
+    }
+    out
 }
 
 fn escape(value: &str) -> String {
@@ -383,6 +433,22 @@ mod tests {
         let mut settings = Settings::defaults();
         settings.env_text = "# a\r\nB=2\n\nC=3\\4".into();
         assert_eq!(Settings::parse(&settings.to_text()).0.env_text, settings.env_text);
+    }
+
+    #[test]
+    fn the_shareable_copy_redacts_credentials_but_keeps_the_file() {
+        let mut settings = Settings::defaults();
+        settings.env_text =
+            "# signing\nVICTORY_KEYSTORE_PASSWORD=hunter2\nFLAVOUR=release\nVICTORY_KEY_PATH=/k.jks\n"
+                .into();
+        let redacted = settings.redacted_text();
+        assert!(!redacted.contains("hunter2"), "{redacted}");
+        assert!(redacted.contains("VICTORY_KEYSTORE_PASSWORD=(redacted)"), "{redacted}");
+        assert!(redacted.contains("FLAVOUR=release"), "{redacted}");
+        assert!(redacted.contains("VICTORY_KEY_PATH=/k.jks"), "{redacted}");
+        assert!(redacted.contains("# signing"), "{redacted}");
+        // The file the build reads keeps the real value.
+        assert!(settings.to_text().contains("hunter2"));
     }
 
     #[test]

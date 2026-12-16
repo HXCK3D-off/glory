@@ -230,7 +230,22 @@ pub fn sdk_candidates(env: &dyn Fn(&str) -> Option<String>, home: &Path) -> Vec<
         home.join("android-sdk"),
         PathBuf::from("/usr/lib/android-sdk"),
     ]);
+    // Android Studio's default on Windows, which `scripts/android/env.ps1` also
+    // reads: without it a normal installed SDK looks absent.
+    if let Some(local) = env("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(local).join("Android/Sdk"));
+    }
     candidates
+}
+
+/// The folders an install step writes into and expects to exist first: `tar -C`
+/// and `unzip -d` both refuse a destination that is not there, and the JDK's is
+/// a version folder rather than the managed root.
+pub fn install_dirs(id: &str) -> Vec<PathBuf> {
+    match id {
+        "jdk" => vec![sys::managed_jdk().join("21")],
+        _ => Vec::new(),
+    }
 }
 
 /// The NDKs, in the same order. An NDK is always inside an SDK's `ndk/` folder,
@@ -847,17 +862,29 @@ pub fn install_steps(id: &str, os: Os, sdk: &Path) -> Result<Vec<Step>, String> 
                 "https://dl.google.com/android/repository/commandlinetools-{host}-11076708_latest.zip"
             );
             let archive = sys::logs_dir().join("commandlinetools.zip");
+            // Google ships a ZIP, and GNU tar cannot read one: on Linux and macOS
+            // the extractor is `unzip`, and only Windows' bsdtar takes a ZIP as
+            // `tar -xf`.
+            let unpack = if os == Os::Windows {
+                Step::new(
+                    "unpack them under the SDK",
+                    "tar",
+                    &["-xf", &archive.display().to_string(), "-C", &sdk_arg],
+                )
+            } else {
+                Step::new(
+                    "unpack them under the SDK",
+                    "unzip",
+                    &["-q", "-o", &archive.display().to_string(), "-d", &sdk_arg],
+                )
+            };
             vec![
                 Step::new(
                     "download Google's command-line tools",
                     "curl",
                     &["-sSfL", "-o", &archive.display().to_string(), &url],
                 ),
-                Step::new(
-                    "unpack them under the SDK",
-                    "tar",
-                    &["-xf", &archive.display().to_string(), "-C", &sdk_arg],
-                ),
+                unpack,
             ]
         }
         "platform-tools" => vec![manager_step("install platform-tools", "platform-tools")],

@@ -71,13 +71,23 @@ pub struct Job {
     pub commands: Vec<String>,
 }
 
+/// The first character boundary at or after `at`. Cutting a `String` inside a
+/// multibyte character panics, and a tool's output is not ours to assume is
+/// ASCII: a localized diagnostic or a path with an accent is enough.
+fn boundary(text: &str, mut at: usize) -> usize {
+    while at < text.len() && !text.is_char_boundary(at) {
+        at += 1;
+    }
+    at
+}
+
 impl Job {
     /// The last `limit` bytes of the log, cut at a line boundary.
     pub fn tail(&self, limit: usize) -> &str {
         if self.log.len() <= limit {
             return &self.log;
         }
-        let cut = self.log.len() - limit;
+        let cut = boundary(&self.log, self.log.len() - limit);
         match self.log[cut..].find('\n') {
             Some(at) => &self.log[cut + at + 1..],
             None => &self.log[cut..],
@@ -103,7 +113,7 @@ impl JobHandle {
             job.log.push_str(text.trim_end_matches(['\r', '\n']));
             job.log.push('\n');
             if job.log.len() > KEEP_LOGGED {
-                let cut = job.log.len() - KEEP_LOGGED;
+                let cut = boundary(&job.log, job.log.len() - KEEP_LOGGED);
                 if let Some(at) = job.log[cut..].find('\n') {
                     job.log.drain(..cut + at + 1);
                 }
@@ -350,7 +360,26 @@ pub fn log_path(id: u64, kind: &str) -> PathBuf {
             }
         })
         .collect();
-    sys::logs_dir().join(format!("job-{id}-{safe}.log"))
+    // The id alone restarts at one every time the window opens, so `job-1-apk.log`
+    // would be truncated by the next session's first build; the pid and the second
+    // this process started say which session a log belongs to.
+    let (pid, started) = session();
+    sys::logs_dir().join(format!("job-{started}-{pid}-{id}-{safe}.log"))
+}
+
+static SESSION_STARTED: AtomicU64 = AtomicU64::new(0);
+
+/// This process's pid and the second it first asked for a log path.
+fn session() -> (u32, u64) {
+    let started = match SESSION_STARTED.load(Ordering::Relaxed) {
+        0 => {
+            let started = now();
+            SESSION_STARTED.store(started, Ordering::Relaxed);
+            started
+        }
+        started => started,
+    };
+    (std::process::id(), started)
 }
 
 pub fn now() -> u64 {
@@ -404,6 +433,36 @@ mod tests {
         let jobs = Jobs::new();
         let handle = jobs.start("x", "x");
         jobs.get(handle.id).unwrap()
+    }
+
+    #[test]
+    fn a_tail_is_cut_at_a_character_boundary() {
+        let mut job = jobs_one();
+        // Two bytes each, so a cut measured in bytes lands inside a character.
+        job.log = "é".repeat(10);
+        let tail = job.tail(5);
+        assert!(job.log.ends_with(tail), "{tail:?}");
+        assert!(!tail.is_empty());
+    }
+
+    #[test]
+    fn a_log_past_the_cap_is_cut_at_a_character_boundary() {
+        let jobs = Jobs::new();
+        let handle = jobs.start("test", "a large job");
+        let chunk = "é".repeat(KEEP_LOGGED / 4);
+        for _ in 0..8 {
+            handle.line(&chunk);
+        }
+        let job = jobs.get(handle.id).unwrap();
+        assert!(job.log.len() <= KEEP_LOGGED + chunk.len() * 2, "{}", job.log.len());
+    }
+
+    #[test]
+    fn a_log_path_names_the_session_and_the_job() {
+        let path = log_path(1, "apk").display().to_string();
+        assert!(path.ends_with("-1-apk.log"), "{path}");
+        assert!(!path.ends_with("job-1-apk.log"), "{path}");
+        assert!(path.contains(&std::process::id().to_string()), "{path}");
     }
 
     #[test]
