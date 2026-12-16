@@ -1,0 +1,14 @@
+[package]
+name = "victory-launcher"
+description = "The build tool: toolchain, compile the APK, and show what came out."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+# A real window with no webview and no GTK beyond what every Linux desktop has.
+# glow keeps it on OpenGL; the x11 feature is the one Debian's desktop needs and
+# it does not pull the Wayland client's build-time packages.
+eframe = { version = "0.32.3", default-features = false, features = ["default_fonts", "glow", "x11"] }
