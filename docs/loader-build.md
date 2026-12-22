@@ -1,4 +1,4 @@
-# Building the loader
+# Building the loader, and measuring its content path
 
 The loader is [../loader/](../loader/): the `Probe/` target of the FEX fork this
 port runs x86-64 guest code on. It builds twice — as `fexloader`, a standalone
@@ -43,7 +43,7 @@ ninja -C build-bridge fexloader         # Probe/fexloader, the standalone harnes
 `fexloader` does not currently compile: it is built without `VICTORY_BRIDGE`,
 and the frame-handoff and present-pacing code is inside `#if defined(VICTORY_BRIDGE)`
 blocks that the standalone target calls into. The library target is the one that
-builds.
+builds. Use `contentbench` (below) to drive the loader's own code without the app.
 
 ## The whole app
 
@@ -84,3 +84,79 @@ Where the data lives is a setting, not a property of the file code:
 
 `--host` and `--port` name the server. `CapySetContentSource(mode, directory,
 host, port)` is the same setting through C, for the launcher's picker.
+
+### What the link actually carries
+
+Measured from the phone on 2026-12-22, through `adb reverse` :7137, on the USB
+cable to the PC. `loader/tools/tunnelbench.c` is the tool: it speaks the same
+HTTP range protocol and reports the rate and the mean request cost.
+
+```sh
+aarch64-linux-android33-clang -O2 -static -o tunnelbench loader/tools/tunnelbench.c
+adb push tunnelbench /data/local/tmp/
+adb shell 'cd /data/local/tmp && ./tunnelbench 127.0.0.1 7137 data.rpf once 200 61440'
+```
+
+| Shape | Rate | Mean per request |
+|---|---|---|
+| 60 KB range, fresh connection per request | 9.86 MB/s | 6.2 ms |
+| 60 KB range, one kept-alive connection | 1.53 MB/s | 40.2 ms |
+| 1 MiB range, kept-alive | 132 MB/s | 7.9 ms |
+| one 64 MiB range | 249 MB/s | 269 ms |
+| one 256 MiB range | 243 MB/s | 1103 ms |
+
+Two things follow, and both are counter-intuitive:
+
+* **The ceiling is about 245 MB/s, not the 5 Gbps the cable is rated at.** That is
+  what `adb reverse` carries on this machine, and it is the number to plan against.
+* **A kept-alive connection is slower than a fresh one for a small response.**
+  The relay's delayed ACK costs about 40 ms per small response when the
+  connection stays open, and closing it flushes the response instead. So
+  keep-alive alone is a regression; keep-alive *with large requests* is the win.
+
+### The shape the loader uses
+
+`HttpRangeLink` keeps up to four connections and, on each, the window it last
+fetched. A read inside that window is a memcpy. A read past its end doubles the
+window, from 1 MiB up to 8 MiB, because a window is worth its size only while the
+reads keep moving forward in the same file; a jump starts at 1 MiB again. A read
+larger than 8 MiB is asked for exactly and not cached.
+
+`GDK_CONTENT_LEGACY=1` puts the one-connection-per-read path back, so the two can
+be measured against each other in one build.
+
+### Measuring it
+
+`contentbench` drives the loader's own `FileRange` inside
+`libvictoryloader.so`, without the title and without the APK:
+
+```sh
+aarch64-linux-android33-clang -O2 -o contentbench loader/tools/contentbench.c \
+    -L. -lvictoryloader -Wl,-rpath,/data/local/tmp
+adb push libvictoryloader.so contentbench /data/local/tmp/
+adb shell 'cd /data/local/tmp && \
+    GDK_CONTENT_MODE=stream ./contentbench bench data.rpf 2000 17408'
+```
+
+`bench` reads `count` ranges of `bytes` forward from zero, which is the shape a
+block cache produces. `dump` writes one range out so it can be compared byte for
+byte with the file it came from:
+
+```sh
+adb shell 'cd /data/local/tmp && GDK_CONTENT_MODE=stream \
+    ./contentbench dump data.rpf 1048576 4194304 /data/local/tmp/range.bin'
+adb pull /data/local/tmp/range.bin
+cmp range.bin <(dd if=/path/to/dump/data.rpf bs=1M skip=1 count=4 2>/dev/null)
+```
+
+The loader prints its own accounting, so a run says what it did without a
+stopwatch:
+
+```
+loader: io done 500 G:/shaders.rpf connect=0 us first-byte=... us recv=... us bytes=8388608 window=8388608
+loader: content requests=500 bytes=... mean=... us rate=... MB/s
+```
+
+`rate` is the link's own rate — bytes over the time spent waiting on the link —
+not the wall clock's, so a phase that stalls somewhere else cannot read as a slow
+link.

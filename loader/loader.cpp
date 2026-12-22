@@ -54,6 +54,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/sysinfo.h>
 #include <sys/uio.h>
@@ -9683,6 +9684,30 @@ static uint64_t GIoMicros() {
              std::chrono::steady_clock::now() - started).count());
 }
 
+// Both content paths arm the same ring, so a park names its call whichever one
+// the build is using.
+static void IoArm(uint64_t n, const std::string& path, uint64_t offset, uint64_t length, uint64_t begin) {
+  IoRing& ring = Io();
+  std::lock_guard hold(ring.Lock);
+  IoStart& slot = ring.Items[ring.At++ % 32];
+  slot.N = n;
+  slot.Begin = begin;
+  slot.Offset = offset;
+  slot.Length = length;
+  slot.Path = path;
+  ring.InFlight += 1;
+  ring.LastProgress = begin;
+}
+
+static void IoDisarm() {
+  IoRing& ring = Io();
+  std::lock_guard hold(ring.Lock);
+  if (ring.InFlight != 0) {
+    ring.InFlight -= 1;
+  }
+  ring.LastProgress = GIoMicros();
+}
+
 bool HttpRangeOnce(const std::string& path, uint64_t offset, uint64_t length, std::vector<uint8_t>* body,
                    uint64_t* total) {
   body->clear();
@@ -9697,30 +9722,12 @@ bool HttpRangeOnce(const std::string& path, uint64_t offset, uint64_t length, st
   }
   const uint64_t io_begin = GIoMicros();
   IoWatch();
-  {
-    IoRing& ring = Io();
-    std::lock_guard hold(ring.Lock);
-    IoStart& slot = ring.Items[ring.At++ % 32];
-    slot.N = io_n;
-    slot.Begin = io_begin;
-    slot.Offset = offset;
-    slot.Length = length;
-    slot.Path = path;
-    ring.InFlight += 1;
-    ring.LastProgress = io_begin;
-  }
+  IoArm(io_n, path, offset, length, io_begin);
   const int fd = ConnectFileServer();
   const uint64_t io_connected = GIoMicros();
   if (fd < 0) {
     GIoFailures.fetch_add(1, std::memory_order_relaxed);
-    {
-      IoRing& ring = Io();
-      std::lock_guard hold(ring.Lock);
-      if (ring.InFlight != 0) {
-        ring.InFlight -= 1;
-      }
-      ring.LastProgress = GIoMicros();
-    }
+    IoDisarm();
     return false;
   }
   char request[512];
@@ -9751,14 +9758,7 @@ bool HttpRangeOnce(const std::string& path, uint64_t offset, uint64_t length, st
   }
   const uint64_t io_closed = GIoMicros();
   close(fd);
-  {
-    IoRing& ring = Io();
-    std::lock_guard hold(ring.Lock);
-    if (ring.InFlight != 0) {
-      ring.InFlight -= 1;
-    }
-    ring.LastProgress = GIoMicros();
-  }
+  IoDisarm();
   const uint64_t io_connect_us = io_connected - io_begin;
   const uint64_t io_recv_us = io_closed - io_connected;
   const bool io_slow = io_connect_us > 500000 || io_recv_us > 2000000;
@@ -9802,6 +9802,301 @@ bool HttpRangeOnce(const std::string& path, uint64_t offset, uint64_t length, st
   return true;
 }
 
+// --- A kept-alive connection, and the window it reads ahead ------------------
+// Measured on this cable through `adb reverse` on 2026-12-22, from the phone:
+// one 60 KB range on a fresh connection moves at 9.9 MB/s, the same range on a
+// connection that stays open moves at 1.5 MB/s because the relay's delayed ACK
+// costs about 40 ms per small response, and one 64 MiB range moves at 249 MB/s.
+// The shape that wins is therefore few large requests, not many small ones.
+//
+// So a link keeps its socket and the window it last fetched. A read inside that
+// window is a memcpy; a read past its end doubles the window, up to eight
+// megabytes, because a window is worth its size only while the reads keep
+// moving forward in the same file. A jump starts small again, so a scattered
+// access pattern costs one megabyte rather than eight.
+//
+// `GDK_CONTENT_LEGACY=1` puts the one-connection-per-read path back, so the two
+// can be measured against each other in one build.
+constexpr size_t HttpLinkCount = 4;
+constexpr uint64_t HttpWindowFirst = 1u << 20;
+constexpr uint64_t HttpWindowMost = 8u << 20;
+
+struct HttpLink {
+  int Fd = -1;
+  std::string WindowPath;
+  uint64_t WindowBase = 0;
+  uint64_t WindowTotal = 0;
+  std::vector<uint8_t> Window;
+  uint64_t WindowBytes = HttpWindowFirst;
+};
+
+struct HttpPool {
+  std::mutex Lock;
+  std::condition_variable Free;
+  std::vector<HttpLink*> Idle;
+  size_t Live = 0;
+};
+
+static HttpPool& Links() {
+  static HttpPool* pool = new HttpPool();
+  return *pool;
+}
+
+static HttpLink* AcquireLink() {
+  HttpPool& pool = Links();
+  std::unique_lock<std::mutex> hold(pool.Lock);
+  for (;;) {
+    if (!pool.Idle.empty()) {
+      HttpLink* link = pool.Idle.back();
+      pool.Idle.pop_back();
+      return link;
+    }
+    if (pool.Live < HttpLinkCount) {
+      ++pool.Live;
+      return new HttpLink();
+    }
+    pool.Free.wait(hold);
+  }
+}
+
+static void ReleaseLink(HttpLink* link, bool usable) {
+  if (!usable && link->Fd >= 0) {
+    close(link->Fd);
+    link->Fd = -1;
+  }
+  HttpPool& pool = Links();
+  std::lock_guard<std::mutex> hold(pool.Lock);
+  pool.Idle.push_back(link);
+  pool.Free.notify_one();
+}
+
+static bool HttpLinkConnect(HttpLink* link) {
+  if (link->Fd >= 0) {
+    return true;
+  }
+  link->Fd = ConnectFileServer();
+  if (link->Fd < 0) {
+    return false;
+  }
+  const int one = 1;
+  setsockopt(link->Fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+  // The relay in the middle of `adb reverse` is a userspace copy, so the receive
+  // buffer is what lets a large response arrive without the sender waiting on it.
+  const int buffer = 4 << 20;
+  setsockopt(link->Fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof(buffer));
+  return true;
+}
+
+static bool RecvAll(int fd, uint8_t* data, size_t length) {
+  while (length > 0) {
+    const ssize_t got = recv(fd, data, length, 0);
+    if (got <= 0) {
+      return false;
+    }
+    data += got;
+    length -= static_cast<size_t>(got);
+  }
+  return true;
+}
+
+// What the content path has moved, and how long it spent waiting for it. The
+// rate is the link's own, not the wall clock's: a phase that stalls somewhere
+// else must not read as a slow link.
+static std::atomic<uint64_t> GContentRequests {0};
+static std::atomic<uint64_t> GContentBytes {0};
+static std::atomic<uint64_t> GContentMicros {0};
+
+// 1: the bytes are in `body`. 0: the server says the file is not there, and the
+// connection is still in step. -1: the connection is broken and must be closed.
+static int HttpLinkRequest(HttpLink* link, const std::string& path, uint64_t offset, uint64_t length,
+                           std::vector<uint8_t>* body, uint64_t* total) {
+  body->clear();
+  *total = 0;
+  const uint64_t io_n = GIoRequests.fetch_add(1, std::memory_order_relaxed) + 1;
+  const bool io_loud = io_n <= 8 || io_n % 500 == 0;
+  const uint64_t io_begin = GIoMicros();
+  const bool fresh = link->Fd < 0;
+  IoWatch();
+  IoArm(io_n, path, offset, length, io_begin);
+  if (!HttpLinkConnect(link)) {
+    GIoFailures.fetch_add(1, std::memory_order_relaxed);
+    IoDisarm();
+    return -1;
+  }
+  const uint64_t io_connected = GIoMicros();
+  char request[512];
+  const int written = snprintf(request, sizeof(request),
+                               "GET /%s HTTP/1.1" "\r\n" "Host: %s" "\r\n" "Range: bytes=%llu-%llu" "\r\n"
+                               "Connection: keep-alive" "\r\n" "\r\n",
+                               NormalizeContentPath(path).c_str(), GContent.Host.c_str(),
+                               static_cast<unsigned long long>(offset),
+                               static_cast<unsigned long long>(offset + (length ? length - 1 : 0)));
+  if (written <= 0 || !SendAll(link->Fd, request, static_cast<size_t>(written))) {
+    GIoFailures.fetch_add(1, std::memory_order_relaxed);
+    IoDisarm();
+    return -1;
+  }
+  // The header, then exactly as many bytes as it promised: a kept-alive
+  // connection has no close to mark where one response ends and the next begins.
+  std::string head;
+  size_t head_end = 0;
+  uint8_t buffer[16384];
+  for (;;) {
+    const ssize_t got = recv(link->Fd, buffer, sizeof(buffer), 0);
+    if (got <= 0) {
+      GIoFailures.fetch_add(1, std::memory_order_relaxed);
+      IoDisarm();
+      return -1;
+    }
+    head.append(reinterpret_cast<char*>(buffer), static_cast<size_t>(got));
+    const size_t at = head.find("\r\n\r\n");
+    if (at != std::string::npos) {
+      head_end = at + 4;
+      break;
+    }
+    if (head.size() > 65536) {
+      GIoFailures.fetch_add(1, std::memory_order_relaxed);
+      IoDisarm();
+      return -1;
+    }
+  }
+  const uint64_t io_first_byte = GIoMicros();
+  const std::string header = head.substr(0, head_end);
+  if (header.size() < 12 || header.compare(0, 9, "HTTP/1.1 ") != 0) {
+    GIoFailures.fetch_add(1, std::memory_order_relaxed);
+    IoDisarm();
+    return -1;
+  }
+  long long content = -1;
+  const size_t length_at = header.find("Content-Length:");
+  if (length_at != std::string::npos) {
+    content = strtoll(header.c_str() + length_at + 15, nullptr, 10);
+  }
+  if (content < 0) {
+    GIoFailures.fetch_add(1, std::memory_order_relaxed);
+    IoDisarm();
+    return -1;
+  }
+  const size_t range_at = header.find("Content-Range:");
+  if (range_at != std::string::npos) {
+    const size_t slash = header.find('/', range_at);
+    if (slash != std::string::npos) {
+      *total = strtoull(header.c_str() + slash + 1, nullptr, 10);
+    }
+  }
+  std::vector<uint8_t> rest(head.begin() + static_cast<long>(head_end), head.end());
+  if (static_cast<long long>(rest.size()) > content) {
+    rest.resize(static_cast<size_t>(content));
+  }
+  const size_t need = static_cast<size_t>(content) - rest.size();
+  if (need != 0) {
+    rest.resize(static_cast<size_t>(content));
+    if (!RecvAll(link->Fd, rest.data() + rest.size() - need, need)) {
+      GIoFailures.fetch_add(1, std::memory_order_relaxed);
+      IoDisarm();
+      return -1;
+    }
+  }
+  const uint64_t io_closed = GIoMicros();
+  IoDisarm();
+  const uint64_t spent = io_closed - io_begin;
+  const uint64_t moved = static_cast<uint64_t>(rest.size());
+  const uint64_t requests = GContentRequests.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint64_t bytes = GContentBytes.fetch_add(moved, std::memory_order_relaxed) + moved;
+  const uint64_t micros = GContentMicros.fetch_add(spent, std::memory_order_relaxed) + spent;
+  if (io_loud) {
+    printf("loader: io done %llu %s connect=%llu us first-byte=%llu us recv=%llu us bytes=%llu window=%llu\n",
+           static_cast<unsigned long long>(io_n), path.c_str(),
+           static_cast<unsigned long long>(fresh ? io_connected - io_begin : 0),
+           static_cast<unsigned long long>(io_first_byte - io_connected),
+           static_cast<unsigned long long>(io_closed - io_first_byte),
+           static_cast<unsigned long long>(moved), static_cast<unsigned long long>(length));
+    fflush(stdout);
+  }
+  if (requests % 500 == 0) {
+    printf("loader: content requests=%llu bytes=%llu mean=%.0f us rate=%.2f MB/s\n",
+           static_cast<unsigned long long>(requests), static_cast<unsigned long long>(bytes),
+           static_cast<double>(micros) / static_cast<double>(requests),
+           micros != 0 ? static_cast<double>(bytes) / (static_cast<double>(micros) / 1e6) / 1e6 : 0.0);
+    fflush(stdout);
+  }
+  if (header[9] != '2') {
+    return 0;
+  }
+  body->swap(rest);
+  if (*total == 0 && offset == 0 && !body->empty()) {
+    *total = body->size();
+  }
+  return 1;
+}
+
+static bool HttpRangeLink(const std::string& path, uint64_t offset, uint64_t length, std::vector<uint8_t>* body,
+                          uint64_t* total) {
+  body->clear();
+  *total = 0;
+  HttpLink* link = AcquireLink();
+  bool usable = true;
+  bool ok = false;
+  for (;;) {
+    // A read the link already holds costs a memcpy.
+    if (link->WindowPath == path && offset >= link->WindowBase &&
+        offset - link->WindowBase <= link->Window.size() &&
+        length <= link->Window.size() - (offset - link->WindowBase)) {
+      const size_t at = static_cast<size_t>(offset - link->WindowBase);
+      body->assign(link->Window.begin() + static_cast<long>(at),
+                   link->Window.begin() + static_cast<long>(at + length));
+      *total = link->WindowTotal;
+      ok = true;
+      break;
+    }
+    if (length > HttpWindowMost) {
+      // A read bigger than any window: ask for exactly it and cache nothing.
+      const int answer = HttpLinkRequest(link, path, offset, length, body, total);
+      if (answer < 0) {
+        usable = false;
+        break;
+      }
+      ok = answer == 1;
+      break;
+    }
+    // Grow while the reads keep moving forward in the same file, and start small
+    // again when they jump.
+    if (link->WindowPath == path && offset >= link->WindowBase + link->Window.size()) {
+      link->WindowBytes = link->WindowBytes * 2 > HttpWindowMost ? HttpWindowMost : link->WindowBytes * 2;
+    } else {
+      link->WindowBytes = HttpWindowFirst;
+    }
+    const uint64_t base = offset - offset % link->WindowBytes;
+    std::vector<uint8_t> fetched;
+    uint64_t file_total = 0;
+    const int answer = HttpLinkRequest(link, path, base, link->WindowBytes, &fetched, &file_total);
+    if (answer < 0) {
+      usable = false;
+      break;
+    }
+    if (answer == 0) {
+      break;
+    }
+    link->WindowPath = path;
+    link->WindowBase = base;
+    link->WindowTotal = file_total;
+    link->Window.swap(fetched);
+    if (offset < base || offset - base > link->Window.size()) {
+      break;
+    }
+    const size_t at = static_cast<size_t>(offset - base);
+    const size_t have = link->Window.size() - at;
+    const size_t take = static_cast<size_t>(length < have ? length : have);
+    body->assign(link->Window.begin() + static_cast<long>(at),
+                 link->Window.begin() + static_cast<long>(at + take));
+    *total = file_total;
+    ok = true;
+    break;
+  }
+  ReleaseLink(link, usable);
+  return ok;
+}
+
 // A remote content source lives on the far side of a link that drops: retry a
 // refused connection or a truncated response a few times before telling the
 // caller the file is not there.
@@ -9812,11 +10107,13 @@ bool HttpRange(const std::string& path, uint64_t offset, uint64_t length, std::v
   if (GContent.Port == 0) {
     return false;
   }
+  static const bool legacy = getenv("GDK_CONTENT_LEGACY") != nullptr;
   for (int attempt = 0; attempt < 3; ++attempt) {
     if (attempt != 0) {
       usleep(20000);
     }
-    if (HttpRangeOnce(path, offset, length, body, total)) {
+    if (legacy ? HttpRangeOnce(path, offset, length, body, total)
+               : HttpRangeLink(path, offset, length, body, total)) {
       return true;
     }
   }
@@ -34885,6 +35182,65 @@ int main(int argc, char** argv) {
          ConsoleName(GConsole), static_cast<unsigned long long>(ConsoleTitleMemoryTotal(GConsole) >> 20),
          ContentModeName(GContent.Mode), GContent.HasLocal() ? GContent.Directory.c_str() : "(none)",
          GContent.HasRemote() ? remote : "(none)");
+
+  // The content path, measured on its own: the reads the title makes, without
+  // the title. `--content-bench <path> <count> <bytes>` reads `count` ranges of
+  // `bytes` forward from zero, which is the shape a block cache produces;
+  // `--content-dump <path> <offset> <length> <out>` writes one range out so it
+  // can be compared byte for byte with the file it came from.
+  if (strcmp(argv[1], "--content-bench") == 0 && argc >= 5) {
+    const std::string path = argv[2];
+    const uint64_t count = strtoull(argv[3], nullptr, 10);
+    const uint64_t bytes = strtoull(argv[4], nullptr, 10);
+    const uint64_t begin = GIoMicros();
+    uint64_t moved = 0;
+    uint64_t failed = 0;
+    uint64_t worst = 0;
+    for (uint64_t i = 0; i < count; ++i) {
+      std::vector<uint8_t> body;
+      uint64_t total = 0;
+      const uint64_t at = GIoMicros();
+      if (!FileRange(path, i * bytes, bytes, &body, &total)) {
+        ++failed;
+        continue;
+      }
+      const uint64_t spent = GIoMicros() - at;
+      if (spent > worst) {
+        worst = spent;
+      }
+      moved += body.size();
+    }
+    const uint64_t elapsed = GIoMicros() - begin;
+    printf("loader: content-bench %s reads=%llu bytes_each=%llu moved=%llu elapsed=%.3f s rate=%.2f MB/s "
+           "mean_read=%.1f us worst_read=%llu us failed=%llu\n",
+           path.c_str(), static_cast<unsigned long long>(count), static_cast<unsigned long long>(bytes),
+           static_cast<unsigned long long>(moved), static_cast<double>(elapsed) / 1e6,
+           elapsed != 0 ? static_cast<double>(moved) / (static_cast<double>(elapsed) / 1e6) / 1e6 : 0.0,
+           count != 0 ? static_cast<double>(elapsed) / static_cast<double>(count) : 0.0,
+           static_cast<unsigned long long>(worst), static_cast<unsigned long long>(failed));
+    fflush(stdout);
+    LoaderExit(failed == 0 ? 0 : 1);
+  }
+  if (strcmp(argv[1], "--content-dump") == 0 && argc >= 6) {
+    const std::string path = argv[2];
+    const uint64_t offset = strtoull(argv[3], nullptr, 10);
+    const uint64_t length = strtoull(argv[4], nullptr, 10);
+    std::vector<uint8_t> body;
+    uint64_t total = 0;
+    const bool got = FileRange(path, offset, length, &body, &total);
+    FILE* out = fopen(argv[5], "wb");
+    if (out != nullptr) {
+      if (!body.empty()) {
+        fwrite(body.data(), 1, body.size(), out);
+      }
+      fclose(out);
+    }
+    printf("loader: content-dump %s offset=%llu length=%llu got=%d bytes=%zu total=%llu\n", path.c_str(),
+           static_cast<unsigned long long>(offset), static_cast<unsigned long long>(length), got ? 1 : 0,
+           body.size(), static_cast<unsigned long long>(total));
+    fflush(stdout);
+    LoaderExit(got ? 0 : 1);
+  }
 
   Pe pe {};
   if (!SelfTest && !ReadImage(argv[1], &pe)) {
