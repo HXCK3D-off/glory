@@ -14,8 +14,9 @@ any other. The build recipe is [../docs/loader-build.md](../docs/loader-build.md
 | `bridge.cpp` | The plain-C boundary to the Android host: a table of function pointers in, frames and log lines out. |
 | `main.cpp` | The `fexprobe` harness: does FEXCore run guest code on this device, and can the guest call back. |
 | `CMakeLists.txt` | The three targets: `fexprobe`, `fexloader` (the standalone harness) and `victoryloader` (the shared library the app loads). |
-| `tools/tunnelbench.c` | What `adb reverse` carries: the same range protocol, three shapes, a rate and a mean request cost. |
+| `tools/tunnelbench.c` | What a transport carries: the same range protocol, three shapes, a rate and a mean request cost. |
 | `tools/contentbench.c` | Drives the loader's own `FileRange` inside `libvictoryloader.so`, without the title and without the APK. |
+| `tools/content-server.py` | The other half of the content path: the dump folder over HTTP range, on `0.0.0.0` so one process answers both transports. |
 
 ## What is not here
 

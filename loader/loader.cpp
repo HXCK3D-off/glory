@@ -6978,6 +6978,12 @@ struct LogRing {
   uint64_t DroppedBytes = 0;
   bool Stop = false;
   bool Up = false;
+  // Set by the writer once it has written its last batch and is about to return.
+  // `Used == 0` is not the same thing: the writer holds a batch of its own that
+  // the ring no longer counts, so a drain that watches only `Used` returns with
+  // the last lines still in that batch -- and the last lines are the ones an exit
+  // path exists to keep.
+  bool Done = false;
 };
 
 LogRing& TheLogRing() {
@@ -7185,6 +7191,12 @@ void LogRingWriter(int fd) {
       break;
     }
   }
+  {
+    LogRing& ring = TheLogRing();
+    std::lock_guard<std::mutex> hold(ring.Lock);
+    ring.Done = true;
+  }
+  TheLogRing().Woke.notify_all();
 }
 
 int LogRingStreamWrite(void* cookie, const char* bytes, int count) {
@@ -7248,16 +7260,27 @@ void InstallLogRing() {
 
 // Waits, bounded, for the writer to hand the ring's contents to the pipe. Only
 // the exit paths call this: a guest thread never waits on the log.
+//
+// It asks the writer to stop first. Without that the writer is parked on `Woke`
+// with the last lines already in its own batch, `Used` is zero, and this returns
+// at once -- which is how a run's final lines, the ones an exit path exists to
+// keep, were being thrown away.
 void LogRingDrain(int milliseconds) {
+  {
+    LogRing& ring = TheLogRing();
+    std::lock_guard<std::mutex> hold(ring.Lock);
+    ring.Stop = true;
+  }
+  TheLogRing().Woke.notify_all();
   const int64_t deadline = NowMilliseconds() + milliseconds;
   for (;;) {
-    size_t used = 0;
+    bool done = false;
     {
       LogRing& ring = TheLogRing();
       std::lock_guard<std::mutex> hold(ring.Lock);
-      used = ring.Used;
+      done = ring.Done || !ring.Up;
     }
-    if (used == 0 || NowMilliseconds() >= deadline) {
+    if (done || NowMilliseconds() >= deadline) {
       return;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -9449,6 +9472,12 @@ enum class ContentMode {
 
 struct ContentSettings {
   ContentMode Mode = ContentMode::LocalOnly;
+  // Whether `Mode` was chosen rather than defaulted. A launcher that says
+  // "local only" while a port is configured means it: the inference below is
+  // for a caller that named a directory or a host and no mode at all, and it
+  // must never overrule an explicit local choice -- that is the one setting
+  // whose whole promise is that no socket is opened.
+  bool ModeSet = false;
   std::string Directory;
   std::string Host = "127.0.0.1";
   uint16_t Port {};
@@ -9466,6 +9495,7 @@ extern "C" void CapySetContentSource(int mode, const char* directory, const char
   GContent.Mode = mode == 1 ? ContentMode::RemoteStream
                 : mode == 2 ? ContentMode::LocalFirstWithRemoteFallback
                             : ContentMode::LocalOnly;
+  GContent.ModeSet = true;
   GContent.Directory = directory != nullptr ? directory : "";
   GContent.Host = host != nullptr && *host != 0 ? host : "127.0.0.1";
   GContent.Port = static_cast<uint16_t>(port > 0 && port < 65536 ? port : 0);
@@ -10060,16 +10090,28 @@ static bool HttpRangeLink(const std::string& path, uint64_t offset, uint64_t len
       break;
     }
     // Grow while the reads keep moving forward in the same file, and start small
-    // again when they jump.
-    if (link->WindowPath == path && offset >= link->WindowBase + link->Window.size()) {
+    // again when they jump back. "Forward" is measured from the window's start,
+    // not from its end: a read that straddles the end is still the next read in
+    // the same direction, and treating it as a jump reset the window to its
+    // smallest size once per window -- which is what kept the read-ahead from
+    // ever growing at all.
+    const bool forward = link->WindowPath == path && offset >= link->WindowBase;
+    if (forward) {
       link->WindowBytes = link->WindowBytes * 2 > HttpWindowMost ? HttpWindowMost : link->WindowBytes * 2;
     } else {
       link->WindowBytes = HttpWindowFirst;
     }
-    const uint64_t base = offset - offset % link->WindowBytes;
+    // A window that continues the last one starts where the read does: aligning
+    // it down to a multiple would fetch the bytes already in hand a second time.
+    const uint64_t base = forward ? offset : offset - offset % link->WindowBytes;
+    // One read's worth past the window, so a read that starts inside the window
+    // and ends past its edge is still served from it. A separate small request
+    // for those bytes would cost the relay's delayed ACK -- about 40 ms -- which
+    // is more than the extra bytes are worth.
+    const uint64_t want = link->WindowBytes + length;
     std::vector<uint8_t> fetched;
     uint64_t file_total = 0;
-    const int answer = HttpLinkRequest(link, path, base, link->WindowBytes, &fetched, &file_total);
+    const int answer = HttpLinkRequest(link, path, base, want, &fetched, &file_total);
     if (answer < 0) {
       usable = false;
       break;
@@ -10086,9 +10128,20 @@ static bool HttpRangeLink(const std::string& path, uint64_t offset, uint64_t len
     }
     const size_t at = static_cast<size_t>(offset - base);
     const size_t have = link->Window.size() - at;
-    const size_t take = static_cast<size_t>(length < have ? length : have);
+    if (have < length) {
+      // The read straddles the window's end. Handing back the part that fits
+      // would be a short read the caller cannot tell from the end of the file,
+      // so ask for exactly the range instead and leave the window alone.
+      const int exact = HttpLinkRequest(link, path, offset, length, body, total);
+      if (exact < 0) {
+        usable = false;
+        break;
+      }
+      ok = exact == 1;
+      break;
+    }
     body->assign(link->Window.begin() + static_cast<long>(at),
-                 link->Window.begin() + static_cast<long>(at + take));
+                 link->Window.begin() + static_cast<long>(at + length));
     *total = file_total;
     ok = true;
     break;
@@ -35165,10 +35218,19 @@ int main(int argc, char** argv) {
       GContent.Mode = mode == "stream" ? ContentMode::RemoteStream
                     : mode == "fallback" ? ContentMode::LocalFirstWithRemoteFallback
                                          : ContentMode::LocalOnly;
+      GContent.ModeSet = true;
     }
   }
-  if (GContent.Mode == ContentMode::LocalOnly && GContent.HasRemote()) {
-    GContent.Mode = GContent.HasLocal() ? ContentMode::LocalFirstWithRemoteFallback : ContentMode::RemoteStream;
+  // Only a caller that named a directory or a host and no mode gets a mode
+  // inferred. An explicit `source:local` or `CapySetContentSource(0, ...)` is
+  // kept even when a port is configured, because "local only" is the setting
+  // whose whole promise is that no socket is opened.
+  if (!GContent.ModeSet) {
+    if (GContent.HasRemote()) {
+      GContent.Mode = GContent.HasLocal() ? ContentMode::LocalFirstWithRemoteFallback : ContentMode::RemoteStream;
+    } else {
+      GContent.Mode = ContentMode::LocalOnly;
+    }
   } else if (GContent.Mode != ContentMode::LocalOnly && !GContent.HasRemote()) {
     GContent.Mode = ContentMode::LocalOnly;
   }
@@ -35211,6 +35273,9 @@ int main(int argc, char** argv) {
       moved += body.size();
     }
     const uint64_t elapsed = GIoMicros() - begin;
+    const uint64_t requests = GContentRequests.load(std::memory_order_relaxed);
+    const uint64_t fetched = GContentBytes.load(std::memory_order_relaxed);
+    const uint64_t waited = GContentMicros.load(std::memory_order_relaxed);
     printf("loader: content-bench %s reads=%llu bytes_each=%llu moved=%llu elapsed=%.3f s rate=%.2f MB/s "
            "mean_read=%.1f us worst_read=%llu us failed=%llu\n",
            path.c_str(), static_cast<unsigned long long>(count), static_cast<unsigned long long>(bytes),
@@ -35218,6 +35283,13 @@ int main(int argc, char** argv) {
            elapsed != 0 ? static_cast<double>(moved) / (static_cast<double>(elapsed) / 1e6) / 1e6 : 0.0,
            count != 0 ? static_cast<double>(elapsed) / static_cast<double>(count) : 0.0,
            static_cast<unsigned long long>(worst), static_cast<unsigned long long>(failed));
+    // The link's own accounting: how many requests the reads cost, how big they
+    // were, and the rate while the client was waiting on the link. This is the
+    // row that compares one content path with another.
+    printf("loader: content-bench link requests=%llu fetched=%llu mean_request=%.1f us rate=%.2f MB/s\n",
+           static_cast<unsigned long long>(requests), static_cast<unsigned long long>(fetched),
+           requests != 0 ? static_cast<double>(waited) / static_cast<double>(requests) : 0.0,
+           waited != 0 ? static_cast<double>(fetched) / (static_cast<double>(waited) / 1e6) / 1e6 : 0.0);
     fflush(stdout);
     LoaderExit(failed == 0 ? 0 : 1);
   }

@@ -74,22 +74,30 @@ on the phone. A file is, to the guest, a size and reads at an offset — which i
 exactly an HTTP range request — so the file APIs are a client for one, and
 `content-server.py` serves the dump folder over `adb reverse` on port 7137.
 
-Where the data lives is a setting, not a property of the file code:
+Where the data lives is a setting, not a property of the file code. The app has
+no shell to give the loader a command line, so it reads `loader.args` beside the
+title, one argument per line, and passes each line through unchanged:
 
-| `loader.args` | `ContentMode` | What it does |
+| line in `loader.args` | `ContentMode` | What it does |
 |---|---|---|
-| `--content=local` | `LocalOnly` | the phone's own storage; no socket is opened |
-| `--content=stream` | `RemoteStream` | the configured host, always |
-| `--content=fallback` | `LocalFirstWithRemoteFallback` | phone storage first, the PC behind it |
+| `source:local` | `LocalOnly` | the phone's own storage; no socket is opened |
+| `source:stream` | `RemoteStream` | the configured host, always |
+| `source:fallback` | `LocalFirstWithRemoteFallback` | phone storage first, the PC behind it |
+| `content:<directory>` | — | the phone's own copy of the dump |
+| `files:[host:]port` | — | the server, e.g. `files:7137` or `files:192.168.1.20:7137` |
 
-`--host` and `--port` name the server. `CapySetContentSource(mode, directory,
-host, port)` is the same setting through C, for the launcher's picker.
+A `source:` line is honoured as written. Only a run that names a directory or a
+port and no source at all gets a mode inferred, because "local only" is the one
+setting whose whole promise is that no socket is opened.
+`CapySetContentSource(mode, directory, host, port)` is the same setting through
+C, for the launcher's picker, and it is explicit in the same way.
 
 ### What the link actually carries
 
-Measured from the phone on 2026-12-22, through `adb reverse` :7137, on the USB
-cable to the PC. `loader/tools/tunnelbench.c` is the tool: it speaks the same
-HTTP range protocol and reports the rate and the mean request cost.
+Two transports reach this machine, and they are not equivalent. Measured from
+the phone on 2026-12-22 on the USB cable to the PC, with
+`loader/tools/tunnelbench.c`, which speaks the same HTTP range protocol and
+reports the rate and the mean request cost:
 
 ```sh
 aarch64-linux-android33-clang -O2 -static -o tunnelbench loader/tools/tunnelbench.c
@@ -97,33 +105,81 @@ adb push tunnelbench /data/local/tmp/
 adb shell 'cd /data/local/tmp && ./tunnelbench 127.0.0.1 7137 data.rpf once 200 61440'
 ```
 
-| Shape | Rate | Mean per request |
+| Shape | `adb reverse` | USB tethering |
 |---|---|---|
-| 60 KB range, fresh connection per request | 9.86 MB/s | 6.2 ms |
-| 60 KB range, one kept-alive connection | 1.53 MB/s | 40.2 ms |
-| 1 MiB range, kept-alive | 132 MB/s | 7.9 ms |
-| one 64 MiB range | 249 MB/s | 269 ms |
-| one 256 MiB range | 243 MB/s | 1103 ms |
+| 60 KB range, fresh connection per request | 28.4 MB/s, 2.2 ms | 7.5 MB/s, 8.3 ms |
+| 60 KB range, one kept-alive connection | **1.54 MB/s, 39.9 ms** | 23.2 MB/s, 2.7 ms |
+| 1 MiB range, kept-alive | 170 MB/s, 6.2 ms | 141 MB/s, 7.4 ms |
+| one 64 MiB range | 258 MB/s, 260 ms | 177 MB/s, 379 ms |
+| one 256 MiB range | 277 MB/s, 969 ms | 212 MB/s, 1269 ms |
 
-Two things follow, and both are counter-intuitive:
+Three things follow, and all three are counter-intuitive:
 
-* **The ceiling is about 245 MB/s, not the 5 Gbps the cable is rated at.** That is
-  what `adb reverse` carries on this machine, and it is the number to plan against.
-* **A kept-alive connection is slower than a fresh one for a small response.**
-  The relay's delayed ACK costs about 40 ms per small response when the
-  connection stays open, and closing it flushes the response instead. So
-  keep-alive alone is a regression; keep-alive *with large requests* is the win.
+* **Neither transport is the cable's 5 Gbps.** `adb reverse` tops out near
+  277 MB/s and USB tethering near 212 MB/s on this machine — both about 2 Gbps.
+  That is the number to plan against, not the link's rating.
+* **A kept-alive connection is slower than a fresh one for a small response on
+  `adb reverse`.** The relay's delayed ACK costs about 40 ms per small response
+  when the connection stays open, and closing it flushes the response instead.
+  So keep-alive alone is a regression there; keep-alive *with large requests* is
+  the win. Tethering has no such stall.
+* **For the loader's own read pattern the tether is faster**, because its
+  requests are megabytes rather than kilobytes: 235 MB/s against 186 MB/s over
+  three runs each of 20,000 reads of 17,408 bytes. `adb reverse` is faster for a
+  single huge request; the tether is faster for the shape a block cache makes.
+
+### Choosing the transport
+
+`scripts/android/content-source.ps1` picks one and writes the answer into the
+loader's `loader.args` on the device, so nothing is hand-typed and a stale
+address cannot silently point at 127.0.0.1:
+
+```powershell
+.\scripts\android\content-source.ps1                  # tether if it answers, else adb reverse
+.\scripts\android\content-source.ps1 -Transport reverse
+.\scripts\android\content-source.ps1 -Show            # what it would write
+```
+
+It finds this machine's address on the tether interface, proves the phone can
+fetch a byte from it — a ping is not enough, because Windows allows ICMP and
+blocks the port — and only then writes `files:<address>:<port>`. If tethering is
+up but the server does not answer there, it says so and falls back to
+`files:<port>` through `adb reverse`; with `-Transport tether` it fails instead
+of falling back.
+
+Tethering is enabled from the phone: `adb shell svc usb setFunctions rndis`
+(or the USB tethering toggle). Changing the USB function drops `adb reverse`, so
+re-run the script afterwards — it re-creates the mapping when it needs it.
+
+The server binds `0.0.0.0` so one process answers both transports:
+`adb reverse` forwards to 127.0.0.1, the tether arrives on this machine's own
+address. `loader/tools/content-server.py` takes `CONTENT_DATA`, `CONTENT_PORT`,
+`CONTENT_BIND` and `CONTENT_LOG` from the environment.
 
 ### The shape the loader uses
 
 `HttpRangeLink` keeps up to four connections and, on each, the window it last
 fetched. A read inside that window is a memcpy. A read past its end doubles the
 window, from 1 MiB up to 8 MiB, because a window is worth its size only while the
-reads keep moving forward in the same file; a jump starts at 1 MiB again. A read
-larger than 8 MiB is asked for exactly and not cached.
+reads keep moving forward in the same file; a jump back starts at 1 MiB again. A
+read larger than 8 MiB is asked for exactly and not cached. Each window is
+fetched one read longer than its own size, so a read that starts inside the
+window and ends past its edge is still served from it — a separate small request
+for those bytes would cost the relay's delayed ACK, which is more than the extra
+bytes are worth.
 
 `GDK_CONTENT_LEGACY=1` puts the one-connection-per-read path back, so the two can
 be measured against each other in one build.
+
+Measured on the device, 20,000 reads of 17,408 bytes forward through `data.rpf`,
+from the loader's own accounting:
+
+| | Rate | Mean read | Requests | Bytes fetched |
+|---|---|---|---|---|
+| one connection per read | 5.25 MB/s | 3,317 µs | 20,000 | 348 MB |
+| kept-alive link, read-ahead | 195 MB/s | 89 µs | 7 | 41 MB |
+| kept-alive link, read-ahead, 20,000 reads | 186 MB/s | 93 µs | 44 | 352 MB |
+| the same over USB tethering | 235 MB/s | 74 µs | 44 | 352 MB |
 
 ### Measuring it
 
