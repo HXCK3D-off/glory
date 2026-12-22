@@ -58,6 +58,22 @@ them in memory (`crates/victory-gpu/src/vulkan/frame.rs`, `description_fixtures`
 so a public checkout carries no binary test data and the policy needs no
 exception for one. Their addresses are ours, not a run's.
 
+## The loader, 2026-12-22
+
+`loader/` is the `Probe/` target of the FEX fork this port runs x86-64 guest code
+on: `loader.cpp`, `bridge.cpp`, `main.cpp`, `CMakeLists.txt` and two measurement
+tools. It is C++ we wrote. It is in the tree because it lived only in a scratch
+worktree, untracked, with a dozen `loader.cpp.before-*` copies beside it, and
+that is why work on it kept being lost.
+
+`loader/loader.cpp` is 1.6 MiB, over the 640 KiB source limit, and is a **size
+exemption**: one translation unit on purpose — the PE mapping, the import stubs,
+the HLE arms, the content path and the frame handoff are one dispatch table and
+one document. The exemption forgives the length and nothing else.
+
+`cpp`, `c` and `h` joined the allowed types with it. They are source, not data,
+and they pass the same detectors as everything else.
+
 ## Where data lives
 
 Outside the repository, configured in `victory.toml`: `game_dir` (the
@@ -74,10 +90,11 @@ user's dump), `test_titles`, and `cache_dir` for everything derived
    with a reason in `xtask/src/policy.rs`.
 
    The allowed types are source, not data: Rust, TOML, Markdown, text, YAML,
-   JSON, HLSL, the Android project's Gradle/Java/XML, the scripts, and **SVG**
-   (`svg`, added 2026-12-15 with the app icon). SVG is on the list because it is
-   text, it passes every other check, and it is the only way to keep our own
-   artwork in the tree as a vector rather than a bitmap — the app icon
+   JSON, HLSL, the Android project's Gradle/Java/XML, the scripts, **SVG**
+   (`svg`, added 2026-12-15 with the app icon) and the loader's **C++ and C**
+   (`cpp`, `c`, `h`, added 2026-12-22 with `loader/`). SVG is on the list because
+   it is text, it passes every other check, and it is the only way to keep our
+   own artwork in the tree as a vector rather than a bitmap — the app icon
    (`docs/glory-icon.svg`) and the README's copy of it.
 3. At runtime, everything that writes derived data calls
    `victory_core::ensure_outside_repo`.
@@ -100,6 +117,14 @@ user's dump), `test_titles`, and `cache_dir` for everything derived
 Neither size exemption forgives anything else: the hex/base64 run, the literal-run check, the
 magic-signature check and the NUL check still run on both files, because a file exempted for
 its length is still a file that must hold no game data.
+
+## The third size exception, 2026-12-22
+
+- **`loader/loader.cpp`** is 1.6 MiB and stays there. It is C++ this crew wrote, it
+  holds no game data, and it is one translation unit on purpose: the PE mapping, the
+  import stubs, the HLE arms, the content path and the frame handoff are one dispatch
+  table read as one document. The same exemption rule applies — the length is forgiven
+  and every other check still runs.
 
 ## If something slips through
 

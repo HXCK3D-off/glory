@@ -29,6 +29,10 @@ const ALLOWED_EXTENSIONS: &[&str] = &[
     // The launcher is ordinary Java source, and the NDK build takes a CMake
     // toolchain file; both are text we wrote.
     "java", "cmake",
+    // The loader is C++ we wrote, and its two measurement tools are C: the
+    // `Probe/` target of the FEX fork, in the tree since 2026-12-22 so a change
+    // to it is a diff rather than an untracked file in a scratch worktree.
+    "cpp", "c", "h",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
@@ -77,6 +81,10 @@ const SIZE_EXCEPTIONS: &[(&str, &str)] = &[
     (
         "crates/victory-gpu/src/vulkan/frame.rs",
         "the Vulkan host's frame source: Rust we wrote, no game data -- the 688-byte captured state stream this check found was removed on 2026-12-15 and its test now builds its own. THIS ENTRY IS TEMPORARY: the file is 862 KiB, and the split into submodules (frame loop and present, descriptors, the draw path, the censuses, the lowering hooks) is the next commit, which removes this entry (owner's decision, 2026-12-15; docs/asset-policy.md)",
+    ),
+    (
+        "loader/loader.cpp",
+        "the loader: C++ we wrote, one translation unit on purpose (PE mapping, the import stubs, the HLE arms, the content path, the frame handoff), 1.6 MiB and no game data. It is not to be split: the arms are one dispatch table and the file is read as one document. It was untracked in a scratch worktree until 2026-12-22, which is why work on it kept being lost (owner's decision, 2026-12-22; docs/asset-policy.md)",
     ),
 ];
 
