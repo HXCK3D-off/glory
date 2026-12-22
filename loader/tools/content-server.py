@@ -37,6 +37,22 @@ DATA = os.environ.get("CONTENT_DATA", r"C:/Downloads/GTA6.XboxPersonalDump")
 HOST_PORT = int(os.environ.get("CONTENT_PORT", "7137"))
 BIND = os.environ.get("CONTENT_BIND", "0.0.0.0")
 
+# The folder a request may read from, resolved once. Binding 0.0.0.0 is what
+# lets one process answer both transports, which also means anything that can
+# reach the port can ask for a path -- so the path is resolved and checked
+# against this root before a byte of it is sent. Without that, `GET
+# /../../../Users/<user>/secret.txt` is a file this process can read and would
+# stream.
+ROOT = os.path.realpath(DATA)
+
+
+def resolve(path):
+    """The file a request names, or None when it is outside the served folder."""
+    full = os.path.realpath(os.path.join(ROOT, path.replace("/", os.sep)))
+    if full != ROOT and not full.startswith(ROOT + os.sep):
+        return None
+    return full
+
 # What the title's loading phase actually costs, in the terms that decide whether
 # it can finish: bytes moved and the rate they move at. One line per request into
 # a file, plus a running total every ten seconds, so a phase that is going to
@@ -82,7 +98,11 @@ def serve(connection, head):
             end = int(last) if last else -1
         elif low.startswith(b"connection:") and b"close" in low:
             keep = False
-    full = os.path.join(DATA, path.replace("/", os.sep))
+    full = resolve(path)
+    if full is None:
+        print(f"403 {path}", flush=True)
+        connection.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+        return keep
     if not os.path.isfile(full):
         print(f"404 {path}", flush=True)
         connection.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")

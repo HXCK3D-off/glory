@@ -91,7 +91,7 @@ if ($Transport -ne 'reverse') {
             Write-Warning "USB tethering is up at $address but ${address}:${Port} does not answer; falling back to adb reverse."
         }
     } elseif ($Transport -eq 'tether') {
-        throw 'USB tethering is not up: enable it with `adb shell svc usb setFunctions rndis` or the USB tethering toggle.'
+        throw 'USB tethering is not up: enable it with `adb shell svc usb setFunctions tethering` or the USB tethering toggle.'
     }
 }
 
@@ -100,6 +100,24 @@ if (-not $chosen) {
     $chosen = "adb reverse 127.0.0.1:$Port"
     $lines = @("source:stream", "files:$Port")
 }
+
+# `loader.args` holds more than the transport: the launcher writes a
+# `content:<directory>` line for the phone's own copy, and a person may have put
+# other switches there. Only the two lines this script owns are replaced; the
+# rest is kept, so running it cannot quietly remove the local copy that
+# `source:fallback` depends on.
+$existing = & $adb shell "run-as $Package cat files/victory/loader.args 2>/dev/null"
+$kept = @()
+foreach ($line in @($existing)) {
+    if ($null -eq $line) { continue }
+    foreach ($piece in ($line -split "`r?`n")) {
+        $trimmed = $piece.Trim()
+        if ($trimmed -eq '') { continue }
+        if ($trimmed -match '^(source|files):') { continue }
+        $kept += $trimmed
+    }
+}
+$lines = $kept + $lines
 
 if ($Show) {
     Write-Output "transport: $chosen"

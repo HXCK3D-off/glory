@@ -86,7 +86,9 @@ title, one argument per line, and passes each line through unchanged:
 | `content:<directory>` | — | the phone's own copy of the dump |
 | `files:[host:]port` | — | the server, e.g. `files:7137` or `files:192.168.1.20:7137` |
 
-A `source:` line is honoured as written. Only a run that names a directory or a
+A `source:` line is honoured as written, with one exception: a `stream` or
+`fallback` line with no `files:` line has no remote to reach, so it falls back to
+`local` rather than failing every read. Only a run that names a directory or a
 port and no source at all gets a mode inferred, because "local only" is the one
 setting whose whole promise is that no socket is opened.
 `CapySetContentSource(mode, directory, host, port)` is the same setting through
@@ -171,15 +173,19 @@ bytes are worth.
 `GDK_CONTENT_LEGACY=1` puts the one-connection-per-read path back, so the two can
 be measured against each other in one build.
 
-Measured on the device, 20,000 reads of 17,408 bytes forward through `data.rpf`,
-from the loader's own accounting:
+Measured on the device, reads of 17,408 bytes forward through `data.rpf`, from
+the loader's own accounting:
 
-| | Rate | Mean read | Requests | Bytes fetched |
+| Run | Rate | Mean read | Requests | Bytes fetched |
 |---|---|---|---|---|
-| one connection per read | 5.25 MB/s | 3,317 µs | 20,000 | 348 MB |
-| kept-alive link, read-ahead | 195 MB/s | 89 µs | 7 | 41 MB |
-| kept-alive link, read-ahead, 20,000 reads | 186 MB/s | 93 µs | 44 | 352 MB |
-| the same over USB tethering | 235 MB/s | 74 µs | 44 | 352 MB |
+| 2,000 reads, one connection per read | 5.25 MB/s | 3,317 µs | 2,000 | 34.8 MB |
+| 2,000 reads, kept-alive link, read-ahead | 195 MB/s | 89 µs | 7 | 41 MB |
+| 20,000 reads, kept-alive link, read-ahead, `adb reverse` | 186 MB/s | 93 µs | 44 | 352 MB |
+| 20,000 reads, the same over USB tethering | 235 MB/s | 74 µs | 44 | 352 MB |
+
+The 2,000-read rows fetch more than they serve because the window grows past the
+end of the run; the 20,000-read rows are the ones to compare, and they fetch 1%
+more than they serve.
 
 ### Measuring it
 
