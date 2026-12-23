@@ -8210,6 +8210,11 @@ static bool GPublishSwitch {};
 static bool GSubmitSwitch {};
 static bool GWakeSwitch {};
 static bool GRingSwitch {};
+// Whether the front end is reached at all: VODKA names `render_phases_create` at 0x1D87EF0 and
+// render phase 31 as "front end". A count of zero there is "never reached", which is a different
+// answer from "reached and drew nothing". The watchdog prints it on change, so the count does not
+// depend on a park dump being written.
+static std::atomic<uint64_t> GRenderPhases {0};
 
 bool MapImage(const Pe& pe) {
   const size_t size = pe.SizeOfImage;
@@ -34758,6 +34763,16 @@ void* Watchdog(void*) {
   for (;;) {
     usleep(500 * 1000);
     PrintFutexProbe();
+    if (GSubmitSwitch) {
+      static uint64_t render_said = ~0ull;
+      const uint64_t render_now = GRenderPhases.load(std::memory_order_relaxed);
+      if (render_now != render_said) {
+        render_said = render_now;
+        printf("loader: render phases 0x1d87ef0 entered %llu\n",
+               static_cast<unsigned long long>(render_now));
+        fflush(stdout);
+      }
+    }
     const int64_t now = NowMilliseconds();
     if (now - GLastCall < StalledMilliseconds || !GThread) {
       continue;
@@ -35915,10 +35930,6 @@ static std::atomic<uint64_t> GSubmitEntry {0};
 static std::atomic<uint64_t> GSubmitPreCall {0};
 static std::atomic<uint64_t> GDrainEntry {0};
 static std::atomic<uint64_t> GDrainFast {0};
-// Whether the front end is reached at all: VODKA names `render_phases_create` at 0x1D87EF0 and
-// render phase 31 as "front end". A count of zero there is "never reached", which is a different
-// answer from "reached and drew nothing".
-static std::atomic<uint64_t> GRenderPhases {0};
 static std::atomic<uint64_t> GSubmitSkip {0};
 static uint64_t GSubmitFirst {};
 static uint64_t GSubmitLast {};
