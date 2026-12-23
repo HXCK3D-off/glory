@@ -3375,6 +3375,36 @@ fn dump_stages(key: u64, description: &[u8], read: Reader<'_>, stages: [(&str, u
                                              "GDK_DUMP_STAGE could not write a program window"),
             }
         }
+        // The four (pointer, length) pairs past the vertex and pixel slots: a state read as
+        // Shape::Description whose vertex and pixel fields hold signatures carries its real
+        // programs here, and the dump is what says which pair is which.
+        for index in 0..4usize {
+            let at = u64::from_le_bytes(
+                description[0x28 + index * 16..0x30 + index * 16]
+                    .try_into()
+                    .expect("eight bytes"),
+            );
+            let len = u64::from_le_bytes(
+                description[0x30 + index * 16..0x38 + index * 16]
+                    .try_into()
+                    .expect("eight bytes"),
+            );
+            if at == 0 || len == 0 {
+                continue;
+            }
+            let declared = (len as usize).min(64 << 10);
+            let mut body = vec![0u8; declared];
+            if read(at, &mut body) {
+                let path = dir.join(format!("state-0x{key:x}-extra{index}.bin"));
+                match std::fs::write(&path, &body) {
+                    Ok(()) => tracing::info!(index, at = format_args!("0x{at:x}"), len, path = %path.display(),
+                                             head = %body.iter().take(16).map(|byte| format!("{byte:02x}")).collect::<String>(),
+                                             "GDK_DUMP_STAGE wrote an extra program pair"),
+                    Err(error) => tracing::warn!(error = %error, index, path = %path.display(),
+                                                 "GDK_DUMP_STAGE could not write an extra program pair"),
+                }
+            }
+        }
         // The same window starting 64 bytes before the pointer: a magic a few bytes either
         // side of it says the pointer is off by a small offset or one indirection shallow.
         if at >= 64 {
