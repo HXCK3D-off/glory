@@ -50,9 +50,10 @@ pub struct ConnectivityHint {
     pub roaming: bool,
 }
 
-/// Initialized, no connectivity (level 1), cost unknown (0).
+/// Initialized, local access (level 2), cost unknown (0): the stack is up, the local
+/// network is reachable, the internet is not.
 const OFFLINE: ConnectivityHint = ConnectivityHint {
-    level: 1,
+    level: 2,
     cost: 0,
     interface_type: 0,
     initialized: true,
@@ -199,7 +200,7 @@ mod tests {
         let mut hint = OFFLINE;
         hint.initialized = false;
         assert_eq!(method::<Hint>(&OBJECT, 0x78)(this, &mut hint), S_OK);
-        assert!(hint.initialized && hint.level == 1);
+        assert!(hint.initialized && hint.level == 2);
         assert_eq!(size_of::<ConnectivityHint>(), 16);
 
         type Begin = extern "system" fn(This, *mut AsyncBlock) -> HRESULT;
