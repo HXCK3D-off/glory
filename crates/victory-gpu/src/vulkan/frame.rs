@@ -18744,7 +18744,12 @@ fn note_storage_contents(
             let ours = vertex_stood_in
                 || vs_standin()
                 || std::env::var("VICTORY_FORCE_STANDIN_VERTEX").ok().as_deref() == Some("1");
+            // `VICTORY_VS_AUTO=off`: a control. The descriptor-source stages (the title's own
+            // vertex stage that reads its positions through the texel buffer) run untransformed.
+            let auto_off = std::env::var("VICTORY_VS_AUTO").ok().as_deref() == Some("off")
+                && source == super::screen::PositionSource::Descriptor;
             if ours
+                || auto_off
                 || matches!(
                     source,
                     super::screen::PositionSource::Constant | super::screen::PositionSource::Unknown
