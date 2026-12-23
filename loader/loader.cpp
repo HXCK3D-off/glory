@@ -28367,6 +28367,18 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
         printf("      hle: xuser register -> token 1, no change event is ever delivered\n");
         fflush(stdout);
         *result = 0;
+        // GDK_XUSER_EVENT=1: fire the registered change callback once with event 0 (signed in),
+        // to measure whether the title's account path waits for it. The reference never fires it
+        // (`xuser.rs`: "these callbacks are never called") and its title still signs in.
+        static const bool fire_event = getenv("GDK_XUSER_EVENT") != nullptr;
+        if (fire_event && a3 != 0) {
+          printf("      hle: xuser change event -> callback 0x%llx context 0x%llx (GDK_XUSER_EVENT)\n",
+                 static_cast<unsigned long long>(a3), static_cast<unsigned long long>(a2));
+          fflush(stdout);
+          CallGuest(a3, a2, 0, 0, 0);
+          printf("      hle: xuser change event returned\n");
+          fflush(stdout);
+        }
         return true;
       }
       // Slot 9 of the storage provider is NOT the path call: the title calls it with one
