@@ -27618,14 +27618,13 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
       // number is only a name together with its class, so an arm fires only when the
       // object's class is the one that provider was asked for -- not when the slot
       // happens to match. These ids are the ones the title passes to QueryApiImpl,
-      // read from the gate's own log; the two providers the title never calls have no
-      // id here, and their arms fire only for a class that is none of the known ones.
+      // read from the gate's own log. The two providers the title never calls have no
+      // id here, so their arms fire only for the loader's own unclassed object and
+      // every classed object falls through to the gate below.
       constexpr const char* XUserClass = "01acd177-91f9-4763-a38e-ccbb55ce32e0";
       constexpr const char* XStorageClass = "3e241977-6237-41e9-8559-102c2d9983f1";
       constexpr const char* XDisplayClass = "03f0fe74-fdd9-4e5c-b630-f9339c47acc5";
       constexpr const char* XDisplayClassAlt = "f4faf4d4-2d04-4fce-b3e0-474a713a3e84";
-      const bool known_provider = owner == XUserClass || owner == XStorageClass ||
-                                  owner == XDisplayClass || owner == XDisplayClassAlt;
       const uint64_t a1 = Arg(State, 1);
       const uint64_t a2 = Arg(State, 2);
       const uint64_t a3 = Arg(State, 3);
@@ -27641,7 +27640,7 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
         *result = 0;
         return true;
       }
-      if (slot == 39 && !known_provider) {
+      if (slot == 39 && owner.empty()) {
         // xpackage enumerate: titles enumerate content packages (kind 1); there are none.
         printf("      hle: xpackage enumerate kind=%llu -> S_OK, none installed\n",
                static_cast<unsigned long long>(a1));
@@ -27670,7 +27669,7 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
         *result = buffer != 0 && size > len ? 0 : 0x80004005u;
         return true;
       }
-      if (slot == 15 && !known_provider) {
+      if (slot == 15 && owner.empty()) {
         // speech create: a synthesizer object. Nothing is spoken offline, so the object answers
         // nothing and every call on it succeeds.
         const uint64_t object = HleObjectNew("XSpeechSynthesizer", 32);
