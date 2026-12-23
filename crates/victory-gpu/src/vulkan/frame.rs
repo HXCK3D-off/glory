@@ -3375,6 +3375,21 @@ fn dump_stages(key: u64, description: &[u8], read: Reader<'_>, stages: [(&str, u
                                              "GDK_DUMP_STAGE could not write a program window"),
             }
         }
+        // The same window starting 64 bytes before the pointer: a magic a few bytes either
+        // side of it says the pointer is off by a small offset or one indirection shallow.
+        if at >= 64 {
+            let mut before = [0u8; 512];
+            if read(at - 64, &mut before) {
+                let path = dir.join(format!("state-0x{key:x}-{stage}-before.bin"));
+                match std::fs::write(&path, before) {
+                    Ok(()) => tracing::info!(stage, at = format_args!("0x{:x}", at - 64), path = %path.display(),
+                                             bytes = before.len(), len,
+                                             "GDK_DUMP_STAGE wrote a 512-byte window 64 bytes before the program"),
+                    Err(error) => tracing::warn!(error = %error, stage, path = %path.display(),
+                                                 "GDK_DUMP_STAGE could not write the before window"),
+                }
+            }
+        }
     }
 }
 
@@ -13308,6 +13323,22 @@ fn note_storage_contents(
             // `VICTORY_SKIP_DRAW=<index>`: a labelled control. The draw at that index in each frame is not issued, so a
             // frame that paints with it skipped says the frame was painted and then wiped by that draw.
             let this_draw = DRAWS_THIS_FRAME.fetch_add(1, Ordering::Relaxed);
+            // `VICTORY_SKIP_STANDIN=1`: a diagnostic, not a fix. A draw whose pipeline is a
+            // stand-in (the state's own program could not be translated, so the host draws a
+            // flat-colour fullscreen triangle) is not issued, so the frame shows what is
+            // underneath it.
+            if made.stand_in && std::env::var("VICTORY_SKIP_STANDIN").ok().as_deref() == Some("1") {
+                static SKIPPED_STANDIN: AtomicU64 = AtomicU64::new(0);
+                if SKIPPED_STANDIN.fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        index = this_draw,
+                        target = format_args!("0x{resource:x}"),
+                        "standin-skip: this stand-in draw was not issued, by switch"
+                    );
+                }
+                continue;
+            }
             if std::env::var("VICTORY_SKIP_DRAW")
                 .ok()
                 .and_then(|text| text.parse::<u64>().ok())
