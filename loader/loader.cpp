@@ -30700,6 +30700,7 @@ static const TrapExpect kTrapExpect[] = {
     {0x21B8B20, 6, {0x56, 0x57, 0x48, 0x83, 0xec, 0x28}},
     {0x21C7200, 6, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55}},
     {0x2670F60, 5, {0x56, 0x48, 0x83, 0xec, 0x20}},
+    {0x144B50, 6, {0x56, 0x57, 0x48, 0x83, 0xec, 0x28}},
     {0x63CD0, 6, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55}},
     {0x4E7F340, 6, {0x56, 0x57, 0x48, 0x83, 0xec, 0x28}},
     {0x21CD240, 6, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55}},
@@ -30777,7 +30778,7 @@ static const BuilderTrap kBuilderTraps[] = {
     {0x21C7200, 6, "0x21C7200"}, {0x21CD240, 6, "0x21CD240"},
     {0x21DF740, 6, "0x21DF740"}, {0x29EB630, 6, "0x29EB630"},
     {0x3F2D330, 6, "0x3F2D330"}, {0x3F58A20, 6, "0x3F58A20"},
-    {0x2670F60, 5, "0x2670F60"}, {0x63CD0, 6, "0x63CD0"},
+    {0x2670F60, 5, "0x2670F60"}, {0x144B50, 6, "0x144B50"}, {0x63CD0, 6, "0x63CD0"},
     {0x4E7F340, 6, "0x4E7F340"},
     {0x5CC9000, 7, "0x5CC9000"},
 };
@@ -33034,13 +33035,15 @@ static void DumpOtherContainers(FILE* out, uint64_t primary) {
     const unsigned n = r32(other + 0x90) & 0xFFFFu;
     fprintf(out,
             "loader: other container #%zu 0x%llx (completion ret 0x%llx) vt 0x%llx "
-            "+0x0c %u table 0x%llx entries 0x%llx n %u gate+0x70 %u mask+0x5e 0x%x\n",
+            "+0x0c %u table 0x%llx entries 0x%llx n %u gate+0x70 %u mask+0x5e 0x%x "
+            "+0xb8 0x%llx +0xc0 %u +0xd4 %u +0xd5 %u\n",
             k, static_cast<unsigned long long>(other),
             static_cast<unsigned long long>(slot[1 + k * 2]),
             static_cast<unsigned long long>(r64(other)), r32(other + 0x0C),
             static_cast<unsigned long long>(r64(other + 0x40)),
             static_cast<unsigned long long>(entries), n, r32(other + 0x70) & 0xFFu,
-            r32(other + 0x5E) & 0xFFFFu);
+            r32(other + 0x5E) & 0xFFFFu, static_cast<unsigned long long>(r64(other + 0xB8)),
+            r8(other + 0xC0), r8(other + 0xD4), r8(other + 0xD5));
     unsigned hits = 0;
     unsigned first = 0xFFFFFFFFu;
     unsigned nonzero = 0;
@@ -33221,6 +33224,40 @@ void PrintFutexProbe() {
                 guarded32(0x1C), guarded32(0x48), guarded32(0xB0),
                 static_cast<unsigned long long>(rd64at(cbase + 0xB8)),
                 static_cast<unsigned long long>(entries), entry_count);
+        // The manager frame driver 0x144B50 is the only thing that rebuilds the submitted
+        // array after creation (0x143120 + 0x143BB0 + [vt+0x30] per item with +0xD5 == 1).
+        // It has three entry points: the module entry 0x2670F40 (registry #207), the wrapper
+        // 0x183E310 (never reached: its only caller 0x3F2D330 is a builder trap that never
+        // fired), and the tail jump at 0x142F74 inside 0x142F00, gated on byte[container+0xC0].
+        // These are the two bytes that decide whether the driver runs and whether the item
+        // passes its filter, plus the manager's item list.
+        const uint64_t manager = rd64at(cbase + 0xB8);
+        const uint64_t item_arr = manager != 0 ? rd64at(manager + 0x1AC8) : 0;
+        const unsigned managed = manager != 0 ? (rdb_at(manager + 0x1AC4) |
+                                                 (rdb_at(manager + 0x1AC5) << 8) |
+                                                 (rdb_at(manager + 0x1AC6) << 16) |
+                                                 (rdb_at(manager + 0x1AC7) << 24))
+                                              : 0u;
+        fprintf(park_file,
+                "loader: driver flags container 0x%llx +0xb8 manager 0x%llx +0xc0 %u +0xc1 %u "
+                "+0xd4 %u +0xd5 %u | manager items+0x1ac4 %u arr+0x1ac8 0x%llx\n",
+                static_cast<unsigned long long>(cbase),
+                static_cast<unsigned long long>(manager), rdb_at(cbase + 0xC0),
+                rdb_at(cbase + 0xC1), rdb_at(cbase + 0xD4), rdb_at(cbase + 0xD5), managed,
+                static_cast<unsigned long long>(item_arr));
+        for (unsigned i = 0; i < managed && i < 16 && item_arr != 0; ++i) {
+          const uint64_t it = rd64at(item_arr + i * 8);
+          if (it == 0) continue;
+          fprintf(park_file,
+                  "loader:   item %u 0x%llx vt 0x%llx +0xc0 %u +0xd4 %u +0xd5 %u +0x3c %u "
+                  "+0x88 0x%llx +0x90 %u\n",
+                  i, static_cast<unsigned long long>(it),
+                  static_cast<unsigned long long>(rd64at(it)), rdb_at(it + 0xC0),
+                  rdb_at(it + 0xD4), rdb_at(it + 0xD5),
+                  static_cast<unsigned>(rd64at(it + 0x3C) & 0xFFFFFFFFu),
+                  static_cast<unsigned long long>(rd64at(it + 0x88)),
+                  static_cast<unsigned>(rd64at(it + 0x90) & 0xFFFFu));
+        }
         bool holds_slot = false;
         unsigned table_shown = 0;
         for (unsigned i = 0; i < 16 && table != 0; ++i) {
