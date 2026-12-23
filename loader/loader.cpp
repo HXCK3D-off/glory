@@ -30721,6 +30721,9 @@ static const TrapExpect kTrapExpect[] = {
     {0x4E53760, 7, {0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56}},
     {0x4E53880, 6, {0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20}},
     {0x1903010, 6, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55}},
+    {0x4E53EF0, 8, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54}},
+    {0x3F470, 7, {0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20}},
+    {0x3F890, 8, {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53}},
     {0x4E53610, 9, {0x41, 0x80, 0xbc, 0x24, 0xf4, 0x00, 0x00, 0x00, 0x00}},
     {0x4E53641, 10, {0xc7, 0x86, 0x7c, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
     {0x4E546D0, 6, {0x41, 0x57, 0x41, 0x56, 0x41, 0x54}},
@@ -30930,6 +30933,9 @@ static const EntryTrap kEntryTraps[] = {
     {0x4E53760, 7, "waiter notify 0x4E53760", 5},
     {0x4E53880, 6, "waiter dec 0x4E53880", 5},
     {0x1903010, 6, "bucket append 0x1903010", 5},
+    {0x4E53EF0, 8, "dispatcher 0x4E53EF0", 5},
+    {0x3F470, 7, "mgr mark 0x3F470", 5},
+    {0x3F890, 8, "mgr unmark 0x3F890", 5},
 };
 static uint64_t GEntryTrapBase {};
 
@@ -33258,6 +33264,90 @@ void PrintFutexProbe() {
                 static_cast<unsigned long long>(manager), rdb_at(cbase + 0xC0),
                 rdb_at(cbase + 0xC1), rdb_at(cbase + 0xD4), rdb_at(cbase + 0xD5), managed,
                 static_cast<unsigned long long>(item_arr));
+        // Section 25: the manager's ready/pending bitsets at park. 0x4E53EF0 dispatches
+        // only slots whose ready bit ([manager+0x1870]) is set and whose pending bit
+        // ([manager+0x11f0], or the merged copy at +0x1410) is clear. The in-flight list
+        // [manager+0x1868] holds the slots that were dispatched and not yet completed;
+        // 0x3F470 ORs each in-flight entry's dependency block ([manager+0x1aa0]+slot*0x220)
+        // into the accumulator at [manager+0x1630], which the dispatcher ORs into pending.
+        if (manager != 0) {
+          const auto bit_at = [&](uint64_t base, unsigned slot) -> unsigned {
+            const uint64_t w = rd64at(base + (slot >> 6) * 8);
+            return static_cast<unsigned>((w >> (slot & 63)) & 1ull);
+          };
+          const unsigned rdy_cnt = rdw_at(manager + 0x1A94);
+          const unsigned rdy_min = rdw_at(manager + 0x1A90);
+          const unsigned rdy_max = rdw_at(manager + 0x1A92);
+          const unsigned inflight_n =
+              static_cast<unsigned>(rd64at(manager + 0x1864) & 0xFFFFFFFFu);
+          const uint64_t inflight_arr = rd64at(manager + 0x1868);
+          const uint64_t blocks = rd64at(manager + 0x1AA0);
+          const uint64_t slotmap = rd64at(manager + 0x1AB0);
+          fprintf(park_file,
+                  "loader: mgr state 0x%llx ready count %u min %u max %u | 1850 %u 1851 %u | "
+                  "inflight n %u arr 0x%llx | blocks 0x%llx slotmap 0x%llx slot167 0x%llx\n",
+                  static_cast<unsigned long long>(manager), rdy_cnt, rdy_min, rdy_max,
+                  rdb_at(manager + 0x1850), rdb_at(manager + 0x1851), inflight_n,
+                  static_cast<unsigned long long>(inflight_arr),
+                  static_cast<unsigned long long>(blocks),
+                  static_cast<unsigned long long>(slotmap),
+                  static_cast<unsigned long long>(slotmap != 0 ? rd64at(slotmap + 167 * 8) : 0));
+          for (unsigned i = 0; i < inflight_n && i < 16 && inflight_arr != 0; ++i) {
+            fprintf(park_file, "loader:   inflight[%u] slot %u\n", i,
+                    rdw_at(inflight_arr + i * 2) & 0xffffu);
+          }
+          unsigned probe[17];
+          unsigned np = 0;
+          probe[np++] = 167;
+          for (unsigned i = 0; i < inflight_n && i < 16 && inflight_arr != 0; ++i) {
+            const unsigned s = rdw_at(inflight_arr + i * 2) & 0xffffu;
+            if (s < 1024) probe[np++] = s;
+          }
+          for (unsigned i = 0; i < np; ++i) {
+            const unsigned s = probe[i];
+            fprintf(park_file,
+                    "loader:   slot %u ready %u pend11f0 %u pend1410 %u acc1630 %u | L0 %u L1 %u "
+                    "L2 %u L3 %u L4 %u L5 %u L6 %u | blk167 %u\n",
+                    s, bit_at(manager + 0x1870, s), bit_at(manager + 0x11F0, s),
+                    bit_at(manager + 0x1410, s), bit_at(manager + 0x1630, s),
+                    bit_at(manager + 0x310, s), bit_at(manager + 0x530, s),
+                    bit_at(manager + 0x750, s), bit_at(manager + 0x970, s),
+                    bit_at(manager + 0xb90, s), bit_at(manager + 0xdb0, s),
+                    bit_at(manager + 0xfd0, s),
+                    blocks != 0 ? bit_at(blocks + static_cast<uint64_t>(s) * 0x220, 167)
+                                : 0xffffffffu);
+          }
+          if (blocks != 0) {
+            const uint64_t b167 = blocks + static_cast<uint64_t>(167) * 0x220;
+            fprintf(park_file, "loader:   blk167 q0 %llx q1 %llx q2 %llx q3 %llx\n",
+                    static_cast<unsigned long long>(rd64at(b167)),
+                    static_cast<unsigned long long>(rd64at(b167 + 8)),
+                    static_cast<unsigned long long>(rd64at(b167 + 16)),
+                    static_cast<unsigned long long>(rd64at(b167 + 24)));
+          }
+          const uint64_t reg_arr = rd64at(cbase + 0x40);
+          const unsigned reg_n = guarded32(0x3C);
+          if (reg_arr != 0 && reg_n > 167) {
+            const uint64_t e167 = rd64at(reg_arr + 167 * 8);
+            if (e167 != 0) {
+              const uint64_t wl = rd64at(e167 + 0x90);
+              const unsigned wn = rdw_at(e167 + 0x98) & 0xffffu;
+              fprintf(park_file, "loader:   #167 waiters n %u arr 0x%llx\n", wn,
+                      static_cast<unsigned long long>(wl));
+              for (unsigned i = 0; i < wn && i < 8 && wl != 0; ++i) {
+                const uint64_t w = rd64at(wl + i * 8);
+                fprintf(park_file,
+                        "loader:     waiter[%u] 0x%llx idx %u f0 %u cb %u cc %u c9 %u f8 %u\n", i,
+                        static_cast<unsigned long long>(w),
+                        w != 0 ? static_cast<unsigned>(rd64at(w + 0x88) & 0xffffffffu)
+                               : 0xffffffffu,
+                        w != 0 ? rdb_at(w + 0xF0) : 0xffu, w != 0 ? rdb_at(w + 0xCB) : 0xffu,
+                        w != 0 ? rdb_at(w + 0xCC) : 0xffu, w != 0 ? rdb_at(w + 0xC9) : 0xffu,
+                        w != 0 ? rdb_at(w + 0xF8) : 0xffu);
+              }
+            }
+          }
+        }
         for (unsigned i = 0; i < managed && i < 16 && item_arr != 0; ++i) {
           const uint64_t it = rd64at(item_arr + i * 8);
           if (it == 0) continue;
