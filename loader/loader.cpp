@@ -30699,6 +30699,9 @@ static const TrapExpect kTrapExpect[] = {
     {0x21B8A5D, 7, {0x48, 0x8b, 0x0d, 0x34, 0xbe, 0x68, 0x07}},
     {0x21B8B20, 6, {0x56, 0x57, 0x48, 0x83, 0xec, 0x28}},
     {0x21C7200, 6, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55}},
+    {0x2670F60, 5, {0x56, 0x48, 0x83, 0xec, 0x20}},
+    {0x63CD0, 6, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55}},
+    {0x4E7F340, 6, {0x56, 0x57, 0x48, 0x83, 0xec, 0x28}},
     {0x21CD240, 6, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55}},
     {0x21DF740, 6, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55}},
     {0x256FA70, 6, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55}},
@@ -30774,6 +30777,8 @@ static const BuilderTrap kBuilderTraps[] = {
     {0x21C7200, 6, "0x21C7200"}, {0x21CD240, 6, "0x21CD240"},
     {0x21DF740, 6, "0x21DF740"}, {0x29EB630, 6, "0x29EB630"},
     {0x3F2D330, 6, "0x3F2D330"}, {0x3F58A20, 6, "0x3F58A20"},
+    {0x2670F60, 5, "0x2670F60"}, {0x63CD0, 6, "0x63CD0"},
+    {0x4E7F340, 6, "0x4E7F340"},
     {0x5CC9000, 7, "0x5CC9000"},
 };
 static uint64_t GBuilderTrapBase {};
@@ -33143,6 +33148,11 @@ void PrintFutexProbe() {
         unsigned f4_hist[5] = {0, 0, 0, 0, 0};
         unsigned f8_nonzero = 0;
         unsigned f5f6_nonzero = 0;
+        unsigned modinit_hits = 0;
+        unsigned modinit_idx = 0xFFFFFFFFu;
+        unsigned modinit_f4 = 0xFFu;
+        unsigned modinit_f0 = 0xFFFFFFFFu;
+        unsigned w0_nonzero = 0;
         for (unsigned i = 0; i < entry_count && entries != 0; ++i) {
           const uint64_t el = rd64at(entries + i * 8);
           if (el == 0) {
@@ -33157,6 +33167,20 @@ void PrintFutexProbe() {
                          f6 = rdb_at(el + 0xF6), f8 = rdb_at(el + 0xF8), c8 = rdb_at(el + 0xC8);
           const uint64_t first68 = rd64at(el + 0x68), first80 = rd64at(el + 0x80);
           const unsigned first88 = rd64at(el + 0x88) & 0xFFFFFFFFu;
+          const uint64_t fn50 = rd64at(el + 0x50);
+          const unsigned hdc = static_cast<unsigned>(rd64at(el + 0xDC) & 0xFFFFFFFFu);
+          const uint64_t w0 = rd64at(el);
+          if (w0 != 0) {
+            ++w0_nonzero;
+          }
+          if (fn50 == GImageBase + 0x2670F20ull) {
+            ++modinit_hits;
+            if (modinit_idx == 0xFFFFFFFFu) {
+              modinit_idx = i;
+              modinit_f4 = f4;
+              modinit_f0 = static_cast<unsigned>(rd64at(el + 0xF0));
+            }
+          }
           if (f4 <= 3) {
             ++f4_hist[f4];
           } else {
@@ -33209,12 +33233,13 @@ void PrintFutexProbe() {
           fprintf(park_file,
                   "loader:   entry %u 0x%llx vt 0x%llx %s e0 %u e1 %u e2 %u e4 0x%x "
                   "e8 0x%llx f4 %u f5 %u f6 %u f8 %u f7 %u cb %u cc %u f0 %u c8 %u "
-                  "fn68 0x%llx mgr80 0x%llx idx88 %u %s\n",
+                  "fn68 0x%llx mgr80 0x%llx idx88 %u fn50 0x%llx hdc 0x%x %s\n",
                   i, static_cast<unsigned long long>(el),
                   static_cast<unsigned long long>(vt), vt_where, e0, e1, e2, e4,
                   static_cast<unsigned long long>(e8), f4, f5, f6, f8, f7, cb, cc, f0, c8,
                   static_cast<unsigned long long>(first68),
                   static_cast<unsigned long long>(first80), first88,
+                  static_cast<unsigned long long>(fn50), hdc,
                   pass ? "pass" : "drop");
         }
         fprintf(park_file,
@@ -33222,6 +33247,37 @@ void PrintFutexProbe() {
                 "f5/f6 non-zero %u\n",
                 f4_hist[0], f4_hist[1], f4_hist[2], f4_hist[3], f4_hist[4], f8_nonzero,
                 f5f6_nonzero);
+        fprintf(park_file,
+                "loader: module-init entry fn50==0x%llx hits %u first idx %u f4 %u f0 %u | "
+                "entries with +0x00 non-zero %u\n",
+                static_cast<unsigned long long>(GImageBase + 0x2670F20ull), modinit_hits,
+                modinit_idx, modinit_f4, modinit_f0, w0_nonzero);
+        {
+          const uint64_t initobj = rd64at(GImageBase + 0x9975388ull);
+          const unsigned initflag =
+              initobj != 0 && GuestReadable(initobj + 0x1B39, 1) ? rdb_at(initobj + 0x1B39)
+                                                                : 0xFFu;
+          const uint64_t bobj = rd64at(GImageBase + 0x99AAD40ull);
+          const uint64_t bvt = bobj != 0 ? rd64at(bobj) : 0;
+          const unsigned b3c =
+              bobj != 0 && GuestReadable(bobj + 0x3C, 4)
+                  ? *reinterpret_cast<const volatile uint32_t*>(bobj + 0x3C)
+                  : 0u;
+          const uint64_t b40 = bobj != 0 ? rd64at(bobj + 0x40) : 0;
+          const uint64_t b88 = bobj != 0 ? rd64at(bobj + 0x88) : 0;
+          const unsigned b90 =
+              bobj != 0 && GuestReadable(bobj + 0x90, 4)
+                  ? *reinterpret_cast<const volatile uint32_t*>(bobj + 0x90)
+                  : 0u;
+          fprintf(park_file,
+                  "loader: dispatcher global 0x9975388 obj 0x%llx flag+0x1b39 %u | "
+                  "classB global 0x99AAD40 obj 0x%llx vt 0x%llx count+0x3c %u arr+0x40 0x%llx "
+                  "list+0x88 0x%llx n+0x90 %u\n",
+                  static_cast<unsigned long long>(initobj), initflag,
+                  static_cast<unsigned long long>(bobj), static_cast<unsigned long long>(bvt),
+                  b3c, static_cast<unsigned long long>(b40),
+                  static_cast<unsigned long long>(b88), b90);
+        }
         const uint64_t key = rd64at(cbase + 0x618);
         const uint64_t release = key != 0 ? rd64at(key + 0x78) : 0;
         char rel_where[48] {};
