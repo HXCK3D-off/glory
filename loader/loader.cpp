@@ -14090,26 +14090,31 @@ bool OfferResetOn() {
 // and slot 8 at zero, so the pacing sat in a handler the title does not reach and `present-sleep`
 // printed nothing in any window. Called from both present shapes now, so the slot the title uses is
 // paced and the slot it does not is paced too.
+// The title's own frame interval in microseconds, from `d3d12.Device` slot 78: the title asks for
+// 33,333 us (30 fps) on this build. Zero until the title has asked for one.
+static std::atomic<uint64_t> GTitleFrameUs {0};
+
 void PacePresent(uint64_t count) {
-  // 60 Hz by default. A title presenting at 2 130 a second is never a state to reach by accident, and
-  // the canonical `loader.env` is deliberately left byte-identical so every earlier window stays
-  // comparable -- the behaviour change lands here, where it can be read in the diff.
-  // `GDK_PRESENT_HZ=0` is the deliberate unpaced control, and any other value names its own rate.
-  static const long hz = [] {
-    const char* value = getenv("GDK_PRESENT_HZ");
-    if (value == nullptr) {
-      return 60L;
+  // The title's own interval is the default: it asks for 33,333 us and VODKA blocks the flip to
+  // that interval, so pacing at 60 Hz ran the title's frame loop at twice the rate it asked for.
+  // `GDK_PRESENT_HZ` is the experiment override: unset means the title's interval (60 Hz only
+  // until it has asked for one), 0 is the unpaced control, any other value names its own rate.
+  static const char* const override_hz = getenv("GDK_PRESENT_HZ");
+  int64_t step = 0;
+  if (override_hz != nullptr) {
+    const long hz = strtol(override_hz, nullptr, 10);
+    if (hz <= 0) {
+      return;
     }
-    return strtol(value, nullptr, 10);
-  }();
-  if (hz <= 0) {
-    return;
+    step = 1000000000 / hz;
+  } else {
+    const uint64_t asked = GTitleFrameUs.load(std::memory_order_relaxed);
+    step = asked >= 1000 && asked <= 1000000 ? static_cast<int64_t>(asked) * 1000 : 1000000000 / 60;
   }
   static std::atomic<int64_t> next_ns {0};
   timespec now {};
   clock_gettime(CLOCK_MONOTONIC, &now);
   const int64_t at = static_cast<int64_t>(now.tv_sec) * 1000000000 + now.tv_nsec;
-  const int64_t step = 1000000000 / hz;
   int64_t target = next_ns.load();
   if (target < at) {
     target = at;
@@ -19107,16 +19112,21 @@ bool DispatchDirect3D(const Import& import, uint32_t slot, FEXCore::Core::CPUSta
       *result = list != 0 ? 0 : 0x8007000Eu;
       return true;
     }
-    case 78:
+    case 78: {
       // Called with (null, 33333, 3, ...) from the routine that works out the
       // frame period from the refresh rate: the length of a frame in
-      // microseconds. Nothing paces frames yet, so it is noted.
+      // microseconds. It is the title's own pacing request; `PacePresent` uses it.
+      const uint64_t interval_us = Arg(State, 2);
+      if (interval_us >= 1000 && interval_us <= 1000000) {
+        GTitleFrameUs.store(interval_us, std::memory_order_relaxed);
+      }
       printf("      hle: d3d12.Device frame interval %llu microseconds (0x%llx, %llu, 0x%llx)\n",
              static_cast<unsigned long long>(Arg(State, 2)), static_cast<unsigned long long>(Arg(State, 1)),
              static_cast<unsigned long long>(Arg(State, 3)), static_cast<unsigned long long>(Arg(State, 4) & 0xFFFFFFFF));
       fflush(stdout);
       *result = 0;
       return true;
+    }
     case 133: {
       // A resource placed at an address the title chose: the address, a
       // D3D12_RESOURCE_DESC, a state, a clear value, the interface, and the
@@ -23933,6 +23943,483 @@ void ReportServiceSlots() {
   fflush(stdout);
 }
 
+// --- The console audio decoder (xapu.dll) and DSP (chad.dll) ----------------
+// The title's audio engine opens one decoder connection and one DSP connection at start-up and then
+// queues commands on them from its own threads. Both connects write a real handle and a real output
+// struct, the result queries report what is queued, and a dequeue hands back a completed result in
+// submission order. Nothing blocks, and no call answers S_OK with its out-parameters untouched.
+struct AudioDecoderConnection {
+  uint64_t Memory = 0;
+  uint64_t Event = 0;
+  uint32_t Streams = 0;
+  uint32_t PerStream = 0;
+  uint32_t Options = 0;
+  uint32_t Commands = 0;
+  uint32_t Dequeued = 0;
+  std::deque<std::array<uint8_t, 80>> Results;
+};
+
+std::mutex& AudioChannelLock() {
+  static std::mutex lock;
+  return lock;
+}
+
+std::unordered_map<uint64_t, AudioDecoderConnection>& AudioDecoders() {
+  static std::unordered_map<uint64_t, AudioDecoderConnection> made;
+  return made;
+}
+
+struct AudioDspStream {
+  uint64_t Status = 0;
+  uint32_t Frames = 0;
+  uint32_t Channels = 0;
+  uint32_t Submitted = 0;
+};
+
+struct AudioDspConnection {
+  uint32_t MaxStreams = 0;
+  uint32_t Active = 0;
+  std::unordered_map<uint64_t, AudioDspStream> Streams;
+};
+
+std::unordered_map<uint64_t, AudioDspConnection>& AudioDsps() {
+  static std::unordered_map<uint64_t, AudioDspConnection> made;
+  return made;
+}
+
+bool DispatchAudioChannel(const Import& import, const std::string& name, FEXCore::Core::CPUState& State,
+                          uint64_t* result) {
+  const bool decoder = import.Module == "xapu.dll" || import.Module == "xapu";
+  const bool dsp = import.Module == "chad.dll" || import.Module == "chad";
+  if (!decoder && !dsp) {
+    return false;
+  }
+  const uint64_t caller = DispatchCaller(State);
+  const uint64_t caller_rva = caller >= GImageBase && GImageBase != 0 ? caller - GImageBase : caller;
+  static std::atomic<uint64_t> calls {0};
+  const uint64_t call_no = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  const auto say = [&](const char* what, uint64_t answer) {
+    if (call_no <= 16 || call_no % 1000 == 0) {
+      printf("audio-channel: %s!%s %s -> 0x%llx (call %llu from rva 0x%llx)\n", import.Module.c_str(), name.c_str(),
+             what, static_cast<unsigned long long>(answer), static_cast<unsigned long long>(call_no),
+             static_cast<unsigned long long>(caller_rva));
+      fflush(stdout);
+    }
+  };
+  if (decoder && name == "XApuConnect") {
+    GDspActivate.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t input = Arg(State, 0);
+    const uint64_t output = Arg(State, 1);
+    const uint64_t handle_out = Arg(State, 2);
+    uint32_t in[6] {};
+    if (input == 0 || output == 0 || handle_out == 0 || !GuestRead(input, in, sizeof(in)) ||
+        !GuestReadable(output, 16) || !GuestReadable(handle_out, 8)) {
+      *result = 0x80070057u; // E_INVALIDARG
+      say("connect", *result);
+      return true;
+    }
+    const uint32_t process = in[0];
+    const uint32_t streams = in[1];
+    const uint32_t per_stream = in[2];
+    const uint32_t memory = in[3];
+    const uint32_t frames = in[4];
+    const uint32_t options = in[5];
+    if (streams < 1 || streams > 500 || per_stream < 1 || per_stream > 16 || memory == 0) {
+      *result = 0x80070057u;
+      say("connect", *result);
+      return true;
+    }
+    if (process != 1) { // DECODE_OPUS is the only processing kind this loader answers
+      *result = 0x80004001u; // E_NOTIMPL
+      say("connect", *result);
+      return true;
+    }
+    const uint64_t buffer = GuestMalloc(memory);
+    if (buffer == 0) {
+      *result = 0x8007000Eu; // E_OUTOFMEMORY
+      say("connect", *result);
+      return true;
+    }
+    memset(reinterpret_cast<void*>(buffer), 0, memory);
+    uint64_t event = 0;
+    if ((options & 8) != 0) {
+      const int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+      if (fd >= 0) {
+        event = static_cast<uint64_t>(fd);
+        NoteOrigin(fd, "CreateEventW", caller);
+        NoteEventCreate(fd, false, false, caller);
+        NoteWakeCreate(event, caller, 0);
+      }
+    }
+    const uint64_t handle = HleObjectNewUnique("xapu.Connection", 16);
+    {
+      std::lock_guard Lock(AudioChannelLock());
+      AudioDecoderConnection& made = AudioDecoders()[handle];
+      made.Memory = buffer;
+      made.Event = event;
+      made.Streams = streams;
+      made.PerStream = per_stream;
+      made.Options = options;
+    }
+    const uint64_t out[2] = {buffer, event};
+    memcpy(reinterpret_cast<void*>(output), out, sizeof(out));
+    memcpy(reinterpret_cast<void*>(handle_out), &handle, sizeof(handle));
+    printf("audio-channel: xapu!XApuConnect process=%u streams=%u per_stream=%u memory=%u frames=%u options=0x%x "
+           "-> memory=0x%llx event=0x%llx handle=0x%llx\n",
+           process, streams, per_stream, memory, frames, options, static_cast<unsigned long long>(buffer),
+           static_cast<unsigned long long>(event), static_cast<unsigned long long>(handle));
+    fflush(stdout);
+    *result = 0;
+    return true;
+  }
+  if (decoder && name == "XApuEnqueueCommand") {
+    GDspSubmit.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t handle = Arg(State, 0);
+    const uint64_t command = Arg(State, 1);
+    const uint64_t total_out = Arg(State, 2);
+    uint8_t block[64] {};
+    if (handle == 0 || command == 0 || !GuestRead(command, block, sizeof(block))) {
+      *result = 0x80070057u;
+      say("enqueue", *result);
+      return true;
+    }
+    uint32_t kind = 0;
+    uint32_t stream = 0;
+    uint32_t options = 0;
+    memcpy(&kind, block + 0, 4);
+    memcpy(&stream, block + 4, 4);
+    memcpy(&options, block + 12, 4);
+    std::array<uint8_t, 80> answer {};
+    memcpy(answer.data(), block, 24);
+    const float pitch = 1.0f;
+    memcpy(answer.data() + 0x40, &pitch, 4);
+    if (kind == 3) { // PROCESS: the output buffer is answered with silence
+      uint32_t output_length = 0;
+      uint64_t output = 0;
+      memcpy(&output_length, block + 52, 4);
+      memcpy(&output, block + 56, 8);
+      if (output != 0 && output_length != 0 && output_length <= 0x100000 && GuestReadable(output, output_length)) {
+        memset(reinterpret_cast<void*>(output), 0, output_length);
+      }
+    }
+    uint32_t total = 0;
+    uint64_t event = 0;
+    {
+      std::lock_guard Lock(AudioChannelLock());
+      auto found = AudioDecoders().find(handle);
+      if (found == AudioDecoders().end()) {
+        *result = 0x80070057u;
+        say("enqueue", *result);
+        return true;
+      }
+      AudioDecoderConnection& connection = found->second;
+      if (stream >= connection.Streams) {
+        *result = 0x8AC81003u; // INVALID_STREAM
+        say("enqueue", *result);
+        return true;
+      }
+      connection.Results.push_back(answer);
+      connection.Commands += 1;
+      total = connection.Commands;
+      event = connection.Event;
+    }
+    if (total_out != 0 && GuestReadable(total_out, 4)) {
+      memcpy(reinterpret_cast<void*>(total_out), &total, 4);
+    }
+    if ((options & 1) != 0 && event != 0) {
+      const uint64_t one = 1;
+      if (write(static_cast<int>(event), &one, sizeof(one)) == sizeof(one)) {
+        NoteRelease(static_cast<int>(event));
+      }
+      NoteEventSet(static_cast<int>(event), caller);
+      NoteWakeSignal(event, caller);
+    }
+    GDspAccepts.fetch_add(1, std::memory_order_relaxed);
+    if (GDspPending.fetch_add(1, std::memory_order_relaxed) == 0) {
+      GDspOldestSince.store(static_cast<int64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count()),
+                            std::memory_order_relaxed);
+    }
+    if (call_no <= 16) {
+      printf("audio-channel: xapu!XApuEnqueueCommand kind=%u stream=%u options=0x%x total=%u -> S_OK\n", kind,
+             stream, options, total);
+      fflush(stdout);
+    }
+    *result = 0;
+    return true;
+  }
+  if (decoder && name == "XApuGetResultCount") {
+    GDspResults.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t handle = Arg(State, 0);
+    const uint64_t total_out = Arg(State, 1);
+    uint32_t count = 0;
+    uint32_t dequeued = 0;
+    {
+      std::lock_guard Lock(AudioChannelLock());
+      auto found = AudioDecoders().find(handle);
+      if (found != AudioDecoders().end()) {
+        count = static_cast<uint32_t>(found->second.Results.size());
+        dequeued = found->second.Dequeued;
+      }
+    }
+    if (total_out != 0 && GuestReadable(total_out, 4)) {
+      memcpy(reinterpret_cast<void*>(total_out), &dequeued, 4);
+    }
+    *result = count;
+    say("count", count);
+    return true;
+  }
+  if (decoder && name == "XApuDequeueResult") {
+    GDspDequeues.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t handle = Arg(State, 0);
+    const uint64_t out = Arg(State, 1);
+    std::array<uint8_t, 80> answer {};
+    bool have = false;
+    {
+      std::lock_guard Lock(AudioChannelLock());
+      auto found = AudioDecoders().find(handle);
+      if (found != AudioDecoders().end() && !found->second.Results.empty()) {
+        answer = found->second.Results.front();
+        found->second.Results.pop_front();
+        found->second.Dequeued += 1;
+        have = true;
+      }
+    }
+    if (!have || out == 0 || !GuestReadable(out, answer.size())) {
+      *result = 0x8AC81001u; // PENDING_RESULTS
+      say("dequeue", *result);
+      return true;
+    }
+    memcpy(reinterpret_cast<void*>(out), answer.data(), answer.size());
+    if (GDspPending.load(std::memory_order_relaxed) > 0 &&
+        GDspPending.fetch_sub(1, std::memory_order_relaxed) == 1) {
+      GDspOldestSince.store(0, std::memory_order_relaxed);
+    }
+    *result = 0;
+    say("dequeue", 0);
+    return true;
+  }
+  if (decoder && name == "XApuDisconnect") {
+    GDspDeactivate.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t handle = Arg(State, 0);
+    AudioDecoderConnection gone;
+    bool had = false;
+    {
+      std::lock_guard Lock(AudioChannelLock());
+      auto found = AudioDecoders().find(handle);
+      if (found != AudioDecoders().end()) {
+        gone = std::move(found->second);
+        AudioDecoders().erase(found);
+        had = true;
+      }
+    }
+    if (had) {
+      if (gone.Event != 0) {
+        close(static_cast<int>(gone.Event));
+      }
+      if (gone.Memory != 0) {
+        GuestFree(gone.Memory);
+      }
+    }
+    *result = 0;
+    say("disconnect", 0);
+    return true;
+  }
+  if (dsp && name == "XDspConnectWithMaximumStreamLimit") {
+    GDspActivate.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t base = Arg(State, 0);
+    const uint32_t base_length = static_cast<uint32_t>(Arg(State, 1));
+    const uint32_t ir_seconds = static_cast<uint32_t>(Arg(State, 2));
+    const uint32_t max_streams = static_cast<uint32_t>(Arg(State, 3));
+    const uint32_t max_channels = static_cast<uint32_t>(Arg(State, 4));
+    const uint64_t out = Arg(State, 5);
+    if (out == 0 || !GuestReadable(out, 8)) {
+      *result = 0x80004003u; // E_POINTER
+      say("dsp-connect", *result);
+      return true;
+    }
+    if (base == 0 || base_length < 0x10000 || base_length > 0x1F400000 || ir_seconds > 0x80 || max_streams > 0x100 ||
+        max_channels > 2) {
+      *result = 0x80070057u; // E_INVALIDARG
+      say("dsp-connect", *result);
+      return true;
+    }
+    const uint64_t handle = HleObjectNewUnique("chad.Connection", 16);
+    {
+      std::lock_guard Lock(AudioChannelLock());
+      AudioDspConnection& made = AudioDsps()[handle];
+      made.MaxStreams = max_streams;
+    }
+    memcpy(reinterpret_cast<void*>(out), &handle, sizeof(handle));
+    printf("audio-channel: chad!XDspConnectWithMaximumStreamLimit base=0x%llx length=%u ir=%u streams=%u channels=%u "
+           "-> handle=0x%llx\n",
+           static_cast<unsigned long long>(base), base_length, ir_seconds, max_streams, max_channels,
+           static_cast<unsigned long long>(handle));
+    fflush(stdout);
+    *result = 0;
+    return true;
+  }
+  if (dsp && name == "XDspActivate") {
+    GDspActivate.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t connection = Arg(State, 0);
+    const uint64_t desc = Arg(State, 1);
+    const uint64_t status_out = Arg(State, 2);
+    const uint64_t stream_out = Arg(State, 3);
+    if (status_out == 0 || stream_out == 0 || !GuestReadable(status_out, 8) || !GuestReadable(stream_out, 8)) {
+      *result = 0x80004003u; // E_POINTER
+      say("dsp-activate", *result);
+      return true;
+    }
+    uint32_t shape[4] {};
+    if (connection == 0 || desc == 0 || !GuestRead(desc, shape, sizeof(shape))) {
+      *result = 0x80070057u; // E_INVALIDARG
+      say("dsp-activate", *result);
+      return true;
+    }
+    const uint32_t kind = shape[0];
+    const uint32_t options = shape[1];
+    const uint32_t frames = shape[2];
+    const uint32_t channels = shape[3];
+    const bool stereo_options = (options & (2 | 8)) != 0;
+    const bool valid = kind == 1 ? ((channels >= 1 && channels <= 2) && (frames == 0x200 || frames == 0x400) &&
+                                    (options & 4) == 0)
+                                 : (channels == 1 && (frames == 0x200 || frames == 0x400 || frames == 0x800));
+    if (!valid || (stereo_options && channels != 2)) {
+      *result = 0x80070057u;
+      say("dsp-activate", *result);
+      return true;
+    }
+    const uint64_t status = GuestMalloc(16);
+    if (status == 0) {
+      *result = 0x8007000Eu; // E_OUTOFMEMORY
+      say("dsp-activate", *result);
+      return true;
+    }
+    memset(reinterpret_cast<void*>(status), 0, 16);
+    const uint64_t stream = HleObjectNewUnique("chad.Stream", 16);
+    {
+      std::lock_guard Lock(AudioChannelLock());
+      auto found = AudioDsps().find(connection);
+      if (found == AudioDsps().end() || found->second.Active >= found->second.MaxStreams) {
+        *result = 0x8007000Eu;
+        say("dsp-activate", *result);
+        return true;
+      }
+      found->second.Active += 1;
+      AudioDspStream& made = found->second.Streams[stream];
+      made.Status = status;
+      made.Frames = frames;
+      made.Channels = channels;
+    }
+    memcpy(reinterpret_cast<void*>(status_out), &status, sizeof(status));
+    memcpy(reinterpret_cast<void*>(stream_out), &stream, sizeof(stream));
+    printf("audio-channel: chad!XDspActivate kind=%u options=0x%x frames=%u channels=%u -> status=0x%llx stream=0x%llx\n",
+           kind, options, frames, channels, static_cast<unsigned long long>(status),
+           static_cast<unsigned long long>(stream));
+    fflush(stdout);
+    *result = 0;
+    return true;
+  }
+  if (dsp && name == "XDspSubmitCommand") {
+    GDspSubmit.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t stream = Arg(State, 0);
+    const uint64_t command = Arg(State, 1);
+    const uint64_t ticket_out = Arg(State, 2);
+    uint64_t output = 0;
+    if (stream == 0 || command == 0 || !GuestRead(command + 16, &output, sizeof(output))) {
+      *result = 0x80070057u;
+      say("dsp-submit", *result);
+      return true;
+    }
+    uint64_t status = 0;
+    uint32_t frames = 0;
+    uint32_t channels = 0;
+    uint32_t ticket = 0;
+    {
+      std::lock_guard Lock(AudioChannelLock());
+      for (auto& row : AudioDsps()) {
+        auto found = row.second.Streams.find(stream);
+        if (found != row.second.Streams.end()) {
+          found->second.Submitted += 1;
+          ticket = found->second.Submitted;
+          status = found->second.Status;
+          frames = found->second.Frames;
+          channels = found->second.Channels;
+          break;
+        }
+      }
+    }
+    if (status == 0) {
+      *result = 0x80070057u;
+      say("dsp-submit", *result);
+      return true;
+    }
+    const uint64_t samples = static_cast<uint64_t>(frames) * channels;
+    if (output != 0 && samples != 0 && samples <= 0x100000 && GuestReadable(output, samples * 4)) {
+      memset(reinterpret_cast<void*>(output), 0, samples * 4);
+    }
+    uint32_t block[4] = {ticket, ticket, 0, 0};
+    memcpy(reinterpret_cast<void*>(status), block, sizeof(block));
+    if (ticket_out != 0 && GuestReadable(ticket_out, 4)) {
+      memcpy(reinterpret_cast<void*>(ticket_out), &ticket, 4);
+    }
+    if (call_no <= 16) {
+      printf("audio-channel: chad!XDspSubmitCommand stream=0x%llx output=0x%llx ticket=%u -> S_OK\n",
+             static_cast<unsigned long long>(stream), static_cast<unsigned long long>(output), ticket);
+      fflush(stdout);
+    }
+    *result = 0;
+    return true;
+  }
+  if (dsp && name == "XDspDeactivate") {
+    GDspDeactivate.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t stream = Arg(State, 0);
+    uint64_t status = 0;
+    {
+      std::lock_guard Lock(AudioChannelLock());
+      for (auto& row : AudioDsps()) {
+        auto found = row.second.Streams.find(stream);
+        if (found != row.second.Streams.end()) {
+          status = found->second.Status;
+          row.second.Streams.erase(found);
+          if (row.second.Active > 0) {
+            row.second.Active -= 1;
+          }
+          break;
+        }
+      }
+    }
+    if (status != 0) {
+      GuestFree(status);
+    }
+    *result = 0;
+    say("dsp-deactivate", 0);
+    return true;
+  }
+  if (dsp && name == "XDspDisconnect") {
+    GDspDeactivate.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t connection = Arg(State, 0);
+    std::unordered_map<uint64_t, AudioDspStream> streams;
+    {
+      std::lock_guard Lock(AudioChannelLock());
+      auto found = AudioDsps().find(connection);
+      if (found != AudioDsps().end()) {
+        streams = std::move(found->second.Streams);
+        AudioDsps().erase(found);
+      }
+    }
+    for (auto& row : streams) {
+      if (row.second.Status != 0) {
+        GuestFree(row.second.Status);
+      }
+    }
+    *result = 0;
+    say("dsp-disconnect", 0);
+    return true;
+  }
+  return false;
+}
+
 bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* result) {
   {
     // Part 203: any import the pool's push calls. A caller inside the push's own range is a call we can answer from
@@ -24151,169 +24638,13 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
     *result = 0;
     return true;
   }
-  // Part 117, behind GDK_DSP_STUB=1: the console DSP's three exports. XDspActivate and XDspDeactivate answer
-  // S_OK, XDspSubmitCommand answers S_OK at once and never blocks, and nothing is written into the guest's
-  // 776-byte command block, which is the guest's own memory. Both paths land here: the static import by name,
-  // and the run-time handle whose procedure resolves to a stub carrying the same module and name.
-  static const bool dsp_stub = getenv("GDK_DSP_STUB") != nullptr;
-    const bool dsp_module = import.Module == "chad.dll" || import.Module == "chad" ||
-                          import.Module == "xapu.dll" || import.Module == "xapu";
-  // Part 197: the channel is counted before the switch decides anything, so an arm with the stub off still
-  // answers "does the title call it" instead of leaving the census to speak for a path it never entered.
-  if (dsp_module) {
-    for (const auto& entry : kDspCalls) {
-      if (name != entry.Name) {
-        continue;
-      }
-      switch (entry.Kind) {
-        case DspCall::Handle: GDspActivate.fetch_add(1, std::memory_order_relaxed); break;
-        case DspCall::Accept: GDspSubmit.fetch_add(1, std::memory_order_relaxed); break;
-        case DspCall::Noop: GDspDeactivate.fetch_add(1, std::memory_order_relaxed); break;
-        default: GDspResults.fetch_add(1, std::memory_order_relaxed); break;
-      }
-      break;
-    }
-  }
-  if (dsp_stub && dsp_module) {
-    // Part 125, the agreed shape: activate and connect succeed with a non-null handle written to their first
-    // argument, submit and enqueue accept the block and return at once, the result count and the dequeue report
-    // one completed result per submitted command (which is what would end the dispatcher's 15 s wait), and the
-    // disconnects and the deactivate are no-op successes. Nothing blocks and nothing is written into the guest's
-    // 776-byte block: the only guest memory touched is an out-parameter, and only when it is readable.
-    enum class DspKind { Handle, Accept, Count, Dequeue, Noop };
-    struct DspName { const char* Name; DspKind Kind; };
-    static const DspName kDspNames[] = {
-        {"XDspActivate", DspKind::Handle},
-        {"XDspConnectWithMaximumStreamLimit", DspKind::Handle},
-        {"XDspSubmitCommand", DspKind::Accept},
-        {"XDspDeactivate", DspKind::Noop},
-        {"XDspDisconnect", DspKind::Noop},
-        {"XDspGetResultCount", DspKind::Count},
-        {"XDspDequeueResult", DspKind::Dequeue},
-        {"XApuConnect", DspKind::Handle},
-        {"XApuEnqueueCommand", DspKind::Accept},
-        {"XApuGetResultCount", DspKind::Count},
-        {"XApuDequeueResult", DspKind::Dequeue},
-        {"XApuDisconnect", DspKind::Noop},
-    };
-    for (const auto& entry : kDspNames) {
-      if (name != entry.Name) {
-        continue;
-      }
-      static std::atomic<uint64_t> dsp_handles {0};
-      static std::atomic<uint64_t> dsp_pending {0};
-      static std::atomic<uint64_t> dsp_calls {0};
-      const uint64_t call_no = dsp_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-      uint64_t answer = 0;
-      if (entry.Kind == DspKind::Handle) {
-        // The first argument is the out-parameter on both surfaces; a non-null handle is the difference between
-        // "the channel is open" and "the call succeeded and there is nowhere to send anything".
-        const uint64_t out = Arg(State, 0);
-        // Part 197: the connect carries the ring the title is offering the DSP -- a buffer address and a length
-        // that is 3 x 128 KiB on the one call this title makes, which is the page size the frame's root SRVs
-        // rotate by. Printed with the switch on or off, because the arguments are the answer.
-        static std::atomic<uint64_t> connects {0};
-        if (connects.fetch_add(1, std::memory_order_relaxed) < 8) {
-          printf("dsp-connect: %s!%s args=[0x%llx 0x%llx 0x%llx 0x%llx] caller_rva=0x%llx\n",
-                 import.Module.c_str(), name.c_str(),
-                 static_cast<unsigned long long>(Arg(State, 0)), static_cast<unsigned long long>(Arg(State, 1)),
-                 static_cast<unsigned long long>(Arg(State, 2)), static_cast<unsigned long long>(Arg(State, 3)),
-                 static_cast<unsigned long long>(DispatchCaller(State) >= GImageBase && GImageBase != 0
-                                                     ? DispatchCaller(State) - GImageBase
-                                                     : 0));
-          fflush(stdout);
-        }
-        answer = 0x7A0000000000ull + (dsp_handles.fetch_add(1, std::memory_order_relaxed) + 1) * 0x10;
-        if (out == 0 || !GuestReadable(out, sizeof(answer))) {
-          answer = 0;
-        } else {
-          memcpy(reinterpret_cast<void*>(out), &answer, sizeof(answer));
-        }
-      } else if (entry.Kind == DspKind::Accept) {
-        const uint64_t block = Arg(State, 1);
-        const uint64_t size = Arg(State, 2);
-        const bool readable = block != 0 && size != 0 && size <= 0x1000 && GuestReadable(block, size);
-        dsp_pending.fetch_add(1, std::memory_order_relaxed);
-        GDspAccepts.fetch_add(1, std::memory_order_relaxed);
-        if (GDspPending.fetch_add(1, std::memory_order_relaxed) == 0) {
-          GDspOldestSince.store(static_cast<int64_t>(std::chrono::duration_cast<std::chrono::seconds>(
-                                    std::chrono::steady_clock::now().time_since_epoch()).count()),
-                                std::memory_order_relaxed);
-        }
-        // Part 197: the command block, not only the call. Its length, its first 32 dwords, and every dword that
-        // lands in the console heap -- the ring range is called out separately, because a block that names one
-        // is a block that describes where its own output goes.
-        static std::atomic<uint64_t> logged {0};
-        const uint64_t which = logged.fetch_add(1, std::memory_order_relaxed);
-        GDspBlocks.fetch_add(1, std::memory_order_relaxed);
-        if (which < 8 && readable) {
-          uint32_t words[32] {};
-          const size_t want = size < sizeof(words) ? static_cast<size_t>(size) : sizeof(words);
-          const bool read_ok = GuestRead(block, words, want);
-          char head[32 * 9 + 1] {};
-          size_t at = 0;
-          for (size_t index = 0; index < want / 4 && at + 9 < sizeof(head); ++index) {
-            at += static_cast<size_t>(snprintf(head + at, sizeof(head) - at, index == 0 ? "%08x" : ",%08x",
-                                               words[index]));
-          }
-          char hits[8 * 24 + 1] {};
-          size_t hit_at = 0;
-          unsigned hit_count = 0;
-          for (unsigned index = 0; index < 32 && hit_at + 24 < sizeof(hits); ++index) {
-            const uint64_t value = words[index];
-            if (value < KConsoleHeapLow || value >= KConsoleHeapHigh) {
-              continue;
-            }
-            hit_at += static_cast<size_t>(snprintf(hits + hit_at, sizeof(hits) - hit_at, "%s[%u]=0x%llx%s%s",
-                                                   hit_count == 0 ? "" : " ", index,
-                                                   static_cast<unsigned long long>(value),
-                                                   value >= KDspRingLow && value < KDspRingHigh ? "(ring)" : "",
-                                                   ++hit_count >= 8 ? " ..." : ""));
-          }
-          printf("dsp-block: n=%llu block=0x%llx size=%llu read=%d head=[%s] heap_hits=%u %s\n",
-                 static_cast<unsigned long long>(which), static_cast<unsigned long long>(block),
-                 static_cast<unsigned long long>(size), read_ok ? 1 : 0, head, hit_count, hits);
-          fflush(stdout);
-        }
-        const uint64_t caller = DispatchCaller(State);
-        printf("dsp-accept: %s!%s block=0x%llx size=%llu readable=%d from rva 0x%llx (call %llu) [injected=%llu]\n",
-               import.Module.c_str(), name.c_str(), static_cast<unsigned long long>(block),
-               static_cast<unsigned long long>(size), readable ? 1 : 0,
-               static_cast<unsigned long long>(caller >= GImageBase && GImageBase != 0 ? caller - GImageBase : 0),
-               static_cast<unsigned long long>(call_no),
-               static_cast<unsigned long long>(GDspInjected.load(std::memory_order_relaxed)));
-        fflush(stdout);
-      } else if (entry.Kind == DspKind::Count) {
-        const uint64_t out = Arg(State, 0);
-        const uint32_t pending = static_cast<uint32_t>(dsp_pending.load(std::memory_order_relaxed));
-        if (out != 0 && GuestReadable(out, sizeof(pending))) {
-          memcpy(reinterpret_cast<void*>(out), &pending, sizeof(pending));
-        }
-      } else if (entry.Kind == DspKind::Dequeue) {
-        // One completed result per submitted command: the pending count goes down and the result that lands is a
-        // success, which is the answer that lets a 15 s wait finish.
-        GDspDequeues.fetch_add(1, std::memory_order_relaxed);
-        if (GDspPending.load(std::memory_order_relaxed) > 0 &&
-            GDspPending.fetch_sub(1, std::memory_order_relaxed) == 1) {
-          GDspOldestSince.store(0, std::memory_order_relaxed);
-        }
-        const uint64_t result_out = Arg(State, 1);
-        uint64_t was = dsp_pending.load(std::memory_order_relaxed);
-        while (was > 0 && !dsp_pending.compare_exchange_weak(was, was - 1, std::memory_order_relaxed)) {
-        }
-        const uint32_t zero = 0;
-        if (result_out != 0 && GuestReadable(result_out, sizeof(zero))) {
-          memcpy(reinterpret_cast<void*>(result_out), &zero, sizeof(zero));
-        }
-      }
-      if (call_no <= 12) {
-        printf("dsp-stub: %s!%s -> 0x%llx (call %llu)\n", import.Module.c_str(), name.c_str(),
-               static_cast<unsigned long long>(answer), static_cast<unsigned long long>(call_no));
-        fflush(stdout);
-      }
-      *result = 0;
-      return true;
-    }
+  // Part 117/210: the console audio decoder (xapu.dll) and DSP (chad.dll). The title's audio engine
+  // opens one decoder connection and one DSP connection at start-up and queues commands on them from
+  // its own threads. Both connects write a real handle and a real output struct, the result queries
+  // report what is queued, and a dequeue hands back a completed result in submission order. Nothing
+  // blocks, and no call answers S_OK with its out-parameters untouched.
+  if (DispatchAudioChannel(import, name, State, result)) {
+    return true;
   }
   if (DispatchRuntime(import, name, State, result)) {
     return true;
