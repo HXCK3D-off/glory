@@ -21557,6 +21557,7 @@ struct AudioState {
   std::mutex Lock;
   std::unordered_map<uint64_t, AudioClientState> Clients;
   std::unordered_map<uint64_t, uint64_t> Allocations;
+  std::unordered_map<uint64_t, uint64_t> SpatialBuffers;
   uint64_t FramesRendered {};
 };
 
@@ -21597,6 +21598,8 @@ const uint8_t IID_IAudioClient[16] = {0x4C, 0xAD, 0xB9, 0x1C, 0xFA, 0xDB, 0x32, 
                                       0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2};
 const uint8_t IID_IAudioRenderClient[16] = {0xFC, 0xAC, 0x94, 0xF2, 0x46, 0x31, 0x83, 0x44,
                                             0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2};
+const uint8_t IID_ISpatialAudioClient[16] = {0x66, 0xE0, 0xF8, 0xBB, 0xAA, 0xAA, 0xBE, 0x49,
+                                             0x9A, 0x4D, 0xFD, 0x2A, 0x85, 0x8E, 0xA2, 0x7F};
 const uint8_t IID_IPropertyStore[16] = {0xEB, 0x8E, 0x6D, 0x88, 0xF2, 0x8C, 0x46, 0x44,
                                         0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99};
 const uint8_t CLSID_MMDeviceEnumerator[16] = {0x95, 0x03, 0xDE, 0xBC, 0x2F, 0xE5, 0x7C, 0x46,
@@ -21694,6 +21697,9 @@ bool DispatchAudio(const std::string& kind, uint32_t slot, FEXCore::Core::CPUSta
       } else if (GuestGuidIs(interface, IID_IPropertyStore)) {
         object = HleObjectNewUnique("mmdevice.PropertyStore", 32);
         made = "a property store";
+      } else if (GuestGuidIs(interface, IID_ISpatialAudioClient)) {
+        object = HleObjectNewUnique("mmdevice.SpatialClient", 32);
+        made = "a spatial audio client";
       }
       if (out != 0) {
         Put64(out, object);
@@ -21859,6 +21865,212 @@ bool DispatchAudio(const std::string& kind, uint32_t slot, FEXCore::Core::CPUSta
       *result = service != 0 ? 0 : 0x80004002u;
       return true;
     }
+    default:
+      return false;
+    }
+  }
+  if (kind == "mmdevice.SpatialClient") {
+    // The fallback spatial endpoint: the title's spatial init (0x1e7f580) activates this interface,
+    // enumerates the object formats, checks one and activates a stream per device. Without it the
+    // init returns 0 and the audio engine runs with no output device. Nothing here renders audio;
+    // the stream hands out a real buffer and completes every pass so the mixer's threads can run.
+    switch (slot) {
+    case 3: { // GetStaticObjectPosition(type, x, y, z)
+      if (Arg(State, 2) != 0) {
+        Put32(Arg(State, 2), 0);
+      }
+      if (Arg(State, 3) != 0) {
+        Put32(Arg(State, 3), 0);
+      }
+      if (Arg(State, 4) != 0) {
+        Put32(Arg(State, 4), 0);
+      }
+      *result = 0;
+      return true;
+    }
+    case 4: // GetNativeStaticObjectTypeMask(out): front left and front right
+      if (Arg(State, 1) != 0) {
+        Put32(Arg(State, 1), 3);
+      }
+      *result = 0;
+      return true;
+    case 5: // GetMaxDynamicObjectCount(out)
+      if (Arg(State, 1) != 0) {
+        Put32(Arg(State, 1), 32);
+      }
+      *result = 0;
+      return true;
+    case 6: { // GetSupportedAudioObjectFormatEnumerator(out)
+      const uint64_t out = Arg(State, 1);
+      const uint64_t enumerator = HleObjectNewUnique("mmdevice.FormatEnumerator", 32);
+      if (out != 0) {
+        Put64(out, enumerator);
+      }
+      printf("      hle: spatial audio client: format enumerator 0x%llx\n",
+             static_cast<unsigned long long>(enumerator));
+      fflush(stdout);
+      *result = enumerator != 0 ? 0 : 0x8007000Eu;
+      return true;
+    }
+    case 7: // GetMaxFrameCount(format, out)
+      if (Arg(State, 2) != 0) {
+        Put32(Arg(State, 2), 480);
+      }
+      *result = 0;
+      return true;
+    case 8: // IsAudioObjectFormatSupported(format): accepted
+      *result = 0;
+      return true;
+    case 9: // IsSpatialAudioStreamAvailable(streamUuid, auxiliaryInfo): available
+      *result = 0;
+      return true;
+    case 10: { // ActivateSpatialAudioStream(params, riid, out)
+      const uint64_t out = Arg(State, 3);
+      const uint64_t stream = HleObjectNewUnique("mmdevice.SpatialStream", 32);
+      if (out != 0) {
+        Put64(out, stream);
+      }
+      printf("      hle: spatial audio stream activated -> 0x%llx for %s\n",
+             static_cast<unsigned long long>(stream), GuestGuidText(Arg(State, 2)).c_str());
+      fflush(stdout);
+      *result = stream != 0 ? 0 : 0x8007000Eu;
+      return true;
+    }
+    default:
+      return false;
+    }
+  }
+  if (kind == "mmdevice.FormatEnumerator") {
+    switch (slot) {
+    case 3: // GetCount(out)
+      if (Arg(State, 1) != 0) {
+        Put32(Arg(State, 1), 1);
+      }
+      *result = 0;
+      return true;
+    case 4: { // GetFormat(index, out): 48 kHz, two channels, sixteen bits
+      const uint64_t index = Arg(State, 1) & 0xFFFFFFFF;
+      const uint64_t out = Arg(State, 2);
+      if (index != 0 || out == 0) {
+        *result = 0x80070057u;
+        return true;
+      }
+      const uint64_t format = GuestMalloc(18);
+      if (format == 0) {
+        *result = 0x8007000Eu;
+        return true;
+      }
+      Put16(format + 0, 1);     // WAVE_FORMAT_PCM
+      Put16(format + 2, 2);     // channels
+      Put32(format + 4, 48000); // samples per second
+      Put32(format + 8, 48000 * 4);
+      Put16(format + 12, 4);    // block align
+      Put16(format + 14, 16);   // bits per sample
+      Put16(format + 16, 0);
+      Put64(out, format);
+      *result = 0;
+      return true;
+    }
+    default:
+      return false;
+    }
+  }
+  if (kind == "mmdevice.SpatialStream") {
+    switch (slot) {
+    case 3: // GetAvailableDynamicObjectCount(out)
+      if (Arg(State, 1) != 0) {
+        Put32(Arg(State, 1), 32);
+      }
+      *result = 0;
+      return true;
+    case 4: { // GetService(interface, out): nothing behind this stream
+      if (Arg(State, 2) != 0) {
+        Put64(Arg(State, 2), 0);
+      }
+      *result = 0x80004002u; // E_NOINTERFACE
+      return true;
+    }
+    case 5: // Start
+    case 6: // Stop
+    case 7: // Reset
+      *result = 0;
+      return true;
+    case 8: { // BeginUpdatingAudioObjects(out available, out frames)
+      if (Arg(State, 1) != 0) {
+        Put32(Arg(State, 1), 32);
+      }
+      if (Arg(State, 2) != 0) {
+        Put32(Arg(State, 2), 480);
+      }
+      *result = 0;
+      return true;
+    }
+    case 9: // EndUpdatingAudioObjects
+      *result = 0;
+      return true;
+    case 10: { // ActivateSpatialAudioObject(type, out)
+      const uint64_t out = Arg(State, 2);
+      const uint64_t object = HleObjectNewUnique("mmdevice.SpatialObject", 32);
+      if (out != 0) {
+        Put64(out, object);
+      }
+      static std::atomic<int> said {0};
+      if (said.fetch_add(1) < 4) {
+        printf("      hle: spatial audio object 0x%llx for type %llu\n", static_cast<unsigned long long>(object),
+               static_cast<unsigned long long>(Arg(State, 1)));
+        fflush(stdout);
+      }
+      *result = object != 0 ? 0 : 0x8007000Eu;
+      return true;
+    }
+    default:
+      return false;
+    }
+  }
+  if (kind == "mmdevice.SpatialObject") {
+    switch (slot) {
+    case 3: { // GetBuffer(out buffer, out length): real memory the mixer can write into
+      const uint64_t out_buffer = Arg(State, 1);
+      const uint64_t out_length = Arg(State, 2);
+      const uint64_t bytes = 480 * 2 * 4;
+      uint64_t buffer = 0;
+      {
+        std::lock_guard<std::mutex> hold(audio.Lock);
+        auto& slot_buffer = audio.SpatialBuffers[self];
+        if (slot_buffer == 0) {
+          slot_buffer = GuestMalloc(bytes);
+          if (slot_buffer != 0) {
+            memset(reinterpret_cast<void*>(slot_buffer), 0, bytes);
+          }
+        }
+        buffer = slot_buffer;
+      }
+      if (out_buffer != 0) {
+        Put64(out_buffer, buffer);
+      }
+      if (out_length != 0) {
+        Put32(out_length, static_cast<uint32_t>(bytes));
+      }
+      *result = buffer != 0 ? 0 : 0x8007000Eu;
+      return true;
+    }
+    case 4: // SetEndOfStream(frames)
+    case 7: // SetPosition(x, y, z)
+    case 8: // SetVolume(volume)
+      *result = 0;
+      return true;
+    case 5: // IsActive(out)
+      if (Arg(State, 1) != 0) {
+        Put32(Arg(State, 1), 1);
+      }
+      *result = 0;
+      return true;
+    case 6: // GetAudioObjectType(out)
+      if (Arg(State, 1) != 0) {
+        Put32(Arg(State, 1), 0);
+      }
+      *result = 0;
+      return true;
     default:
       return false;
     }
@@ -24093,14 +24305,25 @@ bool DispatchAudioChannel(const Import& import, const std::string& name, FEXCore
     memcpy(answer.data(), block, 24);
     const float pitch = 1.0f;
     memcpy(answer.data() + 0x40, &pitch, 4);
-    if (kind == 3) { // PROCESS: the output buffer is answered with silence
+    if (kind == 3) { // PROCESS: the output buffer is answered with silence and the frames the command asked for
+      uint32_t frame_count = 0;
+      uint32_t input_length = 0;
+      uint64_t input = 0;
       uint32_t output_length = 0;
       uint64_t output = 0;
+      memcpy(&frame_count, block + 36, 4);
+      memcpy(&input_length, block + 40, 4);
+      memcpy(&input, block + 44, 8);
       memcpy(&output_length, block + 52, 4);
       memcpy(&output, block + 56, 8);
       if (output != 0 && output_length != 0 && output_length <= 0x100000 && GuestReadable(output, output_length)) {
         memset(reinterpret_cast<void*>(output), 0, output_length);
       }
+      memcpy(answer.data() + 0x30, &frame_count, 4);
+      memcpy(answer.data() + 0x34, &output_length, 4);
+      memcpy(answer.data() + 0x38, &output, 8);
+      memcpy(answer.data() + 0x44, &input_length, 4);
+      memcpy(answer.data() + 0x48, &input, 8);
     }
     uint32_t total = 0;
     uint64_t event = 0;
@@ -24173,6 +24396,11 @@ bool DispatchAudioChannel(const Import& import, const std::string& name, FEXCore
     GDspDequeues.fetch_add(1, std::memory_order_relaxed);
     const uint64_t handle = Arg(State, 0);
     const uint64_t out = Arg(State, 1);
+    if (out == 0 || !GuestReadable(out, 80)) {
+      *result = 0x80070057u; // E_INVALIDARG: nothing is popped for an unusable out pointer
+      say("dequeue", *result);
+      return true;
+    }
     std::array<uint8_t, 80> answer {};
     bool have = false;
     {
@@ -24185,7 +24413,7 @@ bool DispatchAudioChannel(const Import& import, const std::string& name, FEXCore
         have = true;
       }
     }
-    if (!have || out == 0 || !GuestReadable(out, answer.size())) {
+    if (!have) {
       *result = 0x8AC81001u; // PENDING_RESULTS
       say("dequeue", *result);
       return true;
@@ -24289,6 +24517,20 @@ bool DispatchAudioChannel(const Import& import, const std::string& name, FEXCore
       say("dsp-activate", *result);
       return true;
     }
+    {
+      std::lock_guard Lock(AudioChannelLock());
+      auto found = AudioDsps().find(connection);
+      if (found == AudioDsps().end()) {
+        *result = 0x80070057u; // E_INVALIDARG
+        say("dsp-activate", *result);
+        return true;
+      }
+      if (found->second.Active >= found->second.MaxStreams) {
+        *result = 0x8007000Eu; // E_OUTOFMEMORY
+        say("dsp-activate", *result);
+        return true;
+      }
+    }
     const uint64_t status = GuestMalloc(16);
     if (status == 0) {
       *result = 0x8007000Eu; // E_OUTOFMEMORY
@@ -24301,6 +24543,7 @@ bool DispatchAudioChannel(const Import& import, const std::string& name, FEXCore
       std::lock_guard Lock(AudioChannelLock());
       auto found = AudioDsps().find(connection);
       if (found == AudioDsps().end() || found->second.Active >= found->second.MaxStreams) {
+        GuestFree(status);
         *result = 0x8007000Eu;
         say("dsp-activate", *result);
         return true;
@@ -24331,10 +24574,8 @@ bool DispatchAudioChannel(const Import& import, const std::string& name, FEXCore
       say("dsp-submit", *result);
       return true;
     }
-    uint64_t status = 0;
-    uint32_t frames = 0;
-    uint32_t channels = 0;
     uint32_t ticket = 0;
+    bool found_stream = false;
     {
       std::lock_guard Lock(AudioChannelLock());
       for (auto& row : AudioDsps()) {
@@ -24342,24 +24583,24 @@ bool DispatchAudioChannel(const Import& import, const std::string& name, FEXCore
         if (found != row.second.Streams.end()) {
           found->second.Submitted += 1;
           ticket = found->second.Submitted;
-          status = found->second.Status;
-          frames = found->second.Frames;
-          channels = found->second.Channels;
+          const uint64_t samples = static_cast<uint64_t>(found->second.Frames) * found->second.Channels;
+          if (output != 0 && samples != 0 && samples <= 0x100000 && GuestReadable(output, samples * 4)) {
+            memset(reinterpret_cast<void*>(output), 0, samples * 4);
+          }
+          if (found->second.Status != 0) {
+            uint32_t block[4] = {ticket, ticket, 0, 0};
+            memcpy(reinterpret_cast<void*>(found->second.Status), block, sizeof(block));
+          }
+          found_stream = true;
           break;
         }
       }
     }
-    if (status == 0) {
+    if (!found_stream) {
       *result = 0x80070057u;
       say("dsp-submit", *result);
       return true;
     }
-    const uint64_t samples = static_cast<uint64_t>(frames) * channels;
-    if (output != 0 && samples != 0 && samples <= 0x100000 && GuestReadable(output, samples * 4)) {
-      memset(reinterpret_cast<void*>(output), 0, samples * 4);
-    }
-    uint32_t block[4] = {ticket, ticket, 0, 0};
-    memcpy(reinterpret_cast<void*>(status), block, sizeof(block));
     if (ticket_out != 0 && GuestReadable(ticket_out, 4)) {
       memcpy(reinterpret_cast<void*>(ticket_out), &ticket, 4);
     }
@@ -24369,6 +24610,13 @@ bool DispatchAudioChannel(const Import& import, const std::string& name, FEXCore
       fflush(stdout);
     }
     *result = 0;
+    return true;
+  }
+  if (dsp && (name == "XDspGetResultCount" || name == "XDspDequeueResult" || name == "XDspEnqueueCommand")) {
+    // chad.dll exports no such functions on this build; if one is ever reached, say so instead of
+    // answering S_OK with the out-parameter untouched.
+    *result = 0x80004001u; // E_NOTIMPL
+    say("dsp-unsupported", *result);
     return true;
   }
   if (dsp && name == "XDspDeactivate") {
