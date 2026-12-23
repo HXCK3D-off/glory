@@ -27143,6 +27143,17 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
     // (`AddUser` begin and result) is the one part that is not a translation: this loader has no XAsync
     // state machine, so it reports E_NOTIMPL rather than completing a block it cannot complete.
     if (import.Module == "xgameruntime.QueryApiImpl" && slot == 29) {
+      // The task-queue provider's object (073b7dcb) has 31 slots in the reference and
+      // slot 29 (0xe8) is `m_check_thread`: a no-op that returns nothing and writes
+      // nothing. The title calls it with `this` alone -- rdx and r8 still hold the
+      // QueryApiImpl arguments -- and ignores the result, then releases the object.
+      // The generic arm below read those leftovers as (id, out), minted an object and
+      // wrote it through the title's own stack slot, overwriting the object pointer the
+      // title then released. Answer it as the reference does: nothing written, S_OK.
+      if (ClassOfObject(Arg(State, 0)) == "073b7dcb-1fcf-4030-94be-e3c9eb623428") {
+        *result = 0;
+        return true;
+      }
       const uint64_t id = Arg(State, 1);
       const uint64_t out = Arg(State, 2);
       static const uint8_t kUserProvider[16] = {0x77,0xd1,0xac,0x01,0xf9,0x91,0x63,0x47,0xa3,0x8e,0xcc,0xbb,0x55,0xce,0x32,0xe0};
