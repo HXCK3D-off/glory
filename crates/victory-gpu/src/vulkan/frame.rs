@@ -77,6 +77,23 @@ pub fn pc_full_page() -> bool {
 static PUSHED_BLOCK: std::sync::Mutex<[u8; 160]> = std::sync::Mutex::new([0u8; 160]);
 static PUSHED_TAG: AtomicU64 = AtomicU64::new(0);
 
+/// `VICTORY_BASE_FROM_WINDOW=1`: fill the block's base pair (words 8..9) with the data window's own
+/// page, so a base-relative module's `VA - base` lands inside the 64 KiB the title writes instead of
+/// past the end of the arena. Off by default, and only where the pair is still zero.
+fn base_from_window() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_BASE_FROM_WINDOW").ok().as_deref() == Some("1"))
+}
+
+/// `VICTORY_BIAS_IN_BLOCK=1`: write the pair at bytes 4..12 (words 1 and 2) with the two's complement of the
+/// bound window's page base. The painter's module adds that pair to the address it holds and shifts the sum right by
+/// two to index the storage buffer at binding 31, so the pair is a bias, not a base: with it zero the index walks off a
+/// 64 KiB binding, and with it the window's own start it is 0. Off by default.
+fn bias_in_block() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_BIAS_IN_BLOCK").ok().as_deref() == Some("1"))
+}
+
 fn record_pushed_block(block: &[u8; 160]) {
     if let Ok(mut held) = PUSHED_BLOCK.lock() {
         *held = *block;
@@ -106,6 +123,39 @@ fn pushed_block() -> ([u8; 160], u64) {
 pub fn pc_from_page() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("GDK_PC_FROM_PAGE").ok().as_deref() == Some("1"))
+}
+
+/// `GDK_LATEFRAME=1`: the painter prints below spend their whole budget in the first frames of the pass, which is
+/// exactly the frames the title reached while it was stuck on the claim that froze its UI thread. This lets one sample
+/// of the same readings fire at 30, 60, 90, 120, 180 and 240 seconds, so a frame the title reaches after it is past that wait can be
+/// put beside the ones it reached before. Returns the mark (30, 60 or 90) exactly once each, and 0 otherwise; with the
+/// switch unset it is always 0 and nothing else changes.
+fn late_frame_slot() -> u32 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("GDK_LATEFRAME").is_some()) {
+        return 0;
+    }
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static USED: AtomicU64 = AtomicU64::new(0);
+    let seconds = START.get_or_init(std::time::Instant::now).elapsed().as_secs();
+    for (mark, bit) in [(30u64, 1u64), (60, 2), (90, 4), (120, 8), (180, 16), (240, 32)] {
+        if seconds >= mark && USED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            return mark as u32;
+        }
+    }
+    0
+}
+
+/// FNV-1a over a block, so a line can carry forty dwords and still be checked by arithmetic.
+fn block_hash(words: &[u32]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for word in words {
+        for byte in word.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    hash
 }
 
 /// `GDK_WINDOW_FROM_PAGES=1`: fill the console window from a page the console's own writers wrote,
@@ -144,6 +194,78 @@ fn srv_format_of(handle: u64) -> Option<(u32, u32)> {
 /// `GDK_TEXEL_FORMAT=<name>`: the format a sampled texel buffer is bound with when the title's own
 /// declaration cannot be read. A labelled guess, printed with the format it used, is a search; a
 /// silent one is a lie, and the difference is the `texel-format:` line.
+/// `VICTORY_TYPELESS_VIEW=1`: bind a typeless buffer descriptor with the concrete format its shader's own load
+/// implies, and print the choice. Where the shader does not determine one the slot is refused and says so.
+pub fn typeless_view() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TYPELESS_VIEW").is_some())
+}
+
+/// A Vulkan format that names no channel type: the view built over it must choose one, and the shader is what chooses.
+pub fn typeless_format(format: vk::Format) -> bool {
+    // Vulkan's typeless members are R8_TYPELESS(0x00000028=40) through R32G32B32A32_TYPELESS(0x0000005a=90) in the
+    // standard enumeration; ash exposes them under their full names in some versions and not others, so the test is on
+    // the numbers rather than on the names.
+    matches!(
+        format.as_raw(),
+        40 | 41 | 42 | 43 | 44 | 45 | 90 | 91 | 92 | 93 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 103
+    )
+}
+
+/// `VICTORY_VS_STANDIN=1`: a control. Every draw runs the title's own fragment stage through a pass-through vertex
+/// stage of ours, so a picture says whether the vertex stage's output is the fault or something downstream of it.
+/// One `f16` bit pattern as an `f32`, for reading back what a half round-trip makes of a varying's bytes.
+fn f16_to_f32(half: u16) -> f32 {
+    let sign = if half & 0x8000 != 0 { -1.0f32 } else { 1.0 };
+    let exponent = ((half >> 10) & 0x1f) as i32;
+    let mantissa = (half & 0x3ff) as f32;
+    if exponent == 0 {
+        return sign * mantissa / 1024.0 * 2.0f32.powi(-14);
+    }
+    if exponent == 0x1f {
+        return if mantissa == 0.0 { sign * f32::INFINITY } else { f32::NAN };
+    }
+    sign * (1.0 + mantissa / 1024.0) * 2.0f32.powi(exponent - 15)
+}
+
+pub static FRAME_ENDS: AtomicU64 = AtomicU64::new(0);
+/// How many draws this frame has reached, for the `VICTORY_SKIP_DRAW` control.
+static DRAWS_THIS_FRAME: AtomicU64 = AtomicU64::new(0);
+pub static FRAME_SUBMITS: AtomicU64 = AtomicU64::new(0);
+
+pub fn vs_standin() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VS_STANDIN").is_some())
+}
+
+/// `VICTORY_PC_PATTERN=ones|triangle`: a control, not a measurement. The push block is replaced with a known pattern
+/// so a picture can say whether the block is the position's input at all. Every line it prints says `CONTROL=yes` and
+/// `title_wrote=no` so it can never be counted as the title's own work.
+pub fn pc_pattern_mode() -> Option<&'static str> {
+    static ON: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_PC_PATTERN").ok().as_deref() {
+        Some("ones") => Some("ones"),
+        Some("triangle") => Some("triangle"),
+        _ => None,
+    })
+}
+
+/// `VICTORY_LAYOUT_FROM_MODULE=1`: build a state's vertex elements from its compiled module's own `Input`
+/// declarations when the title's layout array carries none. The locations and types are the title's; only the packing
+/// is ours, and it is printed against the title's own stride so a disagreement cannot pass silently.
+pub fn layout_from_module() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAYOUT_FROM_MODULE").is_some())
+}
+
+/// `VICTORY_FOREIGN_VIEW=1`: bind a texel descriptor whose address is not a resource this host holds to the title's
+/// own bytes at that address, when that address is memory this host can read. Default off, and every bind it makes
+/// prints its address, its size and where the size came from, so a bind that is a guess is labelled as one.
+pub fn foreign_view() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FOREIGN_VIEW").is_some())
+}
+
 pub fn texel_format_override() -> Option<(&'static str, vk::Format)> {
     static ON: std::sync::OnceLock<Option<(&'static str, vk::Format)>> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -167,6 +289,146 @@ fn list_slot_counts() -> &'static std::sync::Mutex<std::collections::HashMap<u32
     SLOTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+/// The loader's own slot names (`SlotName` in `loader.cpp`), carried here so a record this host has no arm
+/// for still prints the name its index has. Two lists disagreeing is worse than one list: these numbers are
+/// the loader's exactly, and an index it does not name reads `unknown` here too.
+pub fn slot_name(slot: u32) -> &'static str {
+    match slot {
+        9 => "Close",
+        10 => "Reset",
+        12 => "DrawInstanced",
+        13 => "DrawIndexedInstanced",
+        14 => "Dispatch",
+        15 => "CopyBufferRegion",
+        16 => "CopyTextureRegion",
+        17 => "CopyResource",
+        20 => "IASetPrimitiveTopology",
+        21 => "RSSetViewports",
+        22 => "RSSetScissorRects",
+        23 => "OMSetBlendFactor",
+        24 => "OMSetStencilRef",
+        25 => "SetPipelineState",
+        26 => "ResourceBarrier",
+        32 => "SetDescriptorHeaps",
+        34 => "SetGraphicsRootSignature",
+        36 => "SetGraphicsRootDescriptorTable",
+        38 => "SetGraphicsRoot32BitConstant",
+        40 => "SetGraphicsRoot32BitConstants",
+        42 => "SetGraphicsRootConstantBufferView",
+        44 => "SetGraphicsRootShaderResourceView",
+        46 => "SetGraphicsRootUnorderedAccessView",
+        47 => "IASetIndexBuffer",
+        48 => "IASetVertexBuffers",
+        50 => "OMSetRenderTargets",
+        51 => "ClearDepthStencilView",
+        52 => "ClearRenderTargetView",
+        71 => "write32",
+        72 => "write64",
+        73 => "wait32",
+        74 => "wait64",
+        131 => "sync",
+        139 => "ResetX",
+        146 => "barriergroups",
+        _ => "unknown",
+    }
+}
+
+/// The first occurrence of an index the loader does not name: its six argument words, the list it was in and
+/// the frame. An unnamed call with its arguments is identifiable; without them it is only a number.
+type UnknownRecord = ([u64; 6], usize, u64);
+
+fn unknown_records() -> &'static std::sync::Mutex<std::collections::HashMap<u32, UnknownRecord>> {
+    static FIRST: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u32, UnknownRecord>>> =
+        std::sync::OnceLock::new();
+    FIRST.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Notes one record whose index no table names, and prints it the first time it is seen: the args, the list's
+/// command count beside it, and every argument that lands inside a resource this host recorded.
+fn note_unknown_record(
+    slot: u32,
+    args: &[u64],
+    commands: usize,
+    frame: u64,
+    resources: &HashMap<u64, Resource>,
+) {
+    let mut first = [0u64; 6];
+    for (at, arg) in args.iter().take(6).enumerate() {
+        first[at] = *arg;
+    }
+    let fresh = {
+        let mut held = unknown_records().lock().expect("the unknown-record table");
+        if held.contains_key(&slot) {
+            false
+        } else {
+            if held.len() < 64 {
+                held.insert(slot, (first, commands, frame));
+            }
+            true
+        }
+    };
+    if !fresh {
+        return;
+    }
+    let args_text: String = first
+        .iter()
+        .map(|arg| format!("0x{arg:x}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let touches: Vec<String> = first
+        .iter()
+        .filter(|arg| **arg > 0x1_0000)
+        .filter_map(|arg| containing_id(resources, *arg))
+        .map(|(id, entry)| {
+            format!(
+                "0x{id:x}:{}:va0x{:x}",
+                if entry.is_buffer() { "buffer" } else { "texture" },
+                entry.address
+            )
+        })
+        .collect();
+    tracing::warn!(
+        frame,
+        index = slot,
+        commands,
+        first = %args_text,
+        touches = %if touches.is_empty() { "none".to_owned() } else { touches.join(",") },
+        "unknown-record: an index no table names, at its first occurrence — the call's own six arguments"
+    );
+}
+
+/// One root-slot call that set `table` or `root_srv`: the number, the loader's own name for that number, the six
+/// argument words and which of them the host took the pointer from. A pointer chosen by argument index is a guess
+/// until the call's own name says the slot means a descriptor table; `agrees` is that comparison and is the only
+/// reason to keep calling the value a table.
+fn note_call_set(slot: u32, args: &[u64; 6], chosen: usize, expected: &'static str) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    const CAP: u64 = 16;
+    if SAID.fetch_add(1, Ordering::Relaxed) >= CAP {
+        return;
+    }
+    let loader_name = slot_name(slot);
+    let name = if loader_name == "unknown" { "unnamed" } else { loader_name };
+    let argv = args
+        .iter()
+        .take(3)
+        .map(|word| format!("0x{word:x}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    tracing::warn!(
+        slot,
+        name = %name,
+        name_source = "our-copy-of-the-loaders-slot-table",
+        args = args.len(),
+        argv = %argv,
+        chosen,
+        value = format_args!("0x{:x}", args[chosen]),
+        expected,
+        agrees = name == expected,
+        "call-set: the call that set this pointer, its own name, and which argument it came from"
+    );
+}
+
 /// Prints that histogram once, descending, bounded at 64 rows.
 pub fn print_list_slots(frame: u64) {
     let counts = list_slot_counts().lock().expect("the list-slot census lock");
@@ -182,6 +444,227 @@ pub fn print_list_slots(frame: u64) {
         frame,
         slots = ranked.len(),
         "list-slots: the list slots this host does not handle, descending — {text}"
+    );
+}
+
+/// Every op this host has seen name a resource, counted per kind. The question this answers is the
+/// one no per-draw instrument could: who writes a resource the frame reads, and do we run that op?
+/// Every record that reached the replay, and the ones with no arm — the two numbers a census of
+/// unrecognised records stands on. The per-index counts live in `list_slot_counts`, filled from the
+/// fallback arm, so the unnamed set here and the histogram there are the same set by construction.
+static RECORDS_SEEN: AtomicU64 = AtomicU64::new(0);
+static ROOT_UAV_RECORDS: AtomicU64 = AtomicU64::new(0);
+
+/// Every command-list record index with no arm in this host, exact, plus one total. `at` is where the line
+/// was taken (`frame` or `end`): the same census printed at two moments is two measurements, and the later
+/// one is the whole run. An index is printed with its count only: this host has no name for it, and the
+/// loader's table is a different table.
+/// How many records the lists carried for the three root-constant calls, counted by walking the
+/// recorded lists themselves rather than by asking the executed-slot census: two instruments whose
+/// disagreement is the finding, because a counter that never fires and a command that never arrives
+/// look identical from one of them.
+static ROOT_API_RECORDS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+/// One record of a list, counted by its slot: (38, 40, 42).
+pub fn count_root_api(slot: u32) {
+    for (at, wanted) in [38u32, 40, 42].iter().enumerate() {
+        if slot == *wanted {
+            ROOT_API_RECORDS[at].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The three root-descriptor setters, counted where every record passes and where the address is
+/// stored: CBV (42), SRV (44) and UAV (46), in that order.
+static ROOT_DESC_RECORDS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static ROOT_DESC_STORED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static ROOT_DESC_DISTINCT: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+static ROOT_DESC_LAST: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+/// One root-descriptor record: the count, whether it carried an address, and the distinct addresses it
+/// named. `applied` is deliberately absent from this instrument: this host records the address on the
+/// list and uses it when it builds a state, and nothing here counts the bind, so a zero would be a
+/// claim the instrument cannot make.
+pub fn count_root_descriptor(slot: u32, address: u64) {
+    let at = match slot {
+        42 => 0usize,
+        44 => 1,
+        46 => 2,
+        _ => return,
+    };
+    ROOT_DESC_RECORDS[at].fetch_add(1, Ordering::Relaxed);
+    if address != 0 {
+        ROOT_DESC_STORED[at].fetch_add(1, Ordering::Relaxed);
+        ROOT_DESC_LAST[at].store(address, Ordering::Relaxed);
+        let mut held = ROOT_DESC_DISTINCT.lock().unwrap_or_else(|error| error.into_inner());
+        if !held.contains(&address) && held.len() < 4096 {
+            held.push(address);
+        }
+    }
+}
+
+/// `(records, stored, distinct, last)` for CBV, SRV and UAV.
+pub fn root_descriptor_counts() -> [(u64, u64, usize, u64); 3] {
+    let held = ROOT_DESC_DISTINCT.lock().unwrap_or_else(|error| error.into_inner());
+    let distinct = held.len();
+    [
+        (
+            ROOT_DESC_RECORDS[0].load(Ordering::Relaxed),
+            ROOT_DESC_STORED[0].load(Ordering::Relaxed),
+            distinct,
+            ROOT_DESC_LAST[0].load(Ordering::Relaxed),
+        ),
+        (
+            ROOT_DESC_RECORDS[1].load(Ordering::Relaxed),
+            ROOT_DESC_STORED[1].load(Ordering::Relaxed),
+            distinct,
+            ROOT_DESC_LAST[1].load(Ordering::Relaxed),
+        ),
+        (
+            ROOT_DESC_RECORDS[2].load(Ordering::Relaxed),
+            ROOT_DESC_STORED[2].load(Ordering::Relaxed),
+            distinct,
+            ROOT_DESC_LAST[2].load(Ordering::Relaxed),
+        ),
+    ]
+}
+
+/// Per slot, how many of its argument words are plausible user data: a float in [-8, 8] or a small
+/// integer. A root-constant write carrying a transformation or a quad stands out as many float-shaped
+/// words in one command, and that is the shape a name table cannot hide.
+static ARG_SHAPE: std::sync::Mutex<Vec<(u32, u64, u64, u64, [u64; 6])>> = std::sync::Mutex::new(Vec::new());
+
+pub fn count_arg_shape(slot: u32, args: &[u64; 6]) {
+    let floats = args
+        .iter()
+        .filter(|word| {
+            let value = f32::from_bits(**word as u32);
+            value.is_finite() && value != 0.0 && value.abs() <= 8.0
+        })
+        .count() as u64;
+    let small = args
+        .iter()
+        .filter(|word| **word <= 0xFFFF)
+        .count() as u64;
+    let mut held = ARG_SHAPE.lock().unwrap_or_else(|error| error.into_inner());
+    if held.len() < 512 || held.iter().any(|(seen, _, _, _, _)| *seen == slot) {
+        match held.iter_mut().find(|(seen, _, _, _, _)| *seen == slot) {
+            Some((_, records, float_words, small_ints, sample)) => {
+                *records += 1;
+                *float_words += floats;
+                *small_ints += small;
+                if floats > 2 {
+                    *sample = *args;
+                }
+            }
+            None => held.push((slot, 1, floats, small, if floats > 2 { *args } else { [0; 6] })),
+        }
+    }
+}
+
+/// The slots ranked by float-shaped argument words, with the count of records behind each.
+pub fn arg_shape_rows(limit: usize) -> Vec<(u32, u64, u64, u64, [u64; 6])> {
+    let held = ARG_SHAPE.lock().unwrap_or_else(|error| error.into_inner());
+    let mut rows: Vec<(u32, u64, u64, u64, [u64; 6])> = held
+        .iter()
+        .map(|(slot, records, floats, small, sample)| (*slot, *records, *floats, *small, *sample))
+        .collect();
+    rows.sort_by(|left, right| right.2.cmp(&left.2).then(left.0.cmp(&right.0)));
+    rows.truncate(limit);
+    rows
+}
+
+/// The three counts as the lists carried them, in the order 38, 40, 42.
+pub fn root_api_records() -> (u64, u64, u64) {
+    (
+        ROOT_API_RECORDS[0].load(Ordering::Relaxed),
+        ROOT_API_RECORDS[1].load(Ordering::Relaxed),
+        ROOT_API_RECORDS[2].load(Ordering::Relaxed),
+    )
+}
+
+pub fn print_record_census(frame: u64, at: &'static str) {
+    let records = RECORDS_SEEN.load(Ordering::Relaxed);
+    let root_uav = ROOT_UAV_RECORDS.load(Ordering::Relaxed);
+    let counts = list_slot_counts().lock().expect("the list-slot census lock");
+    let mut ranked: Vec<(u32, u64)> = counts.iter().map(|(slot, count)| (*slot, *count)).collect();
+    ranked.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
+    let distinct = ranked.len();
+    let unnamed = ranked.iter().map(|(_, count)| *count).sum::<u64>();
+    const ROWS: usize = 64;
+    tracing::warn!(
+        frame,
+        at,
+        rows = distinct.min(ROWS),
+        distinct,
+        unnamed,
+        capped = if distinct > ROWS { "yes" } else { "no" },
+        "record-census: every command-list record index this host has no arm for, count exact"
+    );
+    for (index, count) in ranked.iter().take(ROWS) {
+        tracing::warn!(
+            frame,
+            at,
+            index,
+            count,
+            name = %slot_name(*index),
+            "record-census: an index this host has no arm for, and how many records carried it"
+        );
+    }
+    {
+        // The five indices no table names are the ones a census of "what did we ignore" cannot describe: the
+        // call's own arguments, recorded at its first occurrence, are the only identity it has.
+        let firsts = unknown_records().lock().expect("the unknown-record table").clone();
+        // 70 first: it is the only one of these in a memory-touching family, and a reader should not have to
+        // scan for it.
+        let unnamed: Vec<(u32, u64)> = ranked
+            .iter()
+            .filter(|(index, _)| slot_name(*index) == "unknown")
+            .map(|(index, count)| (*index, *count))
+            .collect();
+        let ordered: Vec<(u32, u64)> = unnamed
+            .iter()
+            .filter(|(index, _)| *index == 70)
+            .chain(unnamed.iter().filter(|(index, _)| *index != 70))
+            .copied()
+            .collect();
+        for (index, count) in ordered {
+            let first = firsts.get(&index);
+            tracing::warn!(
+                frame,
+                at,
+                index,
+                count,
+                commands = first.map(|(_, commands, _)| *commands).unwrap_or(0),
+                at_frame = first.map(|(_, _, at_frame)| *at_frame).unwrap_or(0),
+                first = %first
+                    .map(|(args, _, _)| {
+                        args.iter()
+                            .map(|arg| format!("0x{arg:x}"))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_else(|| "unrecorded".to_owned()),
+                "unknown-record: an index no table names, its true count, and the arguments of its first occurrence"
+            );
+        }
+    }
+    tracing::warn!(
+        frame,
+        at,
+        distinct,
+        records,
+        named = records.saturating_sub(unnamed),
+        unnamed,
+        root_uav,
+        "record-census-total: every record replayed, split by whether this host has an arm for its index"
+    );
+    tracing::warn!(
+        frame,
+        at,
+        name = "RootUnav",
+        count = root_uav,
+        "unbound-named: a record this host names, counts and never binds — a name is not a path"
     );
 }
 
@@ -428,7 +911,7 @@ fn enumerate_draw(
     }
     if let Some(table) = table {
         for slot in 0..64u64 {
-            let at = read_u64(read, table.wrapping_add(slot * 32).wrapping_add(8)).unwrap_or(0);
+            let at = record_u64(read, table.wrapping_add(slot * heap_stride_at(table)), 8).unwrap_or(0);
             if at == 0 {
                 continue;
             }
@@ -537,6 +1020,14 @@ fn enumerate_draw(
 pub fn arena_zero() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_ARENA_ZERO").is_some())
+}
+
+/// `VICTORY_WINDOW_FROM_WRITERS=1`: when nothing has resolved a page for the console window -- no captured view, no
+/// root SRV, no walk -- fill it from the page the title's own writers aimed at most: the only page in the run that the
+/// title is known to have written. A measurement, not a claim: the judge says whether that page is the module's data.
+pub fn window_from_writers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_FROM_WRITERS").is_some())
 }
 
 static ARENA_ID: AtomicU64 = AtomicU64::new(0);
@@ -677,6 +1168,85 @@ fn note_frame_loop(read: Reader<'_>, present: u64) {
         "frame-loop: presents, draws, the ring page the frame's root SRV names, and whether it holds anything"
     );
     print_arena_line();
+}
+
+/// Every dword of a resource, counted once: how many are nonzero, and where the first and the last of
+/// them sit.
+///
+/// A prefix is not a picture. The texel a fragment samples can be the last four bytes of the image —
+/// on the state that samples binding 0 it is byte 33 177 596 of 33 177 600 — so the count that answers
+/// "is this texture zero" has to cover the whole resource, and the first nonzero offset is what says
+/// whether the picture is where the shader looks or somewhere the prefix never reached.
+///
+/// The read goes through the loader's own reader rather than a slice, because a range this host cannot
+/// read must stop the scan and say how far it got, not fault the guest. `scanned` is carried beside the
+/// count for that reason: a scan that stopped early is not a scan that found nothing.
+fn scan_resource(read: Reader<'_>, address: u64, bytes: u64) -> (u64, u64, Option<u64>, Option<u64>) {
+    const CHUNK: usize = 64 * 1024;
+    if address == 0 || bytes < 4 {
+        return (0, 0, None, None);
+    }
+    let mut buffer = vec![0u8; CHUNK];
+    let mut scanned = 0u64;
+    let mut nonzero = 0u64;
+    let mut first = None;
+    let mut last = None;
+    while scanned < bytes {
+        let want = (((bytes - scanned) as usize).min(CHUNK)) & !3;
+        if want == 0 {
+            break;
+        }
+        let slice = &mut buffer[..want];
+        if !read(address + scanned, slice) {
+            break;
+        }
+        for (index, word) in slice.chunks_exact(4).enumerate() {
+            if u32::from_le_bytes([word[0], word[1], word[2], word[3]]) != 0 {
+                nonzero += 1;
+                let offset = scanned + index as u64 * 4;
+                if first.is_none() {
+                    first = Some(offset);
+                }
+                last = Some(offset);
+            }
+        }
+        scanned += want as u64;
+    }
+    (scanned, nonzero, first, last)
+}
+
+/// The whole-resource scan, taken once per resource.
+///
+/// More than one arm reaches the same resource — the upload arm and the title-bytes arm both print
+/// what the image holds — and a 33 MB read repeated per arm is a cost the window pays for nothing.
+fn scan_once(
+    resource: u64,
+    read: Reader<'_>,
+    address: u64,
+    bytes: u64,
+) -> (u64, u64, Option<u64>, Option<u64>) {
+    static SEEN: std::sync::Mutex<Vec<(u64, (u64, u64, Option<u64>, Option<u64>))>> =
+        std::sync::Mutex::new(Vec::new());
+    if let Ok(seen) = SEEN.lock()
+        && let Some((_, row)) = seen.iter().find(|(id, _)| *id == resource)
+    {
+        return *row;
+    }
+    let row = scan_resource(read, address, bytes);
+    if let Ok(mut seen) = SEEN.lock()
+        && seen.len() < 256
+    {
+        seen.push((resource, row));
+    }
+    row
+}
+
+/// An offset as the log carries it: the number, or `none` where nothing was nonzero. A zero would
+/// read as "the first nonzero dword is at byte 0", which is a different fact.
+fn at_or_none(offset: Option<u64>) -> String {
+    offset
+        .map(|at| at.to_string())
+        .unwrap_or_else(|| "none".to_owned())
 }
 
 /// What a copy named, with the argument semantics read off the loader's own slot table rather than assumed:
@@ -850,6 +1420,67 @@ use ash::vk;
 
 use super::pipeline::{self, D3d12Blend, D3d12Depth, D3d12Raster, Graphics, Output, Stage, State, Target as Pass};
 use super::{Image, descriptor};
+
+/// `VICTORY_STORAGE_DESCRIPTOR=1`: take a storage binding's address from the descriptor the title wrote,
+/// instead of a window this host guessed. Off, the arm behaves exactly as it did before this switch existed.
+/// `VICTORY_IMAGE_UPLOAD=1`: a sampled slot whose descriptor names a resource this host recorded reads **the
+/// title's own bytes**, uploaded at that resource's own extent, before this port considers its own image for a
+/// target. Off, the arm keeps the order it had: a resource the port has drawn into is sampled from the port.
+/// `VICTORY_IMAGE_FROM_TABLE=1`: an image binding whose name came from a root SRV that is a buffer is named by
+/// the descriptor table entry at its own ordinal instead. `SetGraphicsRootShaderResourceView` names a resource
+/// — the title's own buffer — and for an image binding that is not the image; the table entry is where the
+/// image lives, and this host already decodes those entries.
+fn image_from_table() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_IMAGE_FROM_TABLE").is_some())
+}
+
+fn image_upload() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_IMAGE_UPLOAD").is_some())
+}
+
+/// Why a sampled slot was left unwritten, counted by the same words the per-state line already prints: a
+/// capped print is not a count, so the totals beside every slot are what a window is judged on.
+fn fill_whys() -> &'static std::sync::Mutex<Vec<(String, u64)>> {
+    static WHYS: std::sync::OnceLock<std::sync::Mutex<Vec<(String, u64)>>> = std::sync::OnceLock::new();
+    WHYS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn note_fill_why(why: &str) {
+    if let Ok(mut held) = fill_whys().lock() {
+        match held.iter_mut().find(|(seen, _)| seen == why) {
+            Some((_, count)) => *count += 1,
+            None => {
+                if held.len() < 32 {
+                    held.push((why.to_owned(), 1));
+                }
+            }
+        }
+    }
+}
+
+fn fill_whys_text() -> String {
+    fill_whys()
+        .lock()
+        .ok()
+        .map(|held| {
+            let mut rows = held.clone();
+            rows.sort_by(|a, b| b.1.cmp(&a.1));
+            rows
+                .iter()
+                .map(|(why, count)| format!("{}:{}", why, count))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .map(|text| if text.is_empty() { "none".to_owned() } else { text })
+        .unwrap_or_else(|| "none".to_owned())
+}
+
+fn storage_descriptor() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STORAGE_DESCRIPTOR").is_some())
+}
 
 /// The slots this executor acts on, by the Xbox list's numbering (the table the
 /// Windows host installs, `crate::list`): the console's own methods start at
@@ -1212,17 +1843,135 @@ pub fn snapshot_layout(bytes: &[u8], kind: PipelineKind, read: Reader<'_>) -> Op
     if at <= 0x10000 || count == 0 {
         return None;
     }
-    let mut out = vec![0u8; count as usize * 32];
-    if !read(at, &mut out) {
+    let mut raw = vec![0u8; count as usize * 32];
+    if !read(at, &mut raw) {
         return None;
+    }
+    // The semantic name is an `LPCSTR` the title owns and promises only for the duration of this
+    // call, so it is copied here, beside the element it belongs to: 64 bytes per element, the
+    // title's own 32 verbatim and then the name, NUL-padded. Without it the mapping has no
+    // right-hand side -- the compiled module is stripped (`OpName=0`, `OpString=0` in both
+    // stages), so the name is the only thing that can be matched against the shader's own DXBC
+    // input signature, and a name read at build time is a name read after the title freed it.
+    let mut out = Vec::with_capacity(count as usize * 64);
+    for row in raw.chunks_exact(32) {
+        out.extend_from_slice(row);
+        let pointer = u64::from_le_bytes(row[0..8].try_into().expect("eight bytes"));
+        let mut name = [0u8; 32];
+        if pointer != 0 {
+            let mut buffer = [0u8; 32];
+            if read(pointer, &mut buffer) {
+                let end = buffer.iter().position(|byte| *byte == 0).unwrap_or(buffer.len());
+                name[..end].copy_from_slice(&buffer[..end]);
+            }
+        }
+        out.extend_from_slice(&name);
     }
     Some(out)
 }
 
+/// The semantic each element carries, in layout order: `(name, semantic index)`. Empty when the
+/// snapshot predates the name being copied, which is a fallback the caller must print rather than
+/// assume away.
+pub fn snapshot_names(snapshot: &[u8]) -> Vec<(String, u32)> {
+    snapshot
+        .chunks_exact(64)
+        .map(|element| {
+            let index = u32::from_le_bytes(element[8..12].try_into().expect("four bytes"));
+            let end = element[32..].iter().position(|byte| *byte == 0).unwrap_or(32);
+            (String::from_utf8_lossy(&element[32..32 + end]).into_owned(), index)
+        })
+        .collect()
+}
+
+/// The shader's own input signature, in declaration order: `(semantic name, semantic index,
+/// system value, mask)`. The entry at position `i` is the shader's input location `i`.
+///
+/// The compiled module carries no names at all -- `OpName=0` and `OpString=0` in both stages --
+/// so this chunk is the only place the shader says which semantic it wants at which location.
+/// A DXBC container is `DXBC`, a 16-byte hash, a version, a total size at `+24` and a chunk count
+/// at `+28`, then that many offsets. The signature chunk is `ISGN` (SM5.0) or `ISG1` (SM5.1):
+/// element count at `+8`, elements at `+12` with a 32-byte stride, each
+/// `SemanticNameOffset(4) SemanticIndex(4) SystemValueType(4) ComponentType(4) Register(4)
+/// Mask(1) ReadWriteMask(1) Stream(1) MinPrecision(1)` and 8 bytes this host does not read.
+///
+/// The 12-byte header and the 32-byte stride were measured against two of the title's own blobs
+/// (`PB38-vertex-d2a238740e50f037.bin` and `PB38-vertex-e5fcb71cbca948c4.bin`), by searching
+/// `header ∈ 4..24` and `stride ∈ 20..36` for the one pair that returned all of
+/// `POSITION0, COLOR0, TEXCOORD0` as printable ASCII. They are not taken from a table.
+pub fn dxbc_input_signature(read: Reader<'_>, at: u64) -> Option<Vec<(String, u32, u32, u8)>> {
+    let mut head = [0u8; 32];
+    if !read(at, &mut head) || &head[..4] != b"DXBC" {
+        return None;
+    }
+    let count = u32::from_le_bytes(head[28..32].try_into().expect("four bytes"));
+    if count == 0 || count > 64 {
+        return None;
+    }
+    let mut offsets = vec![0u8; count as usize * 4];
+    if !read(at + 32, &mut offsets) {
+        return None;
+    }
+    for index in 0..count as usize {
+        let offset = u32::from_le_bytes(
+            offsets[index * 4..index * 4 + 4].try_into().expect("four bytes"),
+        );
+        let mut chunk = [0u8; 8];
+        if !read(at + u64::from(offset), &mut chunk) {
+            continue;
+        }
+        if &chunk[..4] != b"ISGN" && &chunk[..4] != b"ISG1" {
+            continue;
+        }
+        let size = u32::from_le_bytes(chunk[4..8].try_into().expect("four bytes"));
+        if size < 12 || size > 4096 {
+            continue;
+        }
+        let mut body = vec![0u8; size as usize];
+        if !read(at + u64::from(offset) + 8, &mut body) {
+            continue;
+        }
+        let elements = u32::from_le_bytes(body[0..4].try_into().expect("four bytes"));
+        if elements == 0 || elements > 32 {
+            continue;
+        }
+        let mut out = Vec::with_capacity(elements as usize);
+        for element in 0..elements as usize {
+            let base = 12 + element * 32;
+            if base + 24 > body.len() {
+                break;
+            }
+            let name_at = u32::from_le_bytes(body[base..base + 4].try_into().expect("four bytes"));
+            let semantic =
+                u32::from_le_bytes(body[base + 4..base + 8].try_into().expect("four bytes"));
+            let system =
+                u32::from_le_bytes(body[base + 8..base + 12].try_into().expect("four bytes"));
+            let mask = body[base + 20];
+            let start = name_at as usize;
+            let name = if start < body.len() {
+                let end = body[start..]
+                    .iter()
+                    .position(|byte| *byte == 0)
+                    .map(|found| start + found)
+                    .unwrap_or(body.len());
+                String::from_utf8_lossy(&body[start..end]).into_owned()
+            } else {
+                String::new()
+            };
+            out.push((name, semantic, system, mask));
+        }
+        if !out.is_empty() {
+            return Some(out);
+        }
+    }
+    None
+}
+
 /// The elements in a snapshot, in the same four fields `Description::elements` reads: `(format, slot, offset, class)`.
+/// The row is 64 bytes: the title's own 32 verbatim, then the semantic name. See `snapshot_layout`.
 pub fn snapshot_elements(snapshot: &[u8]) -> Vec<(u32, u32, u32, u32)> {
     snapshot
-        .chunks_exact(32)
+        .chunks_exact(64)
         .map(|element| {
             let word = |at: usize| {
                 u32::from_le_bytes(element[at * 4..at * 4 + 4].try_into().expect("four bytes"))
@@ -1542,6 +2291,422 @@ pub type Translator<'a> = dyn Fn(&[u8]) -> Result<(Vec<u32>, String, bool)> + 'a
 /// A program assembled in place of one whose container carries no code: the
 /// stage (true for vertex) and the colour that state draws with.
 pub type StandIn<'a> = &'a dyn Fn(bool, [f32; 3]) -> Result<(Vec<u32>, String)>;
+
+static FRAG_PASS_PIPELINES: AtomicU64 = AtomicU64::new(0);
+static FRAG_PASS_SUBSTITUTED: AtomicU64 = AtomicU64::new(0);
+static FRAG_PASS_NOT_FRAGMENT: AtomicU64 = AtomicU64::new(0);
+static FRAG_PASS_INPUT: AtomicU64 = AtomicU64::new(0);
+static FRAG_PASS_OUTPUT: AtomicU64 = AtomicU64::new(0);
+static FRAG_PASS_DESCRIPTORS: AtomicU64 = AtomicU64::new(0);
+static FRAG_PASS_EMIT: AtomicU64 = AtomicU64::new(0);
+static FRAG_PASS_ROWS: std::sync::OnceLock<std::sync::Mutex<Vec<(u64, u64)>>> =
+    std::sync::OnceLock::new();
+
+/// True totals for the pass-through, printed on the first decisions and then decimated: a capped
+/// table is never a count, and the reasons are what makes `skipped` mean something.
+fn frag_pass_census(at: u64) {
+    if at > 8 && at % 128 != 0 {
+        return;
+    }
+    let pipelines = FRAG_PASS_PIPELINES.load(Ordering::Relaxed);
+    let substituted = FRAG_PASS_SUBSTITUTED.load(Ordering::Relaxed);
+    tracing::warn!(
+        "frag-passthrough: pipelines={pipelines} substituted={substituted} skipped={} reason=not-fragment-only:{} input-not-one-loc0:{} output-not-one-loc0:{} descriptors:{} emit:{}",
+        pipelines.saturating_sub(substituted),
+        FRAG_PASS_NOT_FRAGMENT.load(Ordering::Relaxed),
+        FRAG_PASS_INPUT.load(Ordering::Relaxed),
+        FRAG_PASS_OUTPUT.load(Ordering::Relaxed),
+        FRAG_PASS_DESCRIPTORS.load(Ordering::Relaxed),
+        FRAG_PASS_EMIT.load(Ordering::Relaxed),
+    );
+}
+
+/// MD5, so a dumped shader's log line and the file XBOX-46 reads can be proved the same bytes without a
+/// second tool on the phone. Verified against nine vectors, including the 55-, 56- and 64-byte padding edges.
+fn md5_hex(bytes: &[u8]) -> String {
+    const SHIFTS: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9,
+        14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15,
+        21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+    ];
+    let mut message = bytes.to_vec();
+    let bits = (bytes.len() as u64).wrapping_mul(8);
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&bits.to_le_bytes());
+    let (mut a0, mut b0, mut c0, mut d0) =
+        (0x6745_2301u32, 0xefcd_ab89u32, 0x98ba_dcfeu32, 0x1032_5476u32);
+    for chunk in message.chunks_exact(64) {
+        let mut words = [0u32; 16];
+        for (index, word) in words.iter_mut().enumerate() {
+            *word = u32::from_le_bytes([
+                chunk[index * 4],
+                chunk[index * 4 + 1],
+                chunk[index * 4 + 2],
+                chunk[index * 4 + 3],
+            ]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | (!b & d), i),
+                16..=31 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let f = f.wrapping_add(a).wrapping_add(K[i]).wrapping_add(words[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(f.rotate_left(SHIFTS[i]));
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = String::with_capacity(32);
+    for word in [a0, b0, c0, d0] {
+        for byte in word.to_le_bytes() {
+            out.push_str(&format!("{byte:02x}"));
+        }
+    }
+    out
+}
+
+/// `VICTORY_DUMP_SHADERS=1`: both stages of a pipeline as raw SPIR-V under the app's own files
+/// directory, named by hash and word count so a name cannot drift from its contents, each with the
+/// md5 of the bytes written — the same rule as the staged `.so` greps, applied to a shader. Capped at
+/// 32 distinct blobs with a counter for the rest, so a capped print is never a count.
+fn dump_shaders(vertex_words: &[u32], pixel_words: &[u32]) {
+    static WRITTEN: AtomicU64 = AtomicU64::new(0);
+    static SKIPPED: AtomicU64 = AtomicU64::new(0);
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<Vec<u64>>> = std::sync::OnceLock::new();
+    if std::env::var_os("VICTORY_DUMP_SHADERS").is_none() {
+        return;
+    }
+    const DIRECTORY: &str = "/data/user/0/com.victory.android/files/victory/shaders";
+    for (stage, words) in [("vertex", vertex_words), ("pixel", pixel_words)] {
+        let hash = block_hash(words);
+        if SEEN
+            .get_or_init(|| std::sync::Mutex::new(Vec::new()))
+            .lock()
+            .map(|mut seen| {
+                if seen.contains(&hash) {
+                    return false;
+                }
+                if seen.len() >= 32 {
+                    SKIPPED.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+                seen.push(hash);
+                true
+            })
+            .unwrap_or(false)
+            == false
+        {
+            continue;
+        }
+        let path = format!("{DIRECTORY}/{hash:016x}-{}.spv", words.len());
+        let mut body = Vec::with_capacity(words.len() * 4);
+        for word in words {
+            body.extend_from_slice(&word.to_le_bytes());
+        }
+        let written = std::fs::create_dir_all(DIRECTORY).and_then(|()| std::fs::write(&path, &body));
+        match written {
+            Ok(()) => {
+                WRITTEN.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    stage,
+                    path = %path,
+                    wrote = "yes",
+                    bytes = body.len(),
+                    md5 = %md5_hex(&body),
+                    fnv = format_args!("fnv:0x{hash:016x} words:{}", words.len()),
+                    "dump-shaders: this stage's own module is on disk"
+                );
+            }
+            Err(error) => tracing::warn!(
+                stage,
+                path = %path,
+                error = format_args!("{error}"),
+                "dump-shaders: this stage's module could not be written"
+            ),
+        }
+    }
+    let written = WRITTEN.load(Ordering::Relaxed);
+    let skipped = SKIPPED.load(Ordering::Relaxed);
+    if skipped > 0 && skipped % 16 == 0 {
+        tracing::warn!(
+            "dump-shaders: written={written} skipped={skipped} cap=32 directory={DIRECTORY}"
+        );
+    }
+}
+
+/// `VICTORY_FRAG_PASSTHROUGH=1`: a pipeline whose own pixel module is fragment-only, declares one
+/// Input at location 0 and one Output at location 0, and binds no descriptor at all has its pixel
+/// stage replaced by `compute::fragment_passthrough`, beside the title's own vertex module. A state
+/// that then paints proves the varying travels and the replaced module's arithmetic wrote black; a
+/// state that stays black proves the varying never arrives. Unset, nothing is counted or built and
+/// every pipeline is the one built today.
+///
+/// Every build under the switch also prints which pair it was handed -- both stages' declared
+/// interfaces with their types, the payload form, and for a 72-byte record the four slots with each
+/// blob's hash -- so a mispair (a fragment input no vertex stage writes) is a fact in the log.
+fn frag_passthrough(
+    key: u64,
+    pipeline: &PipelineState,
+    read: Reader<'_>,
+    vertex_words: &[u32],
+    vertex_entry: &str,
+    pixel_words: &[u32],
+    writes_target: Option<u64>,
+    present_watch: Option<u64>,
+) -> Option<(Vec<u32>, String)> {
+    const FRAGMENT_MODEL: u32 = 4;
+    if std::env::var_os("VICTORY_FRAG_PASSTHROUGH").is_none() {
+        return None;
+    }
+    let at = FRAG_PASS_PIPELINES.fetch_add(1, Ordering::Relaxed) + 1;
+
+    let (entries, first_model) = {
+        let mut entries = 0u32;
+        let mut model = None;
+        let mut at = 5usize;
+        while at < pixel_words.len() {
+            let opcode = pixel_words[at] & 0xFFFF;
+            let length = (pixel_words[at] >> 16) as usize;
+            if length == 0 || at + length > pixel_words.len() {
+                break;
+            }
+            if opcode == 15 && length >= 4 {
+                entries += 1;
+                if model.is_none() {
+                    model = Some(pixel_words[at + 1]);
+                }
+            }
+            at += length;
+        }
+        (entries, model)
+    };
+    let inputs = super::interface::inputs(pixel_words);
+    let outputs = super::interface::outputs(pixel_words);
+    let bound = super::reflect::module(pixel_words)
+        .map(|module| module.bindings.len())
+        .unwrap_or(usize::MAX);
+    let verdict = if entries != 1 || first_model != Some(FRAGMENT_MODEL) {
+        FRAG_PASS_NOT_FRAGMENT.fetch_add(1, Ordering::Relaxed);
+        "skipped:not-fragment-only"
+    } else if !(inputs.len() == 1 && inputs[0].0 == 0) {
+        FRAG_PASS_INPUT.fetch_add(1, Ordering::Relaxed);
+        "skipped:input-not-one-loc0"
+    } else if !(outputs.len() == 1 && outputs[0].0 == 0) {
+        FRAG_PASS_OUTPUT.fetch_add(1, Ordering::Relaxed);
+        "skipped:output-not-one-loc0"
+    } else if bound != 0 {
+        FRAG_PASS_DESCRIPTORS.fetch_add(1, Ordering::Relaxed);
+        "skipped:descriptors"
+    } else {
+        "eligible"
+    };
+
+    // Which pair this build was handed, said before what was done with it.
+    let payload = match pipeline.kind {
+        PipelineKind::Record => "record",
+        PipelineKind::Stream => "stream",
+        PipelineKind::Description => "description",
+        PipelineKind::Unknown => "unknown",
+    };
+    let mut slots = String::from("none");
+    let mut pairing = match pipeline.kind {
+        PipelineKind::Record => "record-signature-slice-is-vertex",
+        PipelineKind::Stream => "stream-subobject-tags",
+        PipelineKind::Description => "description-vs-and-ps-fields",
+        PipelineKind::Unknown => "unstated-kind",
+    };
+    if matches!(pipeline.kind, PipelineKind::Record) && pipeline.bytes.len() >= 0x48 {
+        let quad = |at: usize| u64::from_le_bytes(pipeline.bytes[at..at + 8].try_into().unwrap_or([0; 8]));
+        let word = |at: usize| u32::from_le_bytes(pipeline.bytes[at..at + 4].try_into().unwrap_or([0; 4]));
+        let mut said = Vec::new();
+        let mut signature = false;
+        for index in 0..4 {
+            let pointer = quad(0x08 + index * 0x10);
+            let len = word(0x10 + index * 0x10);
+            if pointer == 0 || len == 0 {
+                said.push(format!("slot{index}=empty"));
+                continue;
+            }
+            let mut head = [0u8; 32];
+            let read_ok = read(pointer, &mut head);
+            let container = read_ok && head[..4] == *b"DXBC";
+            let reflective = read_ok
+                && (head.windows(4).any(|w| w == b"POSI")
+                    || head.windows(4).any(|w| w == b"COLO")
+                    || head.windows(4).any(|w| w == b"TEXC"));
+            if reflective {
+                signature = true;
+            }
+            let stage = if reflective {
+                "signature"
+            } else if container {
+                "container"
+            } else if read_ok {
+                "other"
+            } else {
+                "unreadable"
+            };
+            let mut hash = String::from("fnv:unread");
+            if read_ok && len as usize <= 65536 {
+                let mut bytes = vec![0u8; len as usize];
+                if read(pointer, &mut bytes) {
+                    let words: Vec<u32> = bytes
+                        .chunks_exact(4)
+                        .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+                        .collect();
+                    hash = format!("fnv:0x{:016x}/{}", block_hash(&words), words.len());
+                }
+            }
+            said.push(format!("slot{index}=0x{pointer:x}/{len}:{stage}:{hash}"));
+        }
+        if !signature {
+            pairing = "record-first-program-is-vertex-order-only";
+        }
+        slots = said.join(" ");
+    }
+    let joined = |list: &[(u32, String)]| {
+        if list.is_empty() {
+            "none".to_owned()
+        } else {
+            list.iter()
+                .map(|(location, name)| format!("{location}:{name}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        }
+    };
+    let vertex_outputs = super::interface::outputs_typed(vertex_words);
+    let vertex_inputs = super::interface::inputs_typed(vertex_words);
+    let pixel_inputs = super::interface::inputs_typed(pixel_words);
+    let covered = vertex_outputs
+        .iter()
+        .map(|(location, _)| *location)
+        .collect::<Vec<_>>();
+    let uncovered: Vec<u32> = pixel_inputs
+        .iter()
+        .map(|(location, _)| *location)
+        .filter(|location| !covered.contains(location))
+        .collect();
+    static BUILD_ROWS: AtomicU64 = AtomicU64::new(0);
+    if BUILD_ROWS.fetch_add(1, Ordering::Relaxed) < 16 {
+        tracing::warn!(
+            state = format_args!("0x{key:x}"),
+            payload,
+            slots = %slots,
+            pairing,
+            vertex_hash = format_args!(
+                "fnv:0x{:016x} words:{}",
+                block_hash(vertex_words),
+                vertex_words.len()
+            ),
+            vertex_entry,
+            vertex_inputs = %joined(&vertex_inputs),
+            vertex_outputs = %joined(&vertex_outputs),
+            pixel_hash = format_args!(
+                "fnv:0x{:016x} words:{}",
+                block_hash(pixel_words),
+                pixel_words.len()
+            ),
+            pixel_inputs = %joined(&pixel_inputs),
+            pixel_outputs = %joined(&super::interface::outputs_typed(pixel_words)),
+            fragment_inputs_not_written_by_the_vertex_stage =
+                if uncovered.is_empty() { "none".to_owned() } else { uncovered.iter().map(u32::to_string).collect::<Vec<_>>().join(",") },
+            writes_target = %writes_target.map_or_else(|| "none".to_owned(), |target| format!("0x{target:x}")),
+            presented = format_args!("0x{:x}", present_watch.unwrap_or(0)),
+            state_target_is_presented = match (writes_target, present_watch) {
+                (Some(_), Some(_)) => if writes_target == present_watch { "yes" } else { "no" },
+                (Some(_), None) => "no-framebuffer-recorded",
+                (None, _) => "state-not-recorded-as-a-writer-yet",
+            },
+            verdict,
+            "frag-passthrough: the pair this state was built with"
+        );
+    }
+    if verdict != "eligible" {
+        frag_pass_census(at);
+        return None;
+    }
+
+    let components = outputs[0].1;
+    let colour_type = match components {
+        1 => "f32",
+        2 => "vec2<f32>",
+        3 => "vec3<f32>",
+        _ => "vec4<f32>",
+    };
+    let words = match crate::vulkan::compute::fragment_passthrough(colour_type) {
+        Ok(words) => words,
+        Err(error) => {
+            if FRAG_PASS_EMIT.fetch_add(1, Ordering::Relaxed) < 4 {
+                tracing::warn!(
+                    state = format_args!("0x{key:x}"),
+                    error = format_args!("{error:#}"),
+                    "frag-passthrough: the pass-through stage does not assemble"
+                );
+            }
+            frag_pass_census(at);
+            return None;
+        }
+    };
+    FRAG_PASS_SUBSTITUTED.fetch_add(1, Ordering::Relaxed);
+    let hash = block_hash(pixel_words);
+    let first_use = FRAG_PASS_ROWS
+        .get_or_init(|| std::sync::Mutex::new(Vec::new()))
+        .lock()
+        .map(|mut rows| {
+            if rows.contains(&(key, hash)) || rows.len() >= 16 {
+                return false;
+            }
+            rows.push((key, hash));
+            true
+        })
+        .unwrap_or(false);
+    if first_use {
+        tracing::warn!(
+            state = format_args!("0x{key:x}"),
+            module_hash = format_args!("fnv:0x{:016x} words:{}", hash, pixel_words.len()),
+            vertex_hash = format_args!(
+                "fnv:0x{:016x} words:{}",
+                block_hash(vertex_words),
+                vertex_words.len()
+            ),
+            vertex_entry,
+            vertex_outputs = %joined(&vertex_outputs),
+            replaced = "fragment-only",
+            input_location = 0u32,
+            input_components = inputs[0].1,
+            output_location = 0u32,
+            output_components = components,
+            colour_type,
+            descriptors = "none",
+            pairing,
+            layout = "same-the-replaced-module-binds-nothing",
+            "frag-passthrough: this pixel stage is the pass-through"
+        );
+    }
+    frag_pass_census(at);
+    Some((words, "fs_main".to_owned()))
+}
 
 /// `VICTORY_PIPELINE_VARIANTS=<dir>`: at the first record refusal, create one pipeline per module file
 /// in that directory -- the pushed folded module as the baseline, then XBOX-23's `zb.A-no-nocontraction`,
@@ -2299,6 +3464,16 @@ pub fn pc_from_cbv() -> bool {
     *ON.get_or_init(|| std::env::var("GDK_PC_FROM_CBV").ok().as_deref() == Some("1"))
 }
 
+/// `VICTORY_PAGE_FROM_SRV=1`: derive the data window's page from the root SRV address instead of the
+/// root CBV address. The title's vertex data is bound as an SRV at binding 31 while the root CBV names
+/// a different resource, and with the resolver off -- it printed `resolve:` zero times in every window
+/// tonight -- the page has been derived from the CBV on every fill. Off by default so the off-arm is a
+/// pure instrument and the on-arm is the fix.
+pub fn page_from_srv() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PAGE_FROM_SRV").ok().as_deref() == Some("1"))
+}
+
 /// How many times a sampled binding's address has been captured, so a window can say whether the
 /// capture ever ran rather than leaving a zero to mean either "no binding" or "never reached".
 pub fn texel_captures() -> u64 {
@@ -2357,8 +3532,122 @@ fn write_page_top(n: usize) -> String {
         .join(",")
 }
 
+/// Where the push block a draw is issued with actually came from, per draw: the page it was read from, the offset we
+/// took, the first eight dwords as they arrived, and whether any part of it was ours. The block drives the vertex
+/// stage's own fetch, so a block of zeros is a zero fetch, and the difference between "the capture read the wrong
+/// place" and "the title's page is zeros" is this line.
+static PC_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PC_ALL_ZERO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PC_ANY_NONZERO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PC_PAGES: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+static PC_OFFSETS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+pub fn note_pc_source(page: u64, offset: u64, dwords: [u32; 8], written_by: &'static str) {
+    PC_DRAWS.fetch_add(1, Ordering::Relaxed);
+    if dwords.iter().all(|word| *word == 0) {
+        PC_ALL_ZERO.fetch_add(1, Ordering::Relaxed);
+    } else {
+        PC_ANY_NONZERO.fetch_add(1, Ordering::Relaxed);
+    }
+    if let Ok(mut pages) = PC_PAGES.lock()
+        && pages.len() < 64
+        && !pages.contains(&page)
+    {
+        pages.push(page);
+    }
+    if let Ok(mut offsets) = PC_OFFSETS.lock()
+        && offsets.len() < 64
+        && !offsets.contains(&offset)
+    {
+        offsets.push(offset);
+    }
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+        tracing::warn!(
+            page = format_args!("0x{page:x}"),
+            offset_in_page = offset,
+            dwords = %dwords
+                .iter()
+                .map(|word| format!("0x{word:08x}"))
+                .collect::<Vec<_>>()
+                .join(","),
+            nonzero = dwords.iter().filter(|word| **word != 0).count(),
+            written_by,
+            "pc-source: the page the push block was taken from, and the dwords that arrived"
+        );
+    }
+}
+
+pub fn report_console_page_words(read: Reader<'_>) {
+    for entry in console_write_pages().into_iter().take(4) {
+        let mut words = [0u8; 64];
+        let read_ok = entry.page != 0 && read(entry.page, &mut words);
+        tracing::warn!(
+            slot = entry.slot,
+            page = format_args!("0x{:x}", entry.page),
+            first_write = format_args!("0x{:x}", entry.first),
+            writes = entry.writes,
+            dwords = if read_ok {
+                words
+                    .chunks_exact(4)
+                    .map(|word| format!("0x{:08x}", u32::from_le_bytes([word[0], word[1], word[2], word[3]])))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            } else {
+                "unreadable".to_owned()
+            },
+            "console-pages: a page the console's own writes landed on, and the words at its start"
+        );
+    }
+}
+
+pub fn report_pc_source() {
+    let pages = PC_PAGES.lock().map(|pages| pages.len()).unwrap_or(0);
+    let offsets = PC_OFFSETS.lock().map(|offsets| offsets.len()).unwrap_or(0);
+    tracing::warn!(
+        draws = PC_DRAWS.load(Ordering::Relaxed),
+        all_zero = PC_ALL_ZERO.load(Ordering::Relaxed),
+        any_nonzero = PC_ANY_NONZERO.load(Ordering::Relaxed),
+        pages,
+        distinct_offsets = offsets,
+        "pc-source-total: every draw's push block, by whether the dwords arrived zero"
+    );
+}
+
 pub fn window_data_page() -> u64 {
-    WINDOW_DATA_PAGE.load(Ordering::Relaxed)
+    // `VICTORY_WINDOW_AT=0x…`: pin the data page instead of letting the scan choose one. The scan picked a loaded
+    // image once (`MZ` at its first word), and the push block taken from it was a program header — so the address
+    // under test belongs in the switch and in the log, not in whatever the walk happened to visit.
+    static AT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let pinned = *AT.get_or_init(|| {
+        let text = std::env::var("VICTORY_WINDOW_AT").ok()?;
+        let text = text.trim().to_owned();
+        let digits = text.strip_prefix("0x").unwrap_or(&text);
+        u64::from_str_radix(digits, 16).ok()
+    });
+    pinned.unwrap_or_else(|| WINDOW_DATA_PAGE.load(Ordering::Relaxed))
+}
+
+/// Whether the page a push block would be taken from is a loaded program image: `MZ` at the first two bytes, or a
+/// word at `0x3c` that points at `PE\0\0`. An image is never a constants source, and the check is two comparisons.
+pub fn looks_like_image(read: Reader<'_>, page: u64) -> bool {
+    if page == 0 {
+        return false;
+    }
+    let mut head = [0u8; 2];
+    if !read(page, &mut head) {
+        return false;
+    }
+    if head == [b'M', b'Z'] {
+        return true;
+    }
+    let mut lfanew = [0u8; 4];
+    if !read(page + 0x3c, &mut lfanew) {
+        return false;
+    }
+    let at = u32::from_le_bytes(lfanew) as u64;
+    let mut magic = [0u8; 4];
+    at != 0 && read(page + at, &mut magic) && magic == [b'P', b'E', 0, 0]
 }
 
 fn split_reads() -> bool {
@@ -2435,6 +3724,40 @@ struct Built {
     /// state happens before the surface it samples has ever been drawn into, so
     /// the slot has to be re-pointed when that resource becomes a target.
     sampled: Vec<(u32, u32, u64, vk::DescriptorType)>,
+    /// The pixel module this state runs, as a number that cannot drift: the FNV-1a over the translated
+    /// SPIR-V words and how many words there were. `module_source` beside it is only the road the module came
+    /// from (`cache/cache`), which cannot tie a drawn state to a blob.
+    module_hash: String,
+    /// The builtins the vertex module reads, by SPIR-V `BuiltIn` operand, and the hash of that
+    /// module: a draw with no vertex input covers pixels only if its position comes from
+    /// `VertexIndex`, so the module's own declaration is carried beside the layout's.
+    vertex_builtins: Vec<u32>,
+    vertex_hash: String,
+    /// The descriptor bindings the vertex module itself declares, as (set, binding): the vertex
+    /// stage can fetch its own vertices, and a slot the pixel stage never reads can still be the
+    /// one the draw needs.
+    vertex_bindings: Vec<(u32, u32)>,
+    /// Where the vertex module's position chain bottoms out, and the module's own identity and size, so
+    /// the blob can be taken offline rather than reasoned about from inside a draw.
+    position: (String, String, usize, usize, bool, bool),
+    vertex_bytes: usize,
+    /// What this host made of the bytes the state named for its vertex stage: `DXBC` when the container is one this
+    /// host recognises, `unknown` otherwise. Printed beside the hash so two readers cannot disagree about it.
+    vertex_container: String,
+    /// Where this state's vertex module is written, so the blob can be read by hand rather than
+    /// reasoned about from inside a draw.
+    vertex_path: String,
+    /// The fragment module's own file, written at creation so the offline read has a subject.
+    frag_path: String,
+    /// The sampled images the pixel module declares, so a draw can print `images_bound=M` beside
+    /// `images_declared=N`: "0 bound of 2 declared" is a sentence that cannot be misread, where a
+    /// bare `images=none` can be read as a shader that samples nothing.
+    declared_images: u32,
+    /// The descriptor table address the state named, and the root SRV the record holds, as the title
+    /// supplied them. Printed raw on a draw's row so a slot that came out unbound can be traced to the
+    /// entry that was dropped, misclassified, or never read.
+    table: Option<u64>,
+    root_srv: Option<u64>,
     /// The push-constant block this pipeline's layout declares, in bytes: a
     /// console module's block carries the window base at dwords 32..33, so a
     /// draw that never pushes it reads whatever was there.
@@ -2450,6 +3773,15 @@ struct Built {
     /// The buffer resources this state's texel-buffer bindings read, so a refresh at the draw
     /// can reach them: `sampled` holds image slots only.
     texel_sampled: Vec<u64>,
+    /// The bindings this state's fill actually wrote, and the texel bindings it refused. A refusal
+    /// `continue`s before `kinds.push`, so it leaves no trace in `texel_views` and no descriptor write:
+    /// without these two, "the arm refused" and "the arm was never reached" print the same at the draw.
+    filled: Vec<(u32, vk::DescriptorType, u32)>,
+    texel_refused: Vec<(u32, &'static str)>,
+    /// The address a foreign texel binding was given when the title's own descriptor named memory this host does
+    /// not own: `(address, size)` per binding that took one. Empty when every binding resolved to a resource we
+    /// hold, and it exists so the draw can say what the vertex stage actually read rather than what it should have.
+    foreign: Vec<(u64, u64)>,
     /// The sampler this pipeline's set holds when a module declares one apart from its texture. Owned the way `images`
     /// is: a pipeline lives as long as the device here, and nothing in this host destroys a built state.
     samplers: Vec<vk::Sampler>,
@@ -2491,6 +3823,11 @@ struct Built {
     /// The vertex input this state's module declares, as one short string: stride, element
     /// count and the element formats, so a draw that writes nothing names the layout too.
     input_shape: String,
+    /// The types the vertex module itself declares at each location, beside the formats the
+    /// pipeline feeds them with. A `vec4` fed by `R32G32B32` is legal and gets `w = 1.0`; a
+    /// `float` fed by `R8G8B8A8_UNORM` is legal and gets a normalised component. Neither is
+    /// visible in either list alone, and one of them feeds the varying the fragment reads.
+    declared_inputs: String,
     /// Which road produced each stage: `emit/emit`, `cache/emit`, and so on.
     module_source: String,
     /// The state's own depth-clip flag, from its rasteriser description.
@@ -2610,11 +3947,49 @@ fn draw_cover() -> bool {
     *ASKED.get_or_init(|| std::env::var_os("VICTORY_DRAW_COVER").is_some())
 }
 
+/// `VICTORY_DRAW_PARTS=1`: one bounded line per draw carrying the shape the title issued -- the
+/// state handle and the RVA that built it, the module, the topology, the input declaration, the
+/// index count and first index as issued, the vertex buffer's resolved guest address and stride,
+/// the viewport and the scissor as the title set them, the target and whether it is presented, and
+/// `fragments=` -- which is the coverage query's answer or the word `unqueried`.
+///
+/// `fragments=unqueried` is the whole point of the switch. In the run that produced RENDER-46 three
+/// of 1 426 draws had a coverage query, and every field name that let the other 1 423 read as zero
+/// produced a wrong conclusion in a brief. A draw whose coverage was not measured prints
+/// `unqueried`; a draw that opened a query prints `queried` and its number arrives in that draw's
+/// own `cover:` line (`draw=<n>`), which is where the query answer is read, one frame later.
+/// `fragments=` is deliberately not called `covered=`: that name means bytes mapped in the loader's
+/// `hle: scatter:` printer, and the two must never be summed by a reader again.
+///
+/// Nothing about the drawing changes: the switches govern printing only, and the same pipelines,
+/// state and submits are recorded with it on or off.
+fn draw_shape() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var_os("VICTORY_DRAW_PARTS").is_some())
+}
+
+/// Every draw this run issued, how many of them opened a coverage query, and how many rows were
+/// printed. Printed once per frame by `cover_report`, so the census can never be read as a count of
+/// what was *printed* -- which is how three `cover:` rows became "1 395 draws covered nothing".
+static SHAPE_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SHAPE_QUERIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The starred state's share of those queries, so its coverage is a number of its own rather than a
+/// slice of a shared cap.
+static SHAPE_QUERIED_STARRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SHAPE_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The draw total at the last census, so the census prints when the number moves as well as on a cadence.
+static SHAPE_LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
 /// The probe's bounded sample: eight draws in each of the first three frames that draw, one
 /// query per draw, twenty-four queries in the pool and no more.
 const COVER_QUERIES: u32 = 24;
-const COVER_DRAWS: usize = 12;
+const COVER_DRAWS: usize = 4;
 const COVER_FRAMES: u64 = 3;
+/// The state XBOX-46 measured as the writer of the presented image on 633 of 635 frames. Its draws
+/// get a quota of their own, so the frames that matter are queried without raising what every other
+/// state takes; both totals are printed beside each other and neither is ever a cap passed off as a count.
+const COVER_STARRED_STATE: u64 = 0x7ae9_c5a000;
+const COVER_DRAWS_STARRED: usize = 16;
 
 /// One sampled draw waiting for its query's answer. It is printed at the next frame's begin,
 /// when the frame that wrote the query has been waited on.
@@ -3112,6 +4487,85 @@ pub struct Touch {
     pub refused: &'static str,
 }
 
+/// The joint distribution no census printed: what every issued draw actually carried, counted at the one site that
+/// sees each draw as it is issued. A column that cannot be read at that site is not in this struct rather than
+/// printed as a zero; `with_push` is the state's declared push-constant block, which this host pushes whenever it is
+/// non-empty, and `with_sampled` needs a resolved image rather than a declared slot.
+#[derive(Default, Clone, Copy)]
+pub struct DrawTotals {
+    pub draws: u64,
+    pub views_0: u64,
+    pub views_1: u64,
+    pub views_2: u64,
+    pub with_index: u64,
+    pub with_sampled: u64,
+    pub with_push: u64,
+    pub target_presented: u64,
+    pub target_other: u64,
+    pub target_none: u64,
+}
+
+static DRAW_TOTALS: std::sync::Mutex<DrawTotals> = std::sync::Mutex::new(DrawTotals {
+    draws: 0,
+    views_0: 0,
+    views_1: 0,
+    views_2: 0,
+    with_index: 0,
+    with_sampled: 0,
+    with_push: 0,
+    target_presented: 0,
+    target_other: 0,
+    target_none: 0,
+});
+
+/// One issued draw, as the emit site saw it.
+pub fn count_draw_totals(views: usize, indexed: bool, sampled: bool, pushed: bool, presented: bool) {
+    let mut totals = match DRAW_TOTALS.lock() {
+        Ok(totals) => totals,
+        Err(totals) => totals.into_inner(),
+    };
+    totals.draws += 1;
+    match views {
+        0 => totals.views_0 += 1,
+        1 => totals.views_1 += 1,
+        _ => totals.views_2 += 1,
+    }
+    if indexed {
+        totals.with_index += 1;
+    }
+    if sampled {
+        totals.with_sampled += 1;
+    }
+    if pushed {
+        totals.with_push += 1;
+    }
+    if presented {
+        totals.target_presented += 1;
+    } else {
+        totals.target_other += 1;
+    }
+}
+
+/// The run's joint distribution, printable at any census: `draw-totals` is what a draw IS, where `draw-shape` is
+/// what one target's draws bound.
+pub fn report_draw_totals() {
+    let totals = match DRAW_TOTALS.lock() {
+        Ok(totals) => *totals,
+        Err(totals) => *totals.into_inner(),
+    };
+    tracing::warn!(
+        draws = totals.draws,
+        with_views = totals.draws - totals.views_0,
+        with_index = totals.with_index,
+        with_sampled = totals.with_sampled,
+        with_push = totals.with_push,
+        target_presented = totals.target_presented,
+        target_other = totals.target_other,
+        views = format_args!("0:{} 1:{} 2+:{}", totals.views_0, totals.views_1, totals.views_2),
+        "draw-totals: the joint distribution of what every issued draw carried, cumulative over the run"
+    );
+}
+
 /// What the draws into one target look like this run: how many bound a vertex
 /// buffer, and how many ran a pipeline built without an input layout. A target
 /// that is black with `with_buffers=0` and `input_none` equal to `draws` is
@@ -3166,6 +4620,52 @@ fn reflect_reserve() -> u32 {
     super::reflect::UNBOUNDED_CAP
 }
 
+/// `VICTORY_RUNTIME_FILL=1`: fill every reserved element of a runtime array from the title's table
+/// in order, instead of one descriptor per binding. A module that declares no length gets
+/// `reflect_reserve()` slots in the layout, and filling one of them left the rest unbound, which a
+/// shader indexing element 1 reads as nothing. Off, the fill writes exactly the one slot it wrote
+/// before this switch existed.
+fn runtime_fill() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var_os("VICTORY_RUNTIME_FILL").is_some())
+}
+
+/// `VICTORY_ROOT_SRV_INDIRECT=1`: a root SRV is sometimes the address of a *descriptor* rather than of a
+/// resource. The title's own entries put a small kind at `+0`, a subtype at `+4`, a handle-shaped u64 at
+/// `+8` (one shape) and a guest address at `+16` (the other), so a direct resource-range lookup answers
+/// nothing for a slot the title filled perfectly well. On, a failed direct lookup reads those bytes and
+/// follows **one** hop, printing every step; off, this is exactly the direct lookup it always was.
+fn root_srv_indirect() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var_os("VICTORY_ROOT_SRV_INDIRECT").is_some())
+}
+
+/// `VICTORY_SRV_BIAS=<bytes>`: the root SRV names a structure whose first sixteen bytes are a header
+/// and whose f32 transform begins at `+16`. XBOX-79 window `SRV80` read the eighty bytes at the
+/// address the title sets: `0x8e3,0,0,0xee4` then `-1,1,0,0,0,0,1,-1,-3,0,0,0,0,1,3,1` -- four
+/// denormals where the module reads, and a coherent transform sixteen bytes past them. The module
+/// reads at the address it is handed, so the switch moves that address past the header. Zero by
+/// default: the address the module is told is the title's own.
+fn root_srv_bias() -> u64 {
+    static ASKED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("VICTORY_SRV_BIAS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// Whether a binding is a descriptor a shader samples an image through.
+fn samples_image(kind: super::reflect::Kind) -> bool {
+    matches!(
+        kind,
+        super::reflect::Kind::SampledImage
+            | super::reflect::Kind::CombinedImageSampler
+            | super::reflect::Kind::SampledTexelBuffer
+    )
+}
+
 /// The kernel's id for the calling thread, so a fault reported on a thread can be matched to the
 /// thread that builds a pipeline without inferring it from log order. Zero off Linux and Android,
 /// which is every host the tests build on.
@@ -3204,6 +4704,7 @@ pub const INDEX_UINT32: u32 = 42;
 /// The bytes a window holds: one 64 KiB page, the size the console's own bias arithmetic was built for.
 pub const WINDOW_BYTES: u64 = 1 << 16;
 
+
 /// The console's GPU address window as one storage buffer: what every
 /// translated console shader indexes into instead of a device address.
 ///
@@ -3220,6 +4721,8 @@ struct Window {
     /// The guest page at offset 0 of this window, and the bias that puts it there (`0` for an unbiased window).
     page: u64,
     bias: u64,
+    /// The bytes this host has actually written into the buffer: zero is a buffer that was made and never filled.
+    uploaded: u64,
 }
 
 /// The data binding the console's modules read through, and the table binding the painting stage probes.
@@ -3273,7 +4776,14 @@ impl Console {
         let mut words = [0u32; 40];
         words[..32].copy_from_slice(&self.user_data);
         words[32] = self.window_offset as u32;
-        words[33] = (self.window_offset >> 32) as u32;
+        // The module's index arithmetic is `((dword32 + (reg8 & ~3)) >> 2) | ((dword33 + carry) << 30)`,
+        // and it never adds the address's own high dword. A bias whose high dword is the negation of the
+        // whole 64-bit page therefore folds `-0x5e` into the index and lands outside a 64 KiB window --
+        // `interp-frame` measured exactly that: index_low 16352, index_high 0xffffffa2, module_index
+        // 0x3fffffe880003fe0, in_window=false, while the matrix the shader wanted sat at index 16352.
+        // The high dword has to be the sign extension of the low one, so it cancels the carry out of the
+        // low sum and contributes nothing else.
+        words[33] = (((self.window_offset as u32) as i32) >> 31) as u32;
         // The base a base-relative module subtracts: the console address the
         // window's region starts at, biased like every other address the module
         // computes. The buffer's address is the one the console's root constants
@@ -3424,6 +4934,11 @@ pub struct Executor {
     sample_memory: HashMap<u64, Resource>,
     /// The hash of page 0 of each sampled resource at the time its image was made.
     sample_pages: HashMap<u64, u64>,
+    /// The hash of the **last** page of each sampled resource at the same instant. The fragment on
+    /// the state that samples binding 0 reads its coordinate from Input Location 1 and the module
+    /// can only land on two corners, so the texel it reads is the last four bytes of the image —
+    /// page 0 cannot speak to it.
+    sample_last: HashMap<u64, u64>,
     /// The frame a sampled resource's page 0 first differed from that hash, and the hashes.
     sample_changes: HashMap<u64, (u64, u64, u64)>,
     /// The last pipeline state this executor was told to use, across lists: a list that only
@@ -3473,6 +4988,9 @@ pub struct Executor {
     cover_sampled: Vec<u64>,
     /// `VICTORY_PROBE_QUAD=1`: the host's own pass and pipeline for one fullscreen triangle.
     probe: Option<Probe>,
+    /// `VICTORY_CONTROL_TRIANGLE=1`: the pass and pipeline for the magenta control triangle,
+    /// whose two stages `compute::control_triangle` assembles. Built once, for the target's format.
+    control: Option<Control>,
     /// The colour each target was last cleared with, by whichever road: the clear a cut-down
     /// pass asked for, the clear a list carried, or the first-touch clear. `covered` measures
     /// the draws against this, not against the colour the present asked for.
@@ -3494,9 +5012,37 @@ pub struct Executor {
     /// and the tail alone cannot answer it.
     recent: HashMap<u64, std::collections::VecDeque<u64>>,
     state_callsite: HashMap<u64, (u32, u64)>,
+    /// The push-constant block this host last handed the shader, as dwords. The block exists only in the bind
+    /// path; a draw that needs the module's own base has no other way to see it.
+    last_push: Vec<u32>,
     /// The states that drew in this batch, with how many draws each: the frame's
     /// three states, named for the census without a second pass over the lists.
     batch_states: Vec<(u64, u32)>,
+    /// Every handle this host has presented, kept for the run: the title alternates two
+    /// images, so a comparison against the previous frame's present is a comparison with
+    /// the other image and reads `no` on every draw. A target in this set is a surface the
+    /// display samples; that is the fact the draw diagnostics are asking for.
+    presented_seen: std::collections::HashSet<u64>,
+    /// The frame and the target the `VICTORY_SENTINEL` clear last ran for, and how many passes into that
+    /// target this frame has begun. The clear is issued once per frame per target: three passes draw into
+    /// the presented image every frame, and a clear at each pass begin erases what the earlier passes drew.
+    sentinel_frame: u64,
+    sentinel_target: u64,
+    sentinel_passes: u32,
+    /// The sampled slots of the draws that wrote a presented image, recorded where the
+    /// draw runs and kept for the caller as `(state, set, binding, resource, is_image,
+    /// declared_images, from_title_table)`: the colour of what a presenting draw reads is
+    /// the question a black frame asks, and a flag saying the slot is bound cannot answer it.
+    present_samples: Vec<(u64, u32, u32, u64, bool, u32, bool)>,
+    /// What a frame did to the image the display samples: the lists whose target
+    /// resolved to the presented resource, the draws issued into it, and the clear
+    /// commands that named it. The presented image reading black is decided by these
+    /// three and by nothing else, and none of them was counted anywhere: the clears
+    /// are named at the batch, and the list that draws into the presented image had
+    /// no counter of its own.
+    present_lists: u32,
+    present_draws: u32,
+    present_clears: u32,
 
     constructed: std::collections::HashSet<u64>,
     /// The same two maps as of the last batch that was submitted -- what a present
@@ -3510,6 +5056,11 @@ pub struct Executor {
     deferred_total: u64,
     /// The draws this frame issued into each target.
     draws_by_target: HashMap<u64, u32>,
+    /// The lists this frame resolved to each target, and the clear commands that named
+    /// each target: with draws_by_target these are the three writers an image the display
+    /// samples can have, counted in the batch that produced it.
+    lists_by_target: HashMap<u64, u32>,
+    clears_by_target: HashMap<u64, u32>,
     /// What the draws into each target looked like: the vertex-buffer question and
     /// the input-layout question, per target, for the whole run.
     shapes: HashMap<u64, DrawShape>,
@@ -3531,6 +5082,10 @@ pub struct Executor {
     bindings_vertex: Vec<(u32, u64, u64, u64)>,
     /// The index buffer the console has bound, carried across lists for the same reason.
     bindings_index: Option<(u64, u64, u32)>,
+    /// The root SRV the console has bound, carried across lists for the same reason: a GPU does not
+    /// forget a root bind because a new list began, and a fill that runs in a list which did not set
+    /// it must still see the address the title named. Per-list, it was absent on 3 859 of 3 861 fills.
+    bindings_root_srv: Option<u64>,
     /// The resource the frame's own present named last, which is the resource `auto`
     /// picks first. Kept here because the choice is made at the end of a frame, and
     /// the present itself is the app's to see.
@@ -3654,6 +5209,7 @@ impl Executor {
             cover_sampled: Vec::new(),
             sample_memory: HashMap::new(),
             sample_pages: HashMap::new(),
+            sample_last: HashMap::new(),
             sample_changes: HashMap::new(),
             last_state: None,
             frames: 0,
@@ -3666,6 +5222,7 @@ impl Executor {
             compute_readbacks: 0,
             large_seen: Vec::new(),
             probe: None,
+            control: None,
             last_clear: HashMap::new(),
             clear_passes: HashMap::new(),
             clear_framebuffers: HashMap::new(),
@@ -3675,7 +5232,16 @@ impl Executor {
             sampled_full: Vec::new(),
             recent: HashMap::new(),
             state_callsite: HashMap::new(),
+            last_push: Vec::new(),
             batch_states: Vec::new(),
+            presented_seen: std::collections::HashSet::new(),
+            sentinel_frame: u64::MAX,
+            sentinel_target: 0,
+            sentinel_passes: 0,
+            present_samples: Vec::new(),
+            present_lists: 0,
+            present_draws: 0,
+            present_clears: 0,
             constructed: std::collections::HashSet::new(),
             submitted_tail: HashMap::new(),
             submitted_draws: HashMap::new(),
@@ -3685,11 +5251,14 @@ impl Executor {
             failed_states: HashMap::new(),
             failure_once: HashMap::new(),
             draws_by_target: HashMap::new(),
+            lists_by_target: HashMap::new(),
+            clears_by_target: HashMap::new(),
             draws_run: HashMap::new(),
             shapes: HashMap::new(),
             presented_last: None,
             bindings_vertex: Vec::new(),
             bindings_index: None,
+            bindings_root_srv: None,
             draws_by_state_target: HashMap::new(),
             last_state_by_target: HashMap::new(),
             cleared: std::collections::HashSet::new(),
@@ -3786,8 +5355,13 @@ impl Executor {
         // Every draw gets its own query, not one per state: the question is what
         // each of the frame's three draws writes, and a state-keyed dedupe answered
         // it for the first draw of each state and silently dropped the rest.
-            let _ = key;
-            if seen.1.len() >= COVER_DRAWS as usize {
+            let starred = key == COVER_STARRED_STATE;
+            let starred_taken = seen.1.iter().filter(|key| **key == COVER_STARRED_STATE).count();
+            if starred {
+                if starred_taken >= COVER_DRAWS_STARRED {
+                    return None;
+                }
+            } else if seen.1.len() - starred_taken >= COVER_DRAWS {
                 return None;
             }
             seen.1.push(key);
@@ -3799,6 +5373,28 @@ impl Executor {
     /// outcome that voids the reading -- fragments counted under a viewport that encloses no
     /// pixels -- is printed as `voids=yes` and says so in the message.
     fn cover_report(&mut self, device: &ash::Device) {
+        if draw_shape() {
+            // The census prints whether or not a draw happened. A silent log has to mean "the switch did not
+            // reach this build", never "the title did not draw" -- those two are the difference between a void
+            // reading and a finding, and a census gated on `draws > 0` cannot tell them apart.
+            static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let frame = FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let draws = SHAPE_DRAWS.load(std::sync::atomic::Ordering::Relaxed);
+            if frame % 30 == 1 || draws != SHAPE_LAST.load(std::sync::atomic::Ordering::Relaxed) {
+                SHAPE_LAST.store(draws, std::sync::atomic::Ordering::Relaxed);
+                let queried = SHAPE_QUERIED.load(std::sync::atomic::Ordering::Relaxed);
+                let starred = SHAPE_QUERIED_STARRED.load(std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(
+                    frame,
+                    draws,
+                    queried,
+                    queried_starred = starred,
+                    unqueried = draws - queried,
+                    rows = SHAPE_ROWS.load(std::sync::atomic::Ordering::Relaxed),
+                    "draw-parts-census: every draw issued this run, how many carried a coverage query, and how many rows were printed"
+                );
+            }
+        }
         if self.cover_pending.is_empty() {
             return;
         }
@@ -3857,12 +5453,24 @@ impl Executor {
     /// The hash of the first page at an address, or `None` when the address or length cannot hold
     /// a page. One 4 KiB read, no allocation.
     fn page_hash(address: u64, bytes: u64) -> Option<u64> {
-        if address == 0 || bytes < 4096 {
+        Self::page_hash_at(address, 0, bytes)
+    }
+
+    /// The hash of the page `at` bytes into a resource, or `None` when that page is not inside it.
+    ///
+    /// The first page alone is not enough to say a texture is zero: the fragment on the state that
+    /// samples binding 0 reads its coordinate from Input Location 1, and the module can only land
+    /// on two corners — `(0,0)` and `(1,1)` — so the texel it samples is the **last** four bytes of
+    /// the image, at byte 33 177 596 of 33 177 600. A title that wrote only the region it samples
+    /// would leave the first page untouched and the watch would report `changed=0` forever. The
+    /// last page is the other region the sample can read, and it is 4 KiB, not 33 MB.
+    fn page_hash_at(address: u64, at: u64, bytes: u64) -> Option<u64> {
+        if address == 0 || bytes < 4096 || at > bytes - 4096 {
             return None;
         }
         let mut page = [0u8; 4096];
         unsafe {
-            std::ptr::copy_nonoverlapping(address as *const u8, page.as_mut_ptr(), 4096);
+            std::ptr::copy_nonoverlapping((address + at) as *const u8, page.as_mut_ptr(), 4096);
         }
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
         for byte in page {
@@ -3870,6 +5478,11 @@ impl Executor {
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
         Some(hash)
+    }
+
+    /// The offset of the last page a resource holds, which is the page the corner texel sits in.
+    fn last_page(bytes: u64) -> Option<u64> {
+        (bytes >= 4096).then(|| bytes - 4096)
     }
 
     /// The resource a sampled slot reads, as it was when the image was made, and the hash of its
@@ -3886,6 +5499,12 @@ impl Executor {
         self.sample_memory.insert(resource, *entry);
         if let Some(hash) = Self::page_hash(entry.address, entry.bytes) {
             self.sample_pages.insert(resource, hash);
+        }
+        // The other region the sample can read: the page the corner texel sits in.
+        if let Some(at) = Self::last_page(entry.bytes)
+            && let Some(hash) = Self::page_hash_at(entry.address, at, entry.bytes)
+        {
+            self.sample_last.insert(resource, hash);
         }
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) < 32 {
@@ -3919,17 +5538,30 @@ impl Executor {
                     "0x{:016x}",
                     self.sample_pages.get(&resource).copied().unwrap_or(0)
                 ),
+                last_hash = format!(
+                    "0x{:016x}",
+                    self.sample_last.get(&resource).copied().unwrap_or(0)
+                ),
+                last_at = Self::last_page(entry.bytes)
+                    .map(|at| at.to_string())
+                    .unwrap_or_else(|| "none".to_owned()),
                 sampled_ids_at_this_address = %same_address.join(","),
                 target_ids_at_this_address = %made_alias.join(","),
-                "sample-page: the first page of a sampled resource, hashed when its image was made"
+                "sample-page: the first and last pages of a sampled resource, hashed when its image was made"
             );
         }
     }
 
-    /// Whether any sampled resource's first page has changed since its image was made, and when it
-    /// first did. Cheap on purpose: a 4 KiB read per sampled resource every 30 frames, no upload,
-    /// no descriptor write, no image. If nothing here ever changes, the title never writes the
-    /// buffer and a refresh would upload the same zeros again.
+    /// Whether any sampled resource's first or last page has changed since its image was made, and
+    /// when it first did. Cheap on purpose: two 4 KiB reads per sampled resource every 30 frames, no
+    /// upload, no descriptor write, no image. If neither page ever changes, the title never writes
+    /// the buffer and a refresh would upload the same zeros again.
+    ///
+    /// The last page is here because the first one cannot answer the question on its own. The
+    /// fragment on the state that samples binding 0 reads its coordinate from Input Location 1, and
+    /// the module can only land on two corners — `(0,0)` and `(1,1)` — so the texel it samples is
+    /// the last four bytes of the image. A watch that hashed only page 0 would report `changed=0`
+    /// about a texture whose sampled corner had been written every frame.
     pub unsafe fn watch_sampled_pages(&mut self) {
         self.frames += 1;
         if self.frames % 30 != 0 || self.sample_pages.is_empty() {
@@ -3937,6 +5569,8 @@ impl Executor {
         }
         let mut watched = 0u64;
         let mut changed = 0u64;
+        let mut first_changed = 0u64;
+        let mut last_changed = 0u64;
         let entries: Vec<(u64, Resource)> = self
             .sample_memory
             .iter()
@@ -3947,23 +5581,39 @@ impl Executor {
                 continue;
             };
             watched += 1;
-            let Some(now) = Self::page_hash(entry.address, entry.bytes) else {
-                continue;
+            let now = Self::page_hash(entry.address, entry.bytes);
+            let last_before = self.sample_last.get(&resource).copied();
+            let last_now = Self::last_page(entry.bytes)
+                .and_then(|at| Self::page_hash_at(entry.address, at, entry.bytes));
+            let first_differs = now.is_some_and(|now| now != before);
+            let last_differs = match (last_before, last_now) {
+                (Some(before), Some(now)) => now != before,
+                _ => false,
             };
-            if now == before {
+            if first_differs {
+                first_changed += 1;
+            }
+            if last_differs {
+                last_changed += 1;
+            }
+            if !first_differs && !last_differs {
                 continue;
             }
             changed += 1;
             if !self.sample_changes.contains_key(&resource) {
-                self.sample_changes.insert(resource, (self.frames, before, now));
+                self.sample_changes.insert(resource, (self.frames, before, now.unwrap_or(0)));
                 static SAID: AtomicU64 = AtomicU64::new(0);
                 if SAID.fetch_add(1, Ordering::Relaxed) < 32 {
                     tracing::warn!(
                         resource = format!("0x{resource:x}"),
                         frame = self.frames,
-                        before = format!("0x{before:016x}"),
-                        now = format!("0x{now:016x}"),
-                        "sample-change: a sampled resource's first page changed after its image was made"
+                        first_before = format!("0x{before:016x}"),
+                        first_now = format!("0x{:016x}", now.unwrap_or(0)),
+                        first_differs,
+                        last_before = format!("0x{:016x}", last_before.unwrap_or(0)),
+                        last_now = format!("0x{:016x}", last_now.unwrap_or(0)),
+                        last_differs,
+                        "sample-change: a sampled resource's page changed after its image was made"
                     );
                 }
             }
@@ -3974,8 +5624,10 @@ impl Executor {
                 frame = self.frames,
                 watched,
                 changed,
+                first_changed,
+                last_changed,
                 distinct_changed = self.sample_changes.len(),
-                "sample-watch: sampled pages hashed this frame, and how many differ from their snapshot"
+                "sample-watch: sampled pages hashed this frame, first and last, and how many differ from their snapshot"
             );
         }
     }
@@ -4014,6 +5666,7 @@ impl Executor {
         }
         self.batched.clear();
         self.batch_draws = 0;
+        DRAWS_THIS_FRAME.store(0, Ordering::Relaxed);
         self.batch_lists = 0;
         self.batch_entries = 0;
         self.batch_targets = 0;
@@ -4024,6 +5677,8 @@ impl Executor {
         self.order.clear();
         self.composite_source.clear();
         self.draws_by_target.clear();
+        self.lists_by_target.clear();
+        self.clears_by_target.clear();
         // The title records the clear of an image it is about to present *after* the
         // draws into that image, and recording it in arrival order wipes the target
         // before the display samples it. Those clears were held; they run here, at the
@@ -4099,12 +5754,64 @@ impl Executor {
         &mut self,
         device: &ash::Device,
         memory: &vk::PhysicalDeviceMemoryProperties,
+        read: Reader<'_>,
+        site: &'static str,
         contents: &[u8],
         console: Console,
     ) -> Result<()> {
-        let page = 0u64.wrapping_sub(console.window_offset) & !0xFFFFu64;
-        unsafe { self.set_window_for(device, memory, DATA_BINDING, page, console.window_offset, contents) }?;
-        self.console = console;
+        let page_cbv = 0u64.wrapping_sub(console.window_offset) & !0xFFFFu64;
+        let srv = self.bindings_root_srv.filter(|srv| *srv != 0);
+        let page_srv = srv.map(|srv| srv & !0xFFFFu64);
+        let take = seed_from_srv_switch() && page_srv.is_some();
+        let page = if take { page_srv.unwrap_or(page_cbv) } else { page_cbv };
+        let bias = if take { 0u64.wrapping_sub(page) } else { console.window_offset };
+        let mut own = Vec::new();
+        let mut pages = 0u32;
+        let contents: &[u8] = if take {
+            own = vec![0u8; WINDOW_BYTES as usize];
+            for at in 0..(WINDOW_BYTES as usize / 4096) {
+                if read(page + (at as u64) * 4096, &mut own[at * 4096..(at + 1) * 4096]) {
+                    pages += 1;
+                }
+            }
+            &own
+        } else {
+            contents
+        };
+        {
+            static SEED_LINES: AtomicU64 = AtomicU64::new(0);
+            let seen = SEED_LINES.fetch_add(1, Ordering::Relaxed);
+            if seen < 4096 {
+                let head = contents
+                    .chunks_exact(4)
+                    .take(4)
+                    .map(|word| format!("{:08x}", u32::from_le_bytes([word[0], word[1], word[2], word[3]])))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                tracing::warn!(
+                    frame = self.frames,
+                    binding = DATA_BINDING,
+                    site,
+                    from = if take { "srv" } else { "cbv" },
+                    srv = %srv.map(|srv| format!("0x{srv:x}")).unwrap_or_else(|| "none".to_owned()),
+                    page_cbv = format_args!("0x{page_cbv:x}"),
+                    page_srv = %page_srv.map(|page| format!("0x{page:x}")).unwrap_or_else(|| "none".to_owned()),
+                    page = format_args!("0x{page:x}"),
+                    bias = format_args!("0x{bias:016x}"),
+                    bytes = contents.len(),
+                    pages,
+                    head = %head,
+                    "seed-fill: the page the frame-boundary seed fill takes, which source it took it from, and the page the other arm would have taken"
+                );
+            }
+        }
+        if take {
+            self.console = console;
+            unsafe { self.set_window_for(device, memory, DATA_BINDING, page, bias, contents) }?;
+        } else {
+            unsafe { self.set_window_for(device, memory, DATA_BINDING, page, bias, contents) }?;
+            self.console = console;
+        }
         Ok(())
     }
 
@@ -4152,6 +5859,7 @@ impl Executor {
         if let Some(window) = self.windows.get_mut(&binding) {
             window.page = page;
             window.bias = bias;
+            window.uploaded = length;
         }
         if binding == DATA_BINDING {
             WINDOW_DATA_PAGE.store(page, Ordering::Relaxed);
@@ -4172,13 +5880,292 @@ impl Executor {
                 tracing::warn!(cap = 16, "window-page: further lines capped");
             }
         }
+        // The join the page needs: `window-page:` is capped at sixteen and carries no frame, so five samples
+        // had to stand for three hundred and nineteen pages. This line is once per fill, names the frame the
+        // fill belongs to, and carries the page's own first dword beside the state that will read it -- so a
+        // frame that wrote nothing can be read against the page it actually filled from, which is the one
+        // comparison the capped line could not make.
+        if binding == DATA_BINDING {
+            // The module forms every address it reads as `window_offset + address + MODULE_ADDRESS_SKIP`, so the
+            // dwords it takes that address from must name the address this fill actually used. They were written
+            // only inside the `window_only` block, which did not run once in `ADDR1`, so the module read zeros on
+            // 3 717 of 3 719 fills and formed an index far outside the window. Written here, once per fill, from
+            // the address the fill used, so the write and the read cannot sit in different scopes again.
+            // Dwords 4..5 are register values to the module, not a base: nothing in the port reads them back,
+            // and no module of this title takes its window base from them — the base is dwords 32..33, which
+            // `Console::block` writes from `window_offset` on every push. Written anyway because the fill's
+            // address belongs somewhere the module can see, and kept rather than removed so that a build does
+            // not change two things at once. Unused by the module as of this line.
+            // Named `srv_bias`, not `bias`: this function's `bias` parameter is the window offset that
+            // puts the page at zero, and shadowing it moved `window_offset` to sixteen and made the
+            // module's index 132 022 248. The window that first ran this printed `dword32=0x00000010`
+            // where a page negation belongs, which is what caught it.
+            let srv_bias = root_srv_bias();
+            let address = self
+                .bindings_root_srv
+                .map_or(page, |srv| srv.wrapping_add(srv_bias));
+            if srv_bias != 0 {
+                static BIAS_LINES: AtomicU64 = AtomicU64::new(0);
+                if BIAS_LINES.fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::warn!(
+                        frame = self.frames,
+                        srv = format_args!("0x{:x}", self.bindings_root_srv.unwrap_or(0)),
+                        srv_bias,
+                        window_bias = format_args!("0x{bias:016x}"),
+                        address = format_args!("0x{address:x}"),
+                        "root-srv-bias: the address the module is told, moved by the switch, beside the address the title set and the window offset it must not touch"
+                    );
+                }
+            }
+            self.console.user_data[4] = address as u32;
+            self.console.user_data[5] = (address >> 32) as u32;
+            // Register 8 is the address the module's index arithmetic actually reads: XBOX-73's disassembly
+            // gives the index as `((dword32 + (reg8 & ~3)) >> 2) | ((dword33 + carry) << 30)`, and slot 8 is
+            // user data 8..9. Nothing wrote them — the only writer was `VICTORY_TABLE_BASE`, gated on both
+            // already being zero — so the module formed its index from zero and read outside the window.
+            // Written here, once per fill, from the address the fill used.
+            self.console.user_data[8] = address as u32;
+            self.console.user_data[9] = (address >> 32) as u32;
+            // The module's arithmetic in its own halves. It never adds register 9: the high half is the base's
+            // own dword 33 plus the carry out of the low sum, so an address with a nonzero high half folds
+            // `0x5e << 30` into the index and lands outside the window. Both halves are computed here so the
+            // line says what the module makes of what it is handed, not what the port would have made of it.
+            let low_addend = (address & !3u64) as u32;
+            let low_sum = (bias as u32).wrapping_add(low_addend);
+            let index_low = low_sum >> 2;
+            let carry = u32::from(low_sum < low_addend);
+            // The high dword the module is handed, not the bias's own: `block()` sign-extends the low
+            // dword so the carry cancels, and a line that reported the raw bias would describe an index
+            // the module never forms.
+            let index_high = ((((bias as u32) as i32) >> 31) as u32).wrapping_add(carry);
+            let module_index = (index_low as u64) | ((index_high as u64) << 30);
+            static INTERP_FRAME: AtomicU64 = AtomicU64::new(0);
+            let line = INTERP_FRAME.fetch_add(1, Ordering::Relaxed);
+            if line < 4096 {
+                let head = contents
+                    .chunks_exact(4)
+                    .take(4)
+                    .map(|word| format!("{:08x}", u32::from_le_bytes([word[0], word[1], word[2], word[3]])))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let words_at = |index: u64| {
+                    let at = (index as usize).saturating_mul(4);
+                    contents
+                        .get(at..at.saturating_add(16))
+                        .map(|bytes| {
+                            bytes
+                                .chunks_exact(4)
+                                .map(|word| format!("{:08x}", u32::from_le_bytes([word[0], word[1], word[2], word[3]])))
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        })
+                        .unwrap_or_else(|| "out-of-window".to_owned())
+                };
+                tracing::warn!(
+                    frame = self.frames,
+                    state = %self.last_state.map(|state| format!("0x{state:x}")).unwrap_or_else(|| "none".to_owned()),
+                    page = format_args!("0x{page:x}"),
+                    bias = format_args!("0x{bias:016x}"),
+                    bytes = contents.len(),
+                    uploaded = length,
+                    head = %head,
+                    address = format_args!("0x{address:x}"),
+                    address_from = if self.bindings_root_srv.is_some() { "srv" } else { "page" },
+                    address_in_page = (address & !0xFFFFu64) == page,
+                    d8_9 = format_args!("0x{:08x},0x{:08x}", self.console.user_data[8], self.console.user_data[9]),
+                    dword32 = format_args!("0x{:08x}", bias as u32),
+                    dword33 = format_args!("0x{:08x}", (((bias as u32) as i32) >> 31) as u32),
+                    carry,
+                    index_low,
+                    index_high,
+                    module_index = format_args!("0x{module_index:x}"),
+                    window_dwords = WINDOW_BYTES / 4,
+                    in_window = module_index + 3 < WINDOW_BYTES / 4,
+                    at_index_low = %words_at(u64::from(index_low)),
+                    // XBOX-79: the module reads four dwords at the index and the matrix is sixteen.
+                    // If it only ever reads the first row, the transform is `(-1, 1, 0, 0)` applied to
+                    // a position and the other three rows are never read -- which puts every vertex at
+                    // a point whatever the first row says. The four rows are printed so that is a
+                    // measurement and not an inference from the disassembly.
+                    at_index_1 = %words_at(u64::from(index_low) + 4),
+                    at_index_2 = %words_at(u64::from(index_low) + 8),
+                    at_index_3 = %words_at(u64::from(index_low) + 12),
+                    at_index = %words_at(module_index),
+                    "interp-frame: the frame this data window was filled for, the page it took, the address the module is told, both halves of the index it forms, and the dwords at each"
+                );
+            }
+        }
         // The block is pushed once per bound pipeline, so its bias is the data window's own: no binding can
         // silently borrow another's page.
         if binding == DATA_BINDING {
             self.console.window_offset = bias;
         }
+        Self::note_storage_contents(self.frames, self.last_state, binding, page, bytes, "guest", Some(&contents[..length as usize]));
         Ok(())
     }
+
+    /// `VICTORY_CREATE_CENSUS=1`: one row per storage binding this host bound, taken from the buffer the shader
+    /// reads and from the guest page it was filled from, side by side.
+    ///
+    /// A binding can be perfectly described and hold zeros: the descriptor, the layout and the range can all
+    /// agree while nothing was ever copied into the buffer. The pair that tells those apart is the guest's own
+    /// dwords at the bound range beside the dwords in the host-visible buffer right now, so both are read here —
+    /// the buffer through `map_memory`, the guest through the loader's reader — and neither is inferred.
+    /// Returns how many bindings had a buffer to describe; zero means this frame's judged state has none.
+    pub unsafe fn print_storage_contents(&mut self, device: &ash::Device, read: Reader<'_>) -> usize {
+        if !create_census() {
+            return 0;
+        }
+        let mut described = 0usize;
+        for (binding, window) in self.windows.iter() {
+            let (buffer_memory, page, bias, bytes, uploaded) =
+                (window.memory, window.page, window.bias, window.bytes, window.uploaded);
+            // 64 KiB is the window; four of them would be a read per frame of the whole buffer, so the counts are
+            // over the first page and say so.
+            const SPAN: u64 = 4096;
+            let span = bytes.min(SPAN);
+            let mapped = match unsafe { device.map_memory(buffer_memory, 0, span, vk::MemoryMapFlags::empty()) } {
+                Ok(mapped) => Some(mapped),
+                Err(_) => None,
+            };
+            let gpu_words: Vec<u32> = mapped
+                .map(|mapped| {
+                    let words = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), span as usize) };
+                    words
+                        .chunks_exact(4)
+                        .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if mapped.is_some() {
+                unsafe { device.unmap_memory(buffer_memory) };
+            }
+            let gpu_first8: String = gpu_words
+                .iter()
+                .take(8)
+                .map(|word| format!("0x{word:08x}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let gpu_nonzero = gpu_words.iter().filter(|word| **word != 0).count();
+            let guest_words: Option<Vec<u32>> = if page == 0 {
+                None
+            } else {
+                let mut raw = [0u8; 32];
+                read(page, &mut raw).then(|| {
+                    raw
+                        .chunks_exact(4)
+                        .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+                        .collect()
+                })
+            };
+            let guest_first8: String = guest_words
+                .as_ref()
+                .map(|words| {
+                    words
+                        .iter()
+                        .take(8)
+                        .map(|word| format!("0x{word:08x}"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_else(|| "unknown".to_owned());
+            let agree = guest_words.as_ref().is_some_and(|guest| {
+                !gpu_words.is_empty() && guest.iter().zip(gpu_words.iter()).all(|(a, b)| a == b)
+            });
+            described += 1;
+            tracing::warn!(
+                frame = self.frames,
+                state = %self
+                    .last_state
+                    .map(|state| format!("0x{state:x}"))
+                    .unwrap_or_else(|| "none".to_owned()),
+                binding,
+                buffer = "yes",
+                address = format_args!("0x{page:x}"),
+                size = bytes,
+                bias = format_args!("0x{bias:016x}"),
+                uploaded = if uploaded > 0 { "yes" } else { "no" },
+                bytes_written = uploaded,
+                mapped = if mapped.is_some() { "yes" } else { "no" },
+                span,
+                gpu_first8 = %gpu_first8,
+                nonzero_dwords = gpu_nonzero,
+                guest_first8 = %guest_first8,
+                guest_agrees = if agree { "yes" } else { "no" },
+                "storage-contents: the bound range, what this host uploaded, and the bytes in the buffer now beside the guest's own"
+            );
+        }
+        for binding in [TABLE_BINDING, DATA_BINDING] {
+            if self.windows.contains_key(&binding) {
+                continue;
+            }
+            described += 1;
+            tracing::warn!(
+                frame = self.frames,
+                state = %self
+                    .last_state
+                    .map(|state| format!("0x{state:x}"))
+                    .unwrap_or_else(|| "none".to_owned()),
+                binding,
+                buffer = "none",
+                uploaded = "no",
+                bytes_written = 0,
+                "storage-contents: no buffer was made for this binding, so nothing could read it"
+            );
+        }
+        described
+    }
+
+/// `VICTORY_CREATE_CENSUS=1`: what one storage binding's window holds, printed where the bytes are written.
+///
+/// It lives at the fill and not at a consumer, because a consumer can be behind a resolution the walk never
+/// makes: the first version of this print sat inside `fill_resolved`, which only runs once a page has been
+/// resolved, and a whole judged window held not one line of it. `contents` is absent when the fill copied from
+/// the resource's own Vulkan object — this host did not read those bytes, and says `unknown` rather than zero.
+fn note_storage_contents(
+    frame: u64,
+    state: Option<u64>,
+    binding: u32,
+    page: u64,
+    bytes: u64,
+    source: &str,
+    contents: Option<&[u8]>,
+) {
+    if !create_census() {
+        return;
+    }
+    let dwords: Vec<u32> = contents
+        .map(|contents| {
+            contents
+                .chunks_exact(4)
+                .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+                .collect()
+        })
+        .unwrap_or_default();
+    let known = contents.is_some();
+    let nonzero = dwords.iter().filter(|word| **word != 0).count();
+    let first8: String = dwords
+        .iter()
+        .take(8)
+        .map(|word| format!("0x{word:08x}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    tracing::warn!(
+        frame,
+        state = %state
+            .map(|state| format!("0x{state:x}"))
+            .unwrap_or_else(|| "none".to_owned()),
+        binding,
+        page = format_args!("0x{page:x}"),
+        bytes,
+        covered = contents.map_or(0, |contents| contents.len() as u64),
+        mapped = "yes",
+        source,
+        nonzero_dwords = if known { format!("{nonzero}") } else { "unknown".to_owned() },
+        first8 = if known { first8 } else { "unknown".to_owned() },
+        "storage-contents: the buffer one of this frame's storage bindings reads, as this host handed it over"
+    );
+}
 
     /// The Vulkan buffer behind a resource, made the first time a window asks for one.
     ///
@@ -4682,10 +6669,12 @@ impl Executor {
         if let Some(window) = self.windows.get_mut(&binding) {
             window.page = page;
             window.bias = bias;
+            window.uploaded = length;
         }
         if binding == DATA_BINDING {
             self.console.window_offset = bias;
         }
+        Self::note_storage_contents(self.frames, self.last_state, binding, page, window_bytes, "gpu", None);
         Ok(Some(length))
     }
 
@@ -4857,7 +6846,7 @@ impl Executor {
                                 heap = format_args!("0x{:x}", heap.handle),
                                 heap_base = format_args!("0x{:x}", heap.base),
                                 heap_descriptors = heap.descriptors,
-                                heap_flags = heap.flags,
+                                heap_kind = heap.kind,
                                 offset = format_args!("0x{offset:x}"),
                                 descriptor,
                                 "resolve-walk: the table address sits inside a descriptor heap"
@@ -4877,7 +6866,10 @@ impl Executor {
                 }
             }
             for index in 0..DESCRIPTOR_CAP {
-                let base = at.wrapping_add(index * 32);
+                let base = record_at(read, at.wrapping_add(index * heap_stride_at(at)));
+                if base == 0 {
+                    break;
+                }
                 let Some(kind) = read_u32(read, base) else { break };
                 // 1 constant buffer, 2 shader resource, 3 unordered access. The rest are views, not bindings.
                 if !(1..=3).contains(&kind) {
@@ -5292,6 +7284,7 @@ impl Executor {
                     binding,
                     page: 0,
                     bias: 0,
+                    uploaded: 0,
                 },
             );
         }
@@ -5302,6 +7295,7 @@ impl Executor {
     /// Submits everything recorded since `begin`, waits for it, and frees what it
     /// borrowed from the title's memory.
     pub unsafe fn flush(&mut self, device: &ash::Device) -> Result<()> {
+
         if std::env::var("VICTORY_PROBE_QUAD").ok().as_deref() == Some("1")
             && let Some(resource) = self.present_watch
         {
@@ -5359,6 +7353,7 @@ impl Executor {
         }
         unsafe { device.end_command_buffer(self.command) }
             .context("ending the frame's command buffer")?;
+        FRAME_ENDS.fetch_add(1, Ordering::Relaxed);
         // Nothing was recorded: the buffer is ended so the next `begin` can
         // reset it, and no submission is made. A frame that drew nothing should
         // not cost a round trip through the queue.
@@ -5376,6 +7371,7 @@ impl Executor {
         let submit = vk::SubmitInfo::default().command_buffers(&commands);
         unsafe { device.queue_submit(self.queue, &[submit], self.fence) }
             .context("submitting the title's frame")?;
+        FRAME_SUBMITS.fetch_add(1, Ordering::Relaxed);
         match unsafe { device.wait_for_fences(&[self.fence], true, 3_000_000_000) } {
             Ok(()) => {}
             Err(vk::Result::TIMEOUT) => return Err(anyhow!("the title's frame did not finish on the GPU within three seconds")),
@@ -5448,7 +7444,14 @@ impl Executor {
         // destination dword and the value, capped. "The base was never written" and "the base was
         // written and lost" are different bugs, and only this list separates them.
         let mut root_writes: Vec<(u32, u32, u32)> = Vec::new();
-        let mut root_srv: Option<u64> = None;
+        let seed_root_srv = self.bindings_root_srv;
+        let mut root_srv: Option<u64> = self.bindings_root_srv;
+        // Per list, not per run: how many fills this list made, how many of them took the SRV's page, and
+        // the fill index at which the title bound an SRV. A capped per-run print answered "which source"
+        // and could not answer "how often", which is the question the reversion turned out to be.
+        let mut fills_here: u32 = 0;
+        let mut fills_from_srv: u32 = 0;
+        let mut srv_bind_at: Option<u32> = None;
         let mut root_uav: Option<u64> = None;
         // Carried in from the last list: the console's vertex state is the GPU's, and a
         // GPU does not forget a bind because a new list began.
@@ -5481,6 +7484,9 @@ impl Executor {
 
         for at in 0..list.len() {
             let slot = list.slots[at];
+            count_root_api(slot);
+            count_arg_shape(slot, &list.args[at]);
+            count_root_descriptor(slot, list.args[at][2]);
             let args = list.args[at];
             // Counted here, by slot number, before any arm names or classifies the op: the previous counter lived
             // inside the slot-14 arm, so it could only count what the host had already decided was a dispatch, which
@@ -5499,6 +7505,9 @@ impl Executor {
                     );
                 }
             }
+            // Every record that reaches the replay, before any arm names it: the denominator the unnamed
+            // census needs. A count taken only in the fallback arm would be a share of an unknown whole.
+            RECORDS_SEEN.fetch_add(1, Ordering::Relaxed);
             if (slot as usize) < SlotCounts::WIDTH {
                 report.slots.count(slot, args[1]);
             } else {
@@ -5566,11 +7575,23 @@ impl Executor {
                         if let Some(resource) = report.depth(read, resources, args[4]) {
                             depth_target = Some(resource);
                         }
-                        report.skip(
-                            "target_depth",
-                            slot::TARGETS,
-                            "a depth attachment is bound; this host draws colour only",
-                        );
+                        // The skip is only honest where we cannot attach: a state whose record declares a
+                        // depth format this host mapped runs with one, and a state that declares none is
+                        // counted in its own class rather than lumped with it.
+                        let declared = state.and_then(declared_depth);
+                        if !depth_attach() {
+                            report.skip(
+                                "target_depth",
+                                slot::TARGETS,
+                                "a depth attachment is bound; this host draws colour only",
+                            );
+                        } else if declared.is_none() || declared.and_then(depth_vulkan_format).is_none() {
+                            report.skip(
+                                "target_depth:undeclared_format",
+                                slot::TARGETS,
+                                "a depth attachment is bound and the state's record declares no format this host can honour",
+                            );
+                        }
                     }
                     // The loader copies this array while it is still the title's,
                     // at record time, and points argument 2 at the copy; the
@@ -5952,6 +7973,7 @@ impl Executor {
                                         }
                                     }
                                     let seed_bias = 0u64.wrapping_sub(best.page);
+                                    fills_here += 1;
                                     let seeded = unsafe {
                                         self.set_window_for(device, memory, DATA_BINDING, best.page, seed_bias, &bytes)
                                     };
@@ -6133,14 +8155,73 @@ impl Executor {
                     }
                     note_root_write(state, slot as u32, 0, (args[2] & 0xffff_ffff) as u32);
                 }
-                slot::ROOT_TABLE => table = Some(args[2]),
-                slot::ROOT_SRV => root_srv = Some(args[2]),
+                slot::ROOT_TABLE => {
+                    table = Some(args[2]);
+                    note_call_set(slot, &args, 2, "SetGraphicsRootDescriptorTable");
+                }
+                slot::ROOT_SRV => {
+                    root_srv = Some(args[2]);
+                    if srv_bind_at.is_none() {
+                        srv_bind_at = Some(fills_here);
+                    }
+                    note_call_set(slot, &args, 2, "SetGraphicsRootShaderResourceView");
+                    {
+                        // XBOX-79: one `Option<u64>` holds every root SRV the title sets, so which root
+                        // parameter it uses decides whether that one address is the transform's. Counted
+                        // by parameter index, cumulative, and printed with the frame it was read at.
+                        static PARAMS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+                        static OTHER: AtomicU64 = AtomicU64::new(0);
+                        static LINES: AtomicU64 = AtomicU64::new(0);
+                        let param = args[1] as usize;
+                        if param < PARAMS.len() {
+                            PARAMS[param].fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            OTHER.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let frame = self.frames;
+                        if frame < 8 || frame % 256 == 0 {
+                            let seen = LINES.fetch_add(1, Ordering::Relaxed);
+                            if seen < 64 {
+                                let counts: Vec<u64> =
+                                    PARAMS.iter().map(|count| count.load(Ordering::Relaxed)).collect();
+                                let distinct = counts.iter().filter(|count| **count > 0).count();
+                                tracing::warn!(
+                                    frame,
+                                    param = param as u64,
+                                    address = format_args!("0x{:x}", args[2]),
+                                    distinct,
+                                    other = OTHER.load(Ordering::Relaxed),
+                                    p0 = counts[0],
+                                    p1 = counts[1],
+                                    p2 = counts[2],
+                                    p3 = counts[3],
+                                    p4 = counts[4],
+                                    p5 = counts[5],
+                                    p6 = counts[6],
+                                    p7 = counts[7],
+                                    p8 = counts[8],
+                                    p9 = counts[9],
+                                    p10 = counts[10],
+                                    p11 = counts[11],
+                                    p12 = counts[12],
+                                    p13 = counts[13],
+                                    p14 = counts[14],
+                                    p15 = counts[15],
+                                    "root-srv-param: every SetGraphicsRootShaderResourceView by its root parameter index, cumulative, with the frame it was read at and the address this call carried"
+                                );
+                            } else if seen == 64 {
+                                tracing::warn!(cap = 64, "root-srv-param: further lines capped");
+                            }
+                        }
+                    }
+                }
                 slot::ROOT_UAV => {
                     // Recorded, and used by the census rather than by a bind: this executor has no root-UAV path, so
                     // the honest report is that the address exists and nothing here binds it.
                     if args[2] != 0 {
                         root_uav = Some(args[2]);
                     }
+                    ROOT_UAV_RECORDS.fetch_add(1, Ordering::Relaxed);
                     static ROOT_UAV_LINES: AtomicU64 = AtomicU64::new(0);
                     const ROOT_UAV_CAP: u64 = 8;
                     let seen = ROOT_UAV_LINES.fetch_add(1, Ordering::Relaxed);
@@ -6222,6 +8303,46 @@ impl Executor {
                             // facts that say whether this really is the console's writer at this slot.
                             let from = list.from.get(at).copied().unwrap_or(0);
                             record_console_write(page, destination, slot, from, args[0]);
+                        }
+                        // `heap-write:` a write that lands in a descriptor heap, with the eight dwords of the
+                        // descriptor it wrote: the descriptor's shape from the title's own bytes, not from a guess
+                        // about which dword holds the VA. One line per descriptor index, the first time it is written.
+                        if let Some((heap, offset, descriptor)) =
+                            heap_containing(destination & !0x1Fu64)
+                        {
+                            static HEAP_WRITE_LINES: std::sync::Mutex<Vec<u32>> =
+                                std::sync::Mutex::new(Vec::new());
+                            let fresh = {
+                                let mut seen = HEAP_WRITE_LINES.lock().expect("the heap-write set");
+                                if seen.len() < 256 && !seen.contains(&(descriptor as u32)) {
+                                    seen.push(descriptor as u32);
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if fresh {
+                                let base = destination & !0x1Fu64;
+                                let mut raw = [0u8; 32];
+                                let readable = read(base, &mut raw);
+                                let dwords: String = raw
+                                    .chunks_exact(4)
+                                    .map(|word| format!("0x{:08x}", u32::from_le_bytes([word[0], word[1], word[2], word[3]])))
+                                    .collect::<Vec<_>>()
+                                    .join(",");
+                                tracing::warn!(
+                                    frame = self.frames,
+                                    index = descriptor,
+                                    dest = format_args!("0x{destination:x}"),
+                                    descriptor = format_args!("0x{base:x}"),
+                                    heap = format_args!("0x{:x}", heap.handle),
+                                    heap_offset = format_args!("0x{offset:x}"),
+                                    readable,
+                                    dwords = %dwords,
+                                    first = "yes",
+                                    "heap-write: a write into a descriptor heap, and the eight dwords it wrote"
+                                );
+                            }
                         }
                         {
                             // Every replayed write is classified, and only some are printed: the
@@ -6345,7 +8466,10 @@ impl Executor {
                         let mut named = 0u64;
                         if let Some(table) = table {
                             for at in 0..64u64 {
-                                let base = table.wrapping_add(at * 32);
+                                let base = record_at(read, table.wrapping_add(at * heap_stride_at(table)));
+                                if base == 0 {
+                                    continue;
+                                }
                                 let resource = read_u64(read, base + 8).unwrap_or(0);
                                 if resource == 0 {
                                     continue;
@@ -6393,7 +8517,10 @@ impl Executor {
                         self.compute_bindings_named += 1;
                         if let Some(table) = table {
                             for at in 0..16u64 {
-                                let base = table.wrapping_add(at * 32);
+                                let base = record_at(read, table.wrapping_add(at * heap_stride_at(table)));
+                                if base == 0 {
+                                    continue;
+                                }
                                 let kind = read_u32(read, base).unwrap_or(0);
                                 let format = read_u32(read, base + 4).unwrap_or(0);
                                 let resource = read_u64(read, base + 8).unwrap_or(0);
@@ -6694,6 +8821,11 @@ impl Executor {
                             *slots.entry(other).or_insert(0) += 1;
                         }
                     }
+                    // Five of these indices no table names anywhere: their six argument words are the only
+                    // identity they will ever have, so they are printed the first time each is seen.
+                    if slot_name(other) == "unknown" {
+                        note_unknown_record(other, &args, list.len(), self.frames, resources);
+                    }
                     let count = {
                         let mut counts = IGNORED.lock().expect("the drain census lock");
                         match counts.iter_mut().find(|(slot, _)| *slot == other) {
@@ -6761,10 +8893,30 @@ impl Executor {
             // root buffer's region is only the fallback: the page the walk named
             // is the one the module's arithmetic reads, and re-deriving it from
             // the root buffer here would overwrite the answer with a guess.
-            if self.resolved.is_none()
-                && let Some(address) = root_cbv
-            {
-                console.window_offset = 0u64.wrapping_sub(address & !0xFFFFu64);
+            //
+            // Which address the page comes from matters, and until now it was always the CBV: the
+            // resolver never ran in any window tonight (`resolve:` printed zero times), so every fill
+            // derived its page from the root CBV while the title's vertex data is bound as an SRV at
+            // binding 31. `VICTORY_PAGE_FROM_SRV=1` derives it from the SRV instead.
+            if self.resolved.is_none() {
+                let from_srv = page_from_srv() && root_srv.is_some();
+                let address = if from_srv { root_srv } else { root_cbv };
+                if let Some(address) = address {
+                    console.window_offset = 0u64.wrapping_sub(address & !0xFFFFu64);
+                }
+                static PAGE_SOURCE: AtomicU64 = AtomicU64::new(0);
+                // Counted only when there is an address to print: the first eight calls of a run happen
+                // before the title binds anything, so a cap on every call prints eight `none` lines and
+                // never reaches the case the print exists for.
+                if address.is_some() && PAGE_SOURCE.fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::warn!(
+                        from = if from_srv { "srv" } else { "cbv" },
+                        srv = %root_srv.map(|a| format!("0x{a:x}")).unwrap_or_else(|| "none".to_owned()),
+                        cbv = %root_cbv.map(|a| format!("0x{a:x}")).unwrap_or_else(|| "none".to_owned()),
+                        page = format_args!("0x{:x}", 0u64.wrapping_sub(console.window_offset) & !0xFFFFu64),
+                        "page-source: the address the data window's page was derived from, and the page"
+                    );
+                }
             }
             // `VICTORY_TABLE_BASE=1`: the base from the list's own descriptor table, for a title
             // that sets a table and no root constants. The loader writes a CBV as `kind 1,
@@ -6778,7 +8930,10 @@ impl Executor {
                 let at = table.unwrap_or(0);
                 let mut cbvs: Vec<(u64, u64, u64)> = Vec::new();
                 for index in 0..8u64 {
-                    let record = at.wrapping_add(index * 32);
+                    let record = record_at(read, at.wrapping_add(index * heap_stride_at(at)));
+                    if record == 0 {
+                        continue;
+                    }
                     let kind = read_u32(read, record).unwrap_or(0);
                     let size = read_u32(read, record + 4).unwrap_or(0);
                     let extra = read_u64(read, record + 16).unwrap_or(0);
@@ -6905,6 +9060,186 @@ impl Executor {
                             "painter-srv-constants: the root SRV the title set, written into the dwords the module reads its descriptor address and size from"
                         );
                     }
+                }
+            }
+            // `VICTORY_ADDR_FROM_SRV=1`: the module's two lookups take their addresses from the root SRV
+            // the title itself set, and the bias from that address's own page, with the window filled
+            // from the bytes the SRV names. Every number here is the title's: the address arrived through
+            // `SetGraphicsRootShaderResourceView` (slot 44, 315 calls in a 60 s run, and the census says
+            // there is no root-constant call of any shape), and the bytes are read from guest memory at
+            // the page it points into. `pc[1]/[2]` is `-(srv & !0xFFFF)` because the module adds the bias
+            // to a console address; dwords 8/9 and 4/5 carry the same address because both of its lookups
+            // are inside the one binding the draw declares.
+            if addr_from_srv_switch() {
+                // The record is the gate, and it is the right one: it exists only because a pass that
+                // reads the console window alone drew and named its root SRV, which is exactly the draw
+                // this arm is about. The list's own root SRV is the fallback before any such draw. The
+                // list's *last* pipeline state is deliberately not consulted — that state need not be
+                // the one that drew, and gating on it is how the first attempt at this printed nothing.
+                let chosen = pinned_window_srv()
+                    .or_else(window_srv_page)
+                    .map(|(srv, page, resource, address)| (srv, page, resource, address, "window-record"))
+                    .or_else(|| {
+                        root_srv.filter(|srv| *srv != 0).and_then(|srv| {
+                            containing_id(resources, srv)
+                                .map(|(id, entry)| (srv, srv & !0xFFFFu64, id, entry.address, "this-list"))
+                        })
+                    });
+                static EMPTY: AtomicU64 = AtomicU64::new(0);
+                if chosen.is_none() && EMPTY.fetch_add(1, Ordering::Relaxed) < 4 {
+                    tracing::warn!(
+                        root_srv = format_args!("0x{:x}", root_srv.unwrap_or(0)),
+                        "painter-srv-address: no root SRV has been named by a window-only pass yet, so this frame has no address to take"
+                    );
+                }
+                let window_page = self
+                    .windows
+                    .get(&DATA_BINDING)
+                    .map(|window| window.page)
+                    .unwrap_or(0);
+                if let Some((srv, page, resource, address, from)) = chosen
+                    && window_page_is_ours_or_empty(window_page, page)
+                {
+                    let address_in = srv & !3u64;
+                    let bias = 0u64.wrapping_sub(page);
+                    // The title's own bytes at the page the SRV points into, one 4 KiB read per page, so a
+                    // page this host cannot read leaves its quarter zero and `pages_read` says how many.
+                    let mut contents = vec![0u8; 1 << 16];
+                    let mut pages = 0u32;
+                    for at in 0..16usize {
+                        if read(page + (at as u64) * 4096, &mut contents[at * 4096..(at + 1) * 4096]) {
+                            pages += 1;
+                        }
+                    }
+                    fills_here += 1;
+                    fills_from_srv += 1;
+                    let filled =
+                        unsafe { self.set_window_for(device, memory, DATA_BINDING, page, bias, &contents) };
+                    console.window_offset = bias;
+                    console.user_data[1] = bias as u32;
+                    console.user_data[2] = (bias >> 32) as u32;
+                    for at in [4usize, 8] {
+                        console.user_data[at] = address_in as u32;
+                        console.user_data[at + 1] = (address_in >> 32) as u32;
+                    }
+                    // What the module's own arithmetic makes of these numbers, and the eight dwords the
+                    // two lookups will read out of the window that now holds the title's page.
+                    let index1 = bias.wrapping_add(address_in).wrapping_shr(2) as u32;
+                    let index2 = bias
+                        .wrapping_add(address_in)
+                        .wrapping_add(32)
+                        .wrapping_shr(2) as u32;
+                    let mut first = [0u8; 16];
+                    let mut second = [0u8; 16];
+                    let first_ok = u64::from(index1) + 3 < WINDOW_BYTES / 4
+                        && unsafe { self.window_bytes(device, u64::from(index1) * 4, &mut first) };
+                    let second_ok = u64::from(index2) + 3 < WINDOW_BYTES / 4
+                        && unsafe { self.window_bytes(device, u64::from(index2) * 4, &mut second) };
+                    let words = |bytes: &[u8; 16]| {
+                        bytes
+                            .chunks_exact(4)
+                            .map(|word| format!("{:08x}", u32::from_le_bytes([word[0], word[1], word[2], word[3]])))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    };
+                    let reads = format!(
+                        "first[{}] second[{}]",
+                        if first_ok { words(&first) } else { "unreadable".to_owned() },
+                        if second_ok { words(&second) } else { "unreadable".to_owned() }
+                    );
+                    // The reading asked for first: the index. If it is not 0x3FE0 and 0x3FE8 the
+                    // arithmetic is the defect, and the line says the numbers rather than a verdict.
+                    static LINES: AtomicU64 = AtomicU64::new(0);
+                    if LINES.fetch_add(1, Ordering::Relaxed) < 8 {
+                        tracing::warn!(
+                            state = state.map(|key| format!("0x{key:x}")).unwrap_or_default(),
+                            from,
+                            srv = format_args!("0x{srv:x}"),
+                            page = format_args!("0x{page:x}"),
+                            bias = format_args!("0x{bias:016x}"),
+                            resource = format_args!("0x{resource:x}"),
+                            resource_address = format_args!("0x{address:x}"),
+                            offset_in_resource = format_args!("0x{:x}", address_in.wrapping_sub(address)),
+                            d1_2 = format_args!("0x{:08x},0x{:08x}", console.user_data[1], console.user_data[2]),
+                            d4_5 = format_args!("0x{:08x},0x{:08x}", console.user_data[4], console.user_data[5]),
+                            d8_9 = format_args!("0x{:08x},0x{:08x}", console.user_data[8], console.user_data[9]),
+                            index1 = format_args!("0x{index1:08x}"),
+                            index2 = format_args!("0x{index2:08x}"),
+                            window_dwords = WINDOW_BYTES / 4,
+                            index_in_window = (index2 as u64) + 3 < WINDOW_BYTES / 4,
+                            pages_read = pages,
+                            filled = filled.is_ok(),
+                            reads = %reads,
+                            "painter-srv-address: the block's bias and both lookup addresses taken from the root SRV the title set, and the window filled from the page it names"
+                        );
+                    }
+                }
+            }
+            // `VICTORY_SRV_DUMP=1`: the record. The module reads one 64-bit address and a bias out of
+            // the bytes around this root SRV, and this project has only ever seen the eight dwords it
+            // happened to read. The dump prints 256 bytes around the record as dwords labelled by their
+            // offset from the page base, so where the record sits inside its own page is visible rather
+            // than inferred, and again for the next two records a draw names (the ring advances 0x20000
+            // a frame, so three in a row show whether the layout repeats). Print-only.
+            if srv_dump_switch()
+                && let Some((srv, page, resource, address)) = window_srv_record()
+            {
+                static LAST: AtomicU64 = AtomicU64::new(0);
+                static SEEN: AtomicU64 = AtomicU64::new(0);
+                const WANT: u64 = 3;
+                let at_srv = (srv & !0xFu64).wrapping_sub(0x80);
+                let base = at_srv & !0xFu64;
+                if SEEN.load(Ordering::Relaxed) < WANT && LAST.swap(at_srv, Ordering::Relaxed) != at_srv {
+                    let seq = SEEN.fetch_add(1, Ordering::Relaxed);
+                    let mut body = [0u8; 0x100];
+                    let readable = read(base, &mut body);
+                    let words: Vec<String> = body
+                        .chunks_exact(4)
+                        .map(|word| format!("{:08x}", u32::from_le_bytes([word[0], word[1], word[2], word[3]])))
+                        .collect();
+                    let mut pairs = Vec::new();
+                    let mut candidates = Vec::new();
+                    for at in (0..0x100usize).step_by(8) {
+                        let mut word = [0u8; 8];
+                        word.copy_from_slice(&body[at..at + 8]);
+                        let value = u64::from_le_bytes(word);
+                        pairs.push(format!("{value:016x}"));
+                        if value >> 32 != 0 && value & 3 == 0 {
+                            candidates.push(format!("{at:03x}=0x{value:016x}"));
+                        }
+                    }
+                    // The record's own first dword, read twice: out of this buffer, and with a read of
+                    // its own. Two numbers that must agree say the base is the address it claims.
+                    let mut record = [0u8; 4];
+                    let direct = read(srv & !3u64, &mut record);
+                    let direct_word = if direct {
+                        format!("{:08x}", u32::from_le_bytes(record))
+                    } else {
+                        "unreadable".to_owned()
+                    };
+                    let at = ((srv & !3u64).wrapping_sub(base) / 4) as usize;
+                    tracing::warn!(
+                        seq,
+                        srv = format_args!("0x{srv:x}"),
+                        page = format_args!("0x{page:x}"),
+                        resource = format_args!("0x{resource:x}"),
+                        resource_address = format_args!("0x{address:x}"),
+                        offset_in_page = format_args!("0x{:x}", srv & 0xFFFF),
+                        base = format_args!("0x{base:x}"),
+                        base_in_page = format_args!("0x{:x}", base & 0xFFFF),
+                        srv_at_buffer_offset = format_args!("0x{:x}", (srv & !3u64).wrapping_sub(base)),
+                        readable,
+                        d_at_srv_in_buffer = %words.get(at).map(String::as_str).unwrap_or("out of buffer"),
+                        d_at_srv_direct = %direct_word,
+                        words = %words.join(","),
+                        "srv-dump-record: the 256 bytes around the root SRV, as dwords labelled by their offset from the page base"
+                    );
+                    tracing::warn!(
+                        seq,
+                        pairs = %pairs.join(","),
+                        candidates = %if candidates.is_empty() { "none".to_owned() } else { candidates.join(",") },
+                        "srv-dump-fields: the same bytes as 8-aligned 64-bit values, and every pair with a nonzero high half and clear low bits named by its offset"
+                    );
                 }
             }
             // `VICTORY_PAINTER_INDEX=1`: the two record reads the module makes, computed from the block
@@ -7043,6 +9378,7 @@ impl Executor {
         report.extent = Some(extent);
         report.target_resource = Some(resource);
         self.current = Some((resource, extent));
+        *self.lists_by_target.entry(resource).or_default() += 1;
         {
             // `list-target`: every distinct resource a list reached this point with, the draws
             // that list recorded, and whether an image is made for it -- the executor's own
@@ -7298,6 +9634,7 @@ impl Executor {
             }
             report.cleared = true;
             self.cleared.insert(resource);
+            *self.clears_by_target.entry(resource).or_default() += 1;
             if defer {
                 deferred_here = true;
                 self.deferred.push((resource, colour));
@@ -7728,7 +10065,10 @@ impl Executor {
                 // bound the dispatch census uses, and the root UAV beside it.
                 if let Some(table) = table {
                     for at in 0..64u64 {
-                        let base = table.wrapping_add(at * 32);
+                        let base = record_at(read, table.wrapping_add(at * heap_stride_at(table)));
+                        if base == 0 {
+                            continue;
+                        }
                         let resource = read_u64(read, base + 8).unwrap_or(0);
                         if resource == 0 {
                             continue;
@@ -7747,6 +10087,7 @@ impl Executor {
             if !self.pipelines.contains_key(&key) {
                 report.refusals.no_pipeline += 1;
                 report.drawn(white).no_pipeline += 1;
+                note_refused_state(key);
                 match report.refused_states.iter_mut().find(|(state, _)| *state == key) {
                     Some((_, count)) => *count += 1,
                     None => report.refused_states.push((key, 1)),
@@ -7803,6 +10144,27 @@ impl Executor {
             // A pass cannot stay open across an image barrier, so an override ends whatever
             // pass is open before it asks for the probe pass: the next draw of the title's
             // own pass begins it again, which is what a change of pass would do anyway.
+            // The framebuffer, the view it was made from, and the image behind that view, beside the
+            // presented image's own: two views of one image look identical in a comparison of views,
+            // and two views of two different images look identical in a comparison of framebuffers.
+            // The image handle is the only one that settles whether a draw lands where the display reads.
+            {
+                static FRAMEBUFFERS: AtomicU64 = AtomicU64::new(0);
+                if FRAMEBUFFERS.fetch_add(1, Ordering::Relaxed) < 12 {
+                    let drawn = self.targets.get(&resource).map(|target| target.image.image);
+                    let shown = self.presented_seen.iter().next().copied();
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        resource = format_args!("0x{resource:x}"),
+                        framebuffer = format_args!("0x{:x}", vk::Handle::as_raw(framebuffer)),
+                        view = format_args!("0x{:x}", vk::Handle::as_raw(view)),
+                        image = %drawn.map(|image| format!("0x{:x}", vk::Handle::as_raw(image))).unwrap_or_else(|| "none".to_owned()),
+                        presented = %shown.map(|image| format!("0x{image:x}")).unwrap_or_else(|| "none".to_owned()),
+                        extent = %format!("{}x{}", extent.width, extent.height),
+                        "framebuffer: the framebuffer this draw binds, the view it was made from, and the image behind it"
+                    );
+                }
+            }
             let probe_draw = if override_pipeline {
                 if open.is_some() {
                     unsafe {
@@ -7832,6 +10194,7 @@ impl Executor {
                 static CENSUS_SAID: AtomicU64 = AtomicU64::new(0);
                 if self.frames >= 300 && CENSUS_SAID.fetch_add(1, Ordering::Relaxed) == 0 {
                     print_list_slots(self.frames);
+                    print_record_census(self.frames, "frame");
                 }
                 if self.frames >= 300 && CENSUS_SAID.load(Ordering::Relaxed) < 2 {
                     print_resource_ops(self.frames, self.title_compute.is_some());
@@ -8085,7 +10448,7 @@ impl Executor {
                     target = format_args!("0x{resource:x}"),
                     extent = %format!("{}x{}", extent.width, extent.height),
                     target_format = ?self.targets[&resource].format,
-                    presented = if self.present_watch == Some(resource) { "yes" } else { "no" },
+                    presented = if self.presented_seen.contains(&resource) { "yes" } else { "no" },
                     "draw-trace: the viewport, the scissor and the target as the state holds them"
                 );
                 tracing::warn!(
@@ -8284,6 +10647,66 @@ impl Executor {
                         bound = None;
                     }
                     device.cmd_begin_render_pass(self.command, &pass_begin, vk::SubpassContents::INLINE);
+                    PASS_BEGINS.fetch_add(1, Ordering::Relaxed);
+                    // `VICTORY_SENTINEL=1`: a labelled control, not a measurement. Clear the colour attachment to
+                    // `(0.25, 0.5, 0.75, 0.5)` inside the pass, so the reading cannot be confused: the sentinel
+                    // surviving means no fragment ran, `(0,0,0,0)` where the triangle covers means the fragment ran
+                    // and wrote zero, and anything else is what the fragment wrote. It lands inside the pass, so a
+                    // tiled driver cannot skip it the way it can skip a load.
+                    //
+                    // It is issued ONCE per frame per target, not once per pass. Three passes draw into the
+                    // presented image every frame, and a clear at each pass begin erases what the earlier passes
+                    // drew: on 2026-12-21 that is how a covering triangle in the second pass read as "nothing
+                    // covered" for a whole night, and how the stand-in looked like the only stage that covers.
+                    // Every later pass that draws into a target that already carries this frame's sentinel says so,
+                    // so the number of passes whose output the dump can see is printed rather than assumed.
+                    if std::env::var_os("VICTORY_SENTINEL").is_some() {
+                        if self.sentinel_frame != self.frames || self.sentinel_target != resource {
+                            self.sentinel_frame = self.frames;
+                            self.sentinel_target = resource;
+                            self.sentinel_passes = 0;
+                        }
+                        self.sentinel_passes += 1;
+                        let pass = self.sentinel_passes;
+                        if pass == 1 {
+                            let clear = vk::ClearAttachment::default()
+                                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                .color_attachment(0)
+                                .clear_value(vk::ClearValue {
+                                    color: vk::ClearColorValue {
+                                        float32: [0.25, 0.5, 0.75, 0.5],
+                                    },
+                                });
+                            let rect = vk::ClearRect::default()
+                                .rect(draw_area)
+                                .base_array_layer(0)
+                                .layer_count(1);
+                            device.cmd_clear_attachments(self.command, &[clear], &[rect]);
+                            static SENTINEL: AtomicU64 = AtomicU64::new(0);
+                            if SENTINEL.fetch_add(1, Ordering::Relaxed) < 8 {
+                                tracing::warn!(
+                                    frame = self.frames,
+                                    pass,
+                                    state = format_args!("0x{key:x}"),
+                                    resource = format_args!("0x{resource:x}"),
+                                    sentinel = "0.25,0.5,0.75,0.5",
+                                    bits = "0x3e800000,0x3f000000,0x3f400000,0x3f000000",
+                                    "sentinel: the colour attachment is cleared inside the pass, before this draw, once for this frame and target"
+                                );
+                            }
+                        } else {
+                            static LATER: AtomicU64 = AtomicU64::new(0);
+                            if LATER.fetch_add(1, Ordering::Relaxed) < 24 {
+                                tracing::warn!(
+                                    frame = self.frames,
+                                    pass,
+                                    state = format_args!("0x{key:x}"),
+                                    resource = format_args!("0x{resource:x}"),
+                                    "sentinel-later: this pass draws into a target that already carries this frame's sentinel, so it is not cleared again and what it draws is what the dump reads"
+                                );
+                            }
+                        }
+                    }
                     open = Some(draw_pass);
                     rect = None;
                 }
@@ -8293,7 +10716,167 @@ impl Executor {
                     rect = Some(rect_key);
                 }
                 if bound != Some(key) {
+                    // `VICTORY_DATA_ONE=1`: a labelled control, not a measurement. The fragment's colour is the
+                    // dword at `StorageBuffer set 0 binding 31` times the varying, and that window reads
+                    // `uploaded=0` - the title never bound a page to it, so the factor is zero and every fragment
+                    // is zero whatever the vertex stage does. Filling it with `1.0f` makes the factor one, which
+                    // separates "the buffer is zero" from "the fragment never ran". One fill, once, nothing else.
+                    if std::env::var_os("VICTORY_DATA_ONE").is_some()
+                        || std::env::var_os("VICTORY_DATA_RECORD").is_some()
+                    {
+                        static FILLED: AtomicU64 = AtomicU64::new(0);
+                        // Retried on every draw until it succeeds: the window is made lazily, so the first
+                        // draw of a window can precede it, and a control that fires once and misses is a
+                        // control that reports nothing.
+                        if FILLED.load(Ordering::Relaxed) == 0
+                            && let Some(window) = self.windows.get(&DATA_BINDING)
+                            && window.uploaded == 0
+                        {
+                            let bytes = window.bytes.min(4096);
+                            // `VICTORY_DATA_RECORD=1`: a labelled control that writes a *valid record* rather
+                            // than a constant. Filling every dword with `1.0f` makes the record's own fields
+                            // `1.0f` too, so the pointer chase lands 266 million words into a 4 KiB buffer and
+                            // robust access returns zero - the control pushed the read out of range. This one
+                            // writes the record the module expects: `buf[2] = 48` so `index2 = (0 + 0 + 0x20)
+                            // >> 2 = 8`, and `buf[8..12] = 1.0f` so the four multiplicands are one.
+                            let record = std::env::var_os("VICTORY_DATA_RECORD").is_some();
+                            match device.map_memory(window.memory, 0, bytes, vk::MemoryMapFlags::empty()) {
+                                Ok(pointer) => {
+                                    let words = (bytes / 4) as usize;
+                                    let base = pointer as *mut u32;
+                                    if record {
+                                        for index in 0..words {
+                                            std::ptr::write_unaligned(base.add(index), 0u32.to_le());
+                                        }
+                                        std::ptr::write_unaligned(base.add(2), 48u32.to_le());
+                                        // A fill that discriminates: each candidate reading of the module's
+                                        // arithmetic lands on a different dword, so the covered half's colour
+                                        // names the world we are in.
+                                        //   words 0..3  = 0, 0, 48, 1.0   (index1+2 = 48, and word 3 = 1.0)
+                                        //   words 4..8  = 2.0             (index2 = 4 reads these)
+                                        //   words 8..12 = 0.5,0.25,0.125,1.0  (index2 = 8, the reading)
+                                        //   words 32..36 = 4.0            (index2 = 32)
+                                        let mut put = |at: usize, value: u32| {
+                                            if at < words {
+                                                std::ptr::write_unaligned(base.add(at), value.to_le());
+                                            }
+                                        };
+                                        put(3, 0x3F80_0000);
+                                        for at in 4..8 {
+                                            put(at, 0x4000_0000);
+                                        }
+                                        let values = [0x3F00_0000u32, 0x3E80_0000, 0x3E00_0000, 0x3F80_0000];
+                                        for (offset, value) in values.iter().enumerate() {
+                                            put(8 + offset, *value);
+                                        }
+                                        for at in 32..36 {
+                                            put(at, 0x4080_0000);
+                                        }
+                                    } else {
+                                        for index in 0..words {
+                                            std::ptr::write_unaligned(base.add(index), 0x3F80_0000u32.to_le());
+                                        }
+                                    }
+                                    device.unmap_memory(window.memory);
+                                    FILLED.store(1, Ordering::Relaxed);
+                                    // Read back what the fill wrote: a fill that reports its own intent is a claim
+                                    // about the CPU, and a read-back is a claim about the memory the descriptor
+                                    // points at. If these dwords are not the record, the fill is not landing where
+                                    // the descriptor reads.
+                                    let mut back = [0u8; 64];
+                                    let read_back = device
+                                        .map_memory(window.memory, 0, 64, vk::MemoryMapFlags::empty())
+                                        .map(|pointer| {
+                                            std::ptr::copy_nonoverlapping(
+                                                pointer as *const u8,
+                                                back.as_mut_ptr(),
+                                                64,
+                                            );
+                                            device.unmap_memory(window.memory);
+                                            back.chunks_exact(4)
+                                                .map(|word| {
+                                                    format!(
+                                                        "{:08x}",
+                                                        u32::from_le_bytes([
+                                                            word[0], word[1], word[2], word[3]
+                                                        ])
+                                                    )
+                                                })
+                                                .collect::<Vec<_>>()
+                                                .join(",")
+                                        })
+                                        .unwrap_or_else(|error| format!("unreadable: {error}"));
+                                    tracing::warn!(
+                                        binding = DATA_BINDING,
+                                        bytes,
+                                        words,
+                                        control = if record { "data-record" } else { "data-one" },
+                                        record = if record {
+                                            "w0..3=0,0,48,1.0 w4..8=2.0 w8..12=0.5,0.25,0.125,1.0 w32..36=4.0"
+                                        } else {
+                                            "every dword 1.0f"
+                                        },
+                                        read_back = %read_back,
+                                        "data-fill: the data window's dwords, and the record the fragment will read"
+                                    );
+                                }
+                                Err(error) => tracing::warn!(
+                                    binding = DATA_BINDING,
+                                    error = %error,
+                                    "data-fill: the data window could not be mapped"
+                                ),
+                            }
+                        }
+                    }
                     device.cmd_bind_pipeline(self.command, vk::PipelineBindPoint::GRAPHICS, draw_pipeline);
+                    PIPELINE_BINDS.fetch_add(1, Ordering::Relaxed);
+                    // The handle the draw binds beside the handle creation returned: `nopipe=0` says a pipeline was
+                    // bound, not that it was the one this state's build produced. A create that failed and left a
+                    // stale or null handle bound reads exactly like a healthy draw in every other counter.
+                    {
+                        static HANDLES: AtomicU64 = AtomicU64::new(0);
+                        if HANDLES.fetch_add(1, Ordering::Relaxed) < 12 {
+                            tracing::warn!(
+                                state = format_args!("0x{key:x}"),
+                                bound = format_args!("0x{:x}", vk::Handle::as_raw(draw_pipeline)),
+                                created = format_args!("0x{:x}", vk::Handle::as_raw(made.pipeline)),
+                                same = if draw_pipeline == made.pipeline { "yes" } else { "no" },
+                                probe = probe_draw.is_some(),
+                                samples = ?made.samples,
+                                fragment = %made.module_hash,
+                                "pipeline-handle: the pipeline this draw binds, the one this state's build returned, and the fragment module it carries"
+                            );
+                        }
+                    }
+                    // The texel path, at the draw. `texel_views` is empty when the arm refused, and a refusal
+                    // leaves no descriptor write behind, so a bound-but-empty view and a slot nothing ever wrote
+                    // are the same black frame. This line is the difference, and it is taken here rather than in
+                    // the fill because the fill's own line describes what it intended, not what the draw binds.
+                    {
+                        static TEXEL_BIND: AtomicU64 = AtomicU64::new(0);
+                        if TEXEL_BIND.fetch_add(1, Ordering::Relaxed) < 12 {
+                            let written = made
+                                .filled
+                                .iter()
+                                .map(|(binding, _, _)| binding.to_string())
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            let refused = made
+                                .texel_refused
+                                .iter()
+                                .map(|(binding, why)| format!("{binding}:{why}"))
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            tracing::warn!(
+                                state = format_args!("0x{key:x}"),
+                                views = made.texel_views.len(),
+                                sampled = made.texel_sampled.len(),
+                                written = %if written.is_empty() { "none".to_owned() } else { written },
+                                refused = %if refused.is_empty() { "none".to_owned() } else { refused },
+                                "texel-bind: the texel views this state made, the bindings its fill wrote, and the texel bindings it refused"
+                            );
+                        }
+                    }
                     if !draw_sets.is_empty() {
                         device.cmd_bind_descriptor_sets(
                             self.command,
@@ -8415,6 +10998,64 @@ impl Executor {
                                         window_base = format_args!("0x{:x}", window_data_page()),
                                         samples = %samples.join(" | "),
                                         "pc-pattern: the push block replaced with a per-dword pattern; if the frame changes at all, the module reads these dwords"
+                                    );
+                                }
+                            }
+                        }
+                        if bias_in_block() {
+                            let page = match window_data_page() {
+                                0 => top_writer_page().unwrap_or(0),
+                                page => page,
+                            };
+                            if page != 0 {
+                                let window_base = page & !0xFFFFu64;
+                                let bias = window_base.wrapping_neg();
+                                block[4..12].copy_from_slice(&bias.to_le_bytes());
+                                static LINES: AtomicU64 = AtomicU64::new(0);
+                                if LINES.fetch_add(1, Ordering::Relaxed) < 8 {
+                                    // The page's own first address must index 0: bias + base == 0, >> 2 == 0.
+                                    let implied = bias.wrapping_add(window_base) >> 2;
+                                    tracing::warn!(
+                                        state = format_args!("0x{key:x}"),
+                                        window = format_args!("0x{page:x}"),
+                                        bias = format_args!("0x{bias:016x}"),
+                                        wrote_d1_2 = format_args!("0x{bias:016x}"),
+                                        implied_index_for_page_start = implied,
+                                        first_index_inside = implied < 16384,
+                                        "bias-in-block: the pair at words 1 and 2 now biases the painter's address so its >>2 index lands inside the 64 KiB binding"
+                                    );
+                                }
+                            }
+                        }
+                        if base_from_window() && block[32..40].iter().all(|byte| *byte == 0) {
+                            // The page comes from the fill path that ran: ours records it in WINDOW_DATA_PAGE,
+                            // the writers fill lives in the app crate and does not, so the writer's top page is
+                            // the fallback. A switch that cannot name its source is the silence this print exists
+                            // to refuse.
+                            let (page, source) = match window_data_page() {
+                                0 => (top_writer_page().unwrap_or(0), "writers-page"),
+                                page => (page, "window-data-page"),
+                            };
+                            static NONE: AtomicU64 = AtomicU64::new(0);
+                            if page == 0 && NONE.fetch_add(1, Ordering::Relaxed) < 4 {
+                                tracing::warn!(
+                                    state = format_args!("0x{key:x}"),
+                                    "base-from-window: no page was known to the push, so the base stays zero"
+                                );
+                            }
+                            if page != 0 {
+                                block[32..40].copy_from_slice(&page.to_le_bytes());
+                                let index_base = page & !0xFFFFu64;
+                                block[152..160].copy_from_slice(&index_base.to_le_bytes());
+                                static LINES: AtomicU64 = AtomicU64::new(0);
+                                if LINES.fetch_add(1, Ordering::Relaxed) < 8 {
+                                    tracing::warn!(
+                                        state = format_args!("0x{key:x}"),
+                                        window = format_args!("0x{page:x}"),
+                                        source,
+                                        wrote_d8_9 = format_args!("0x{page:x}"),
+                                        wrote_d38_39 = format_args!("0x{index_base:x}"),
+                                        "base-from-window: the block's base pair now carries the data window's page, so VA - base indexes where the title wrote"
                                     );
                                 }
                             }
@@ -8546,6 +11187,27 @@ impl Executor {
                                     block = %hex,
                                     "base-source=push-constant-152"
                                 );
+                                // A block of forty zeros has two explanations with different fixes: the title never
+                                // set the constants, or it set them and we dropped them. The census is the difference.
+                                let (count, distinct, nonzero, rows) = {
+                                    let held = ROOT_WRITES.lock().map(|held| held.clone()).unwrap_or_default();
+                                    let nonzero = held.iter().filter(|(_, _, _, value)| *value != 0).count();
+                                    let rows = held
+                                        .iter()
+                                        .take(8)
+                                        .map(|(_, slot, dest, value)| format!("s{slot}/d{dest}=0x{value:08x}"))
+                                        .collect::<Vec<_>>()
+                                        .join(" ");
+                                    (ROOT_WRITE_COUNT.load(Ordering::Relaxed), held.len(), nonzero, rows)
+                                };
+                                tracing::warn!(
+                                    state = format_args!("0x{key:x}"),
+                                    root_writes = count,
+                                    distinct,
+                                    nonzero,
+                                    rows = %if rows.is_empty() { "none".to_owned() } else { rows },
+                                    "root-write-census: every SetGraphicsRoot32BitConstant(s) the title made, and whether any carried data"
+                                );
                             }
                         }
                         if std::env::var_os("VICTORY_SHADER_TRACE").is_some() {
@@ -8559,6 +11221,190 @@ impl Executor {
                                 "the console's push-constant block"
                             );
                         }
+                            // `VICTORY_PC_PATTERN=ones|triangle`: a control, not a measurement of the title. The block
+                            // is replaced wholesale so the picture can say whether the push block is the position's
+                            // input at all; `title_wrote=no` keeps it out of every count of the title's own work.
+                            if let Some(mode) = pc_pattern_mode() {
+                                let table: [[u32; 4]; 4] = if mode == "triangle" {
+                                    [
+                                        [(-1.0f32).to_bits(), (-1.0f32).to_bits(), 0f32.to_bits(), 1f32.to_bits()],
+                                        [3.0f32.to_bits(), (-1.0f32).to_bits(), 0f32.to_bits(), 1f32.to_bits()],
+                                        [(-1.0f32).to_bits(), 3.0f32.to_bits(), 0f32.to_bits(), 1f32.to_bits()],
+                                        [0f32.to_bits(), 0f32.to_bits(), 0f32.to_bits(), 1f32.to_bits()],
+                                    ]
+                                } else {
+                                    [[0x3f80_0000u32; 4]; 4]
+                                };
+                                for (element, quad) in table.iter().enumerate() {
+                                    for (lane, word) in quad.iter().enumerate() {
+                                        let at = (element * 4 + lane) * 4;
+                                        if at + 4 <= size {
+                                            block[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                                        }
+                                    }
+                                }
+                                static PAT: AtomicU64 = AtomicU64::new(0);
+                                if PAT.fetch_add(1, Ordering::Relaxed) < 16 {
+                                    tracing::warn!(
+                                        state = format_args!("0x{key:x}"),
+                                        mode,
+                                        dwords = %(0..8)
+                                            .map(|word| format!("0x{:08x}", u32::from_le_bytes([
+                                                block[word * 4],
+                                                block[word * 4 + 1],
+                                                block[word * 4 + 2],
+                                                block[word * 4 + 3],
+                                            ])))
+                                            .collect::<Vec<_>>()
+                                            .join(","),
+                                        applied = "yes",
+                                        title_wrote = "no",
+                                        site = "the block this draw pushes, after every other arm",
+                                        "pc-pattern: the push block replaced with a control pattern"
+                                    );
+                                }
+                            }
+                        self.last_push = block[..size]
+                            .chunks_exact(4)
+                            .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+                            .collect();
+                        {
+                            // The block as it will be pushed, before the call: `written_by=page` when the forty dwords
+                            // came from the console's page and `synthesised` when the window and base words are ours.
+                            let mut head = [0u32; 8];
+                            for (at, word) in block.chunks_exact(4).take(8).enumerate() {
+                                head[at] = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+                            }
+                            // `GDK_PC_FROM_CBV=1`: the push block comes from the constant buffer the root table
+                            // names rather than from the port's window. `pc_from_cbv()` was defined, documented
+                            // and never called, so the address was recorded and printed sixteen times a window and
+                            // not one byte of it was ever read. The gate is unchanged: without the switch this is
+                            // exactly what every window before it measured, so the comparison stays valid.
+                            let cbv = pc_cbv_address();
+                            let from_cbv = pc_from_cbv() && cbv != 0;
+                            let source_page = if from_cbv { cbv } else { window_data_page() };
+                            let from = if from_cbv {
+                                "cbv"
+                            } else if pc_from_cbv() {
+                                "window-no-cbv"
+                            } else {
+                                "window"
+                            };
+                            note_pc_source(source_page, 0, head, from);
+                            // `pc-page:` the page the push block reads, the resource it falls inside, and what the
+                            // title ever did to that resource. `written_by=synthesised` means the dwords are ours and
+                            // the page is only a window; `holder=0x0` means the page is inside no resource this host
+                            // made, so nobody could have written it and the push is reading unmapped guest memory.
+                            {
+                                static PAGES: AtomicU64 = AtomicU64::new(0);
+                                if PAGES.fetch_add(1, Ordering::Relaxed) < 8 {
+                                    let held = containing_id(resources, source_page);
+                                    let holder = held.map(|(id, _)| id).unwrap_or(0);
+                                    // The offset and the size beside the holder: a page at offset 0 of a resource
+                                    // the title wrote at 0x10000 is the containment-versus-identity mistake again,
+                                    // and it would look exactly like an empty page.
+                                    let offset = held
+                                        .map(|(_, entry)| source_page.wrapping_sub(entry.address))
+                                        .unwrap_or(0);
+                                    let size = held.map(|(_, entry)| entry.bytes).unwrap_or(0);
+                                    let ops = resource_ops()
+                                        .lock()
+                                        .ok()
+                                        .and_then(|held| held.get(&holder).map(|ops| (ops.draw_into, ops.copy, ops.dispatch, ops.first_frame, ops.last_frame)));
+                                    tracing::warn!(
+                                        state = format_args!("0x{key:x}"),
+                                        source = format_args!("0x{source_page:x}"),
+                                        written_by = from,
+                                        // `holder=none` rather than `holder=0x0`: three zeros together read as three
+                                        // missing values, and this is one branch -- the page is inside no resource
+                                        // this host made, so nobody could have written it.
+                                        holder = %if holder == 0 { "none".to_owned() } else { format!("0x{holder:x}") },
+                                        offset = format_args!("0x{offset:x}"),
+                                        size = format_args!("0x{size:x}"),
+                                        draw_into = ops.map(|ops| ops.0).unwrap_or(0),
+                                        copy = ops.map(|ops| ops.1).unwrap_or(0),
+                                        dispatch = ops.map(|ops| ops.2).unwrap_or(0),
+                                        first_frame = ops.map(|ops| ops.3).unwrap_or(0),
+                                        last_frame = ops.map(|ops| ops.4).unwrap_or(0),
+                                        "pc-page: the page the push block reads, the resource it falls inside, and what the title ever did to that resource"
+                                    );
+                                }
+                            }
+                            // `pc-holder-census:` every resource this host knows, and whether the push block's page
+                            // falls inside one. `holder=none` on the `pc-page` line has two explanations with
+                            // different fixes: the resource is in our table and the lookup is broken, or the title
+                            // allocated memory we never saw. This print separates them, and when the page is inside
+                            // none it names the nearest range below and above so the gap is visible rather than
+                            // inferred. The rows are capped; the true total is printed beside them.
+                            {
+                                static CENSUS: AtomicU64 = AtomicU64::new(0);
+                                if CENSUS.fetch_add(1, Ordering::Relaxed) < 2 {
+                                    let mut rows: Vec<(u64, u64, u64)> = resources
+                                        .iter()
+                                        .filter(|(_, entry)| entry.address != 0)
+                                        .map(|(id, entry)| (*id, entry.address, entry.bytes))
+                                        .collect();
+                                    rows.sort_by_key(|row| row.1);
+                                    let total = rows.len();
+                                    let mut inside = String::from("none");
+                                    let mut below = String::from("none");
+                                    let mut above = String::from("none");
+                                    for (id, address, bytes) in &rows {
+                                        let end = address.saturating_add((*bytes).max(1));
+                                        if source_page >= *address && source_page < end {
+                                            inside = format!(
+                                                "0x{id:x}@0x{address:x}+0x{:x}",
+                                                source_page - address
+                                            );
+                                        }
+                                        if end <= source_page {
+                                            below = format!("0x{id:x}@0x{address:x}+0x{bytes:x}");
+                                        }
+                                        if *address > source_page && above == "none" {
+                                            above = format!("0x{id:x}@0x{address:x}+0x{bytes:x}");
+                                        }
+                                    }
+                                    tracing::warn!(
+                                        source = format_args!("0x{source_page:x}"),
+                                        resources = total,
+                                        inside = %inside,
+                                        nearest_below = %below,
+                                        nearest_above = %above,
+                                        "pc-holder-census: every resource this host knows, and whether the push block's page falls inside one"
+                                    );
+                                    for (id, address, bytes) in rows.iter().take(64) {
+                                        tracing::warn!(
+                                            id = format_args!("0x{id:x}"),
+                                            address = format_args!("0x{address:x}"),
+                                            bytes = format_args!("0x{bytes:x}"),
+                                            "pc-holder-row: one resource this host knows"
+                                        );
+                                    }
+                                    if total > 64 {
+                                        tracing::warn!(
+                                            total,
+                                            shown = 64,
+                                            "pc-holder-row: the table is longer than the rows printed"
+                                        );
+                                    }
+                                }
+                            }
+                            if pc_full_page() && looks_like_image(read, source_page) {
+                                // An image is never a constants source: the arm that fed the shader an `MZ` header did
+                                // it because nothing checked. The push is skipped and the refusal is printed.
+                                static GUARD: AtomicU64 = AtomicU64::new(0);
+                                if GUARD.fetch_add(1, Ordering::Relaxed) < 8 {
+                                    tracing::warn!(
+                                        state = format_args!("0x{key:x}"),
+                                        address = format_args!("0x{source_page:x}"),
+                                        looks_like_image = "yes",
+                                        refused = "yes",
+                                        "window-guard: the page a push block would come from is a loaded image, so this draw pushes nothing"
+                                    );
+                                }
+                                continue;
+                            }
+                        }
                         device.cmd_push_constants(
                             self.command,
                             made.layout,
@@ -8566,6 +11412,31 @@ impl Executor {
                             0,
                             &block[..size],
                         );
+                        // Whether the push covers the bytes the fragment's index arithmetic reads: an
+                        // unpushed range is undefined, not zero, and `index1` depends on `pc[0][8]` and
+                        // `pc[0][9]`. The first sixteen dwords are printed so the value is the one sent.
+                        {
+                            static PUSHED: AtomicU64 = AtomicU64::new(0);
+                            if PUSHED.fetch_add(1, Ordering::Relaxed) < 8 {
+                                let head: Vec<String> = block
+                                    .chunks_exact(4)
+                                    .take(16)
+                                    .map(|word| {
+                                        format!(
+                                            "{:08x}",
+                                            u32::from_le_bytes([word[0], word[1], word[2], word[3]])
+                                        )
+                                    })
+                                    .collect();
+                                tracing::warn!(
+                                    state = format_args!("0x{key:x}"),
+                                    size,
+                                    covers_0_to_143 = if size >= 144 { "yes" } else { "no" },
+                                    head = %head.join(","),
+                                    "push-constants: the block this draw sends, and whether it covers the bytes the fragment reads"
+                                );
+                            }
+                        }
                     }
                     bound = if probe_draw.is_some() { None } else { Some(key) };
                 }
@@ -8592,6 +11463,140 @@ impl Executor {
                         let buffers: Vec<vk::Buffer> = bound_slots[at..end].iter().map(|(_, buffer)| *buffer).collect();
                         let offsets: Vec<u64> = vec![0; buffers.len()];
                         device.cmd_bind_vertex_buffers(self.command, bound_slots[at].0, &buffers, &offsets);
+                        // The snapshot the GPU will read, beside the title's memory now. `upload()` copies once and
+                        // caches, so a title that writes its vertices after the first bind leaves the shader reading
+                        // a stale copy - and every print that reads the guest bytes directly would still look right.
+                        static SNAPSHOT: AtomicU64 = AtomicU64::new(0);
+                        if SNAPSHOT.fetch_add(1, Ordering::Relaxed) < 8 {
+                            let (slot, buffer) = bound_slots[at];
+                            let source = scope
+                                .iter()
+                                .find(|(seen, _, _, _)| *seen == slot)
+                                .map(|(_, address, _, _)| *address)
+                                .unwrap_or(0);
+                            // The whole bound range, not the first vertex: a comparison over 24 bytes says `same`
+                            // while vertices 1 and 2 differ, and the refresh then never fires for the case it was
+                            // built for.
+                            let length = self
+                                .uploaded
+                                .iter()
+                                .find(|(_, held)| **held == buffer)
+                                .map(|(key, _)| key.1)
+                                .unwrap_or(24)
+                                .min(1 << 20);
+                            let mut snapshot = vec![0u8; length as usize];
+                            let mut snapshot_ok = false;
+                            if let Some((_, allocated)) = self.held.iter().find(|(held, _)| *held == buffer)
+                                && let Ok(pointer) =
+                                    device.map_memory(*allocated, 0, length, vk::MemoryMapFlags::empty())
+                            {
+                                std::ptr::copy_nonoverlapping(
+                                    pointer as *const u8,
+                                    snapshot.as_mut_ptr(),
+                                    length as usize,
+                                );
+                                device.unmap_memory(*allocated);
+                                snapshot_ok = true;
+                            }
+                            let mut guest = vec![0u8; length as usize];
+                            let guest_ok = read(source, &mut guest);
+                            let hex = |bytes: &[u8]| {
+                                bytes
+                                    .chunks_exact(4)
+                                    .map(|word| {
+                                        format!(
+                                            "{:08x}",
+                                            u32::from_le_bytes([word[0], word[1], word[2], word[3]])
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            };
+                            tracing::warn!(
+                                slot,
+                                address = format_args!("0x{source:x}"),
+                                snapshot_read = if snapshot_ok { "yes" } else { "no" },
+                                snapshot = %if snapshot_ok { hex(&snapshot[..snapshot.len().min(24)]) } else { String::from("unread") },
+                                guest_read = if guest_ok { "yes" } else { "no" },
+                                guest = %if guest_ok { hex(&guest[..guest.len().min(24)]) } else { String::from("unread") },
+                                same = if snapshot_ok && guest_ok && snapshot == guest { "yes" } else { "no" },
+                                length,
+                                "vertex-snapshot: the bytes the GPU will read, beside the title's memory now"
+                            );
+                            // `VICTORY_REFRESH_VERTEX=1`: the upload is a one-time copy, so a title that rewrites its
+                            // vertices leaves the shader reading a stale snapshot - measured above, `same=no` with the
+                            // snapshot holding a previous frame's values. Re-copy the whole buffer when the first
+                            // dwords differ, which is the cheapest correct refresh: one comparison per bind, and a
+                            // copy only when the title has actually written.
+                            if std::env::var_os("VICTORY_REFRESH_VERTEX").is_some()
+                                && snapshot_ok
+                                && guest_ok
+                                && snapshot != guest
+                                && let Some((_, allocated)) = self.held.iter().find(|(held, _)| *held == buffer)
+                                && let Some((_, length)) = self
+                                    .uploaded
+                                    .iter()
+                                    .find(|(_, held)| **held == buffer)
+                                    .map(|(key, _)| *key)
+                                && let Ok(pointer) =
+                                    device.map_memory(*allocated, 0, length, vk::MemoryMapFlags::empty())
+                            {
+                                std::ptr::copy_nonoverlapping(
+                                    source as *const u8,
+                                    pointer.cast::<u8>(),
+                                    length as usize,
+                                );
+                                device.unmap_memory(*allocated);
+                                static REFRESHED: AtomicU64 = AtomicU64::new(0);
+                                if REFRESHED.fetch_add(1, Ordering::Relaxed) < 8 {
+                                    tracing::warn!(
+                                        slot,
+                                        address = format_args!("0x{source:x}"),
+                                        length,
+                                        "vertex-refresh: the snapshot differed from the title's memory and was re-copied"
+                                    );
+                                }
+                            }
+                            // `VICTORY_PATCH_COLOUR=1`: a labelled control, not a measurement. The fragment that
+                            // draws (`0xf3e9bb62`) unpacks its varying with `UnpackHalf2x16`, so a varying of
+                            // `1.0f` reads as `(0.0, 1.0)` and the title's own stream carries `0xffffffff` there.
+                            // This rewrites the colour dword of every vertex in the uploaded buffer to
+                            // `0x3c003c00` - two half-floats of one - so the unpack yields `(1,1,1,1)`.
+                            if std::env::var_os("VICTORY_PATCH_COLOUR").is_some()
+                                && let Some((_, allocated)) = self.held.iter().find(|(held, _)| *held == buffer)
+                                && let Some((_, length)) = self
+                                    .uploaded
+                                    .iter()
+                                    .find(|(_, held)| **held == buffer)
+                                    .map(|(key, _)| *key)
+                                && let Ok(pointer) =
+                                    device.map_memory(*allocated, 0, length, vk::MemoryMapFlags::empty())
+                            {
+                                let stride = 24usize;
+                                let mut patched = 0usize;
+                                let mut at = 12usize;
+                                while at + 4 <= length as usize {
+                                    std::ptr::write_unaligned(
+                                        (pointer as *mut u8).add(at).cast::<u32>(),
+                                        0x3C00_3C00u32.to_le(),
+                                    );
+                                    patched += 1;
+                                    at += stride;
+                                }
+                                device.unmap_memory(*allocated);
+                                static PATCHED: AtomicU64 = AtomicU64::new(0);
+                                if PATCHED.fetch_add(1, Ordering::Relaxed) < 8 {
+                                    tracing::warn!(
+                                        slot,
+                                        address = format_args!("0x{source:x}"),
+                                        length,
+                                        patched,
+                                        value = "0x3c003c00",
+                                        "patch-colour: every vertex's colour dword is two half-floats of one"
+                                    );
+                                }
+                            }
+                        }
                         at = end;
                     }
                 }
@@ -8709,6 +11714,82 @@ impl Executor {
                 static LAST_COUNT: AtomicU64 = AtomicU64::new(0);
                 let bias = self.console.window_offset;
                 let frame_changed = LAST_BIAS.swap(bias, Ordering::Relaxed) != bias;
+                // `GDK_LATEFRAME=1`: one sample of these same reads at 30, 60 and 90 seconds, so a frame the title
+                // reaches after it is past its wait is measured exactly as the frames it reached while stuck. The block
+                // as sent, the block this host pushed, and the window's first eight dwords at its base, with a hash over
+                // the forty dwords so the values can be checked by arithmetic and not only by eye.
+                if std::env::var_os("VICTORY_CONTROL_TRIANGLE").is_some() {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| match crate::vulkan::compute::control_triangle() {
+                        Ok((vertex, fragment, ve, fe)) => tracing::warn!(
+                            vertex_words = vertex.len(),
+                            fragment_words = fragment.len(),
+                            vs_entry = %ve,
+                            fs_entry = %fe,
+                            "control-triangle: the host-assembled magenta triangle's two stages are built, with no container and no push block"
+                        ),
+                        Err(error) => {
+                            tracing::warn!(%error, "control-triangle: the host-assembled triangle did not assemble")
+                        }
+                    });
+                }
+                {
+                    let late_s = late_frame_slot();
+                    if late_s != 0 {
+                        let words_of = |bytes: &[u8]| -> Vec<u32> {
+                            bytes
+                                .chunks_exact(4)
+                                .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+                                .collect()
+                        };
+                        let sent = words_of(&self.console.block());
+                        let (pushed, pushes) = pushed_block();
+                        let pushed_words = words_of(&pushed);
+                        let show = |words: &[u32]| {
+                            words
+                                .iter()
+                                .map(|word| format!("{word:08x}"))
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        };
+                        // Read the block the GPU actually got, not a re-derived copy: the pair at words 1 and 2 is
+                        // the bias the module adds before its >>2 index, and the index it implies for the window's
+                        // own start must be 0.
+                        let pushed_base = (u64::from(pushed_words.get(1).copied().unwrap_or(0)))
+                            | (u64::from(pushed_words.get(2).copied().unwrap_or(0)) << 32);
+                        let window_page = match window_data_page() {
+                            0 => top_writer_page().unwrap_or(0),
+                            page => page,
+                        };
+                        let index_for_window_start =
+                            pushed_base.wrapping_add(window_page & !0xFFFFu64) >> 2;
+                        let mut head = [0u8; 32];
+                        let window_readable = unsafe { self.window_bytes(device, 0, &mut head) };
+                        let window_words = words_of(&head);
+                        tracing::warn!(
+                            late_s,
+                            frame = self.frames,
+                            state = format_args!("0x{key:x}"),
+                            window_offset = format_args!("0x{bias:016x}"),
+                            window_readable,
+                            window_d0_7 = %show(&window_words),
+                            cbv = format_args!("0x{:x}", pc_cbv_address()),
+                            sent_nonzero = sent.iter().filter(|word| **word != 0).count(),
+                            sent_hash = format_args!("0x{:016x}", block_hash(&sent)),
+                            sent_d0_15 = %show(&sent[..16.min(sent.len())]),
+                            pushes,
+                            pushed_nonzero = pushed_words.iter().filter(|word| **word != 0).count(),
+                            pushed_hash = format_args!("0x{:016x}", block_hash(&pushed_words)),
+                            pushed_d1_2 = format_args!(
+                                "0x{:08x},0x{:08x}",
+                                pushed_words.get(1).copied().unwrap_or(0),
+                                pushed_words.get(2).copied().unwrap_or(0)
+                            ),
+                            index_for_window_start,
+                            "late-frame: the painter's inputs at 30/60/90 s, from the reads the early lines use — the block as sent, the block this host pushed, and the window's first eight dwords at its base"
+                        );
+                    }
+                }
                 if frame_changed && BLOCK_LINES.fetch_add(1, Ordering::Relaxed) < 8 {
                     // (1) The window's own bytes at its base, which is where an index of zero reads.
                     let mut head = [0u8; 64];
@@ -8971,8 +12052,28 @@ impl Executor {
                 static PAINTERS: std::sync::Mutex<Vec<(u64, u64)>> =
                     std::sync::Mutex::new(Vec::new());
                 let mut seen = PAINTERS.lock().expect("the painter lock");
-                if !seen.contains(&(resource, key)) && seen.len() < 8 {
+                // The vec is uncapped so `painters_seen` is a true total, not a table length,
+                // and a target some state samples is never capped out: the subject of this
+                // window is the texture that reads zero, and a cap of 8 hid it in TX4 the way
+                // a cap of 8 hid `element-name` in TX5.
+                let sampled_target = self.sample_memory.contains_key(&resource);
+                // Every resource a draw has ever written, so a sampled resource can be asked the
+                // reverse question: does anything draw into it? `sampled_by_a_state=no` says no
+                // draw's target is sampled; this says whether the resource a state samples is
+                // ever a draw's target at all, which separates "the pass draws nothing" from
+                // "the pass is never issued".
+                {
+                    let mut drawn = DRAWN_TARGETS.lock().expect("the drawn-target lock");
+                    if !drawn.contains(&resource) {
+                        drawn.push(resource);
+                    }
+                }
+                let fresh = !seen.contains(&(resource, key));
+                if fresh {
                     seen.push((resource, key));
+                }
+                let painters_seen = seen.len();
+                if fresh && (painters_seen <= 64 || sampled_target) {
                     drop(seen);
                     let sampled: Vec<String> = made
                         .sampled
@@ -8992,7 +12093,19 @@ impl Executor {
                                     )
                                 })
                                 .unwrap_or_else(|| "unknown".to_owned());
-                            format!("s{set}/b{binding}:0x{named:x}:{kind:?}:{shape}")
+                            // The reverse direction, per sampled resource: whether the title ever
+                            // bound it as a target this host made, and whether any draw has
+                            // actually written it. `bound_as_target=no` means the render-to-texture
+                            // pass is not merely drawing nothing -- it is not being issued.
+                            let drawn_into = DRAWN_TARGETS
+                                .lock()
+                                .map(|drawn| drawn.contains(named))
+                                .unwrap_or(false);
+                            format!(
+                                "s{set}/b{binding}:0x{named:x}:{kind:?}:{shape}:bound_as_target={}:drawn_into={}:scope=process",
+                                if self.targets.contains_key(named) { "yes" } else { "no" },
+                                if drawn_into { "yes" } else { "no" }
+                            )
                         })
                         .collect();
                     // The three values behind a wrapped console base, printed apart so a
@@ -9019,11 +12132,18 @@ impl Executor {
                         .map(|(_, address, size, stride)| (*address, *size, *stride))
                         .unwrap_or((0, 0, 0));
                     let in_resource = containing_id(resources, vb).map(|(id, _)| id).unwrap_or(0);
+                    // `sampled_by_a_state` is the reverse of `sampled`: it says whether the
+                    // resource this draw writes is one some state reads as a texture. A draw
+                    // whose target is never sampled is a pass with no consumer; a sampled
+                    // resource with no draw into it is a texture nothing fills, and the two
+                    // read identically in a log that only prints the forward direction.
                     tracing::warn!(
                         target = format_args!("0x{resource:x}"),
                         state = format_args!("0x{key:x}"),
                         pushes = made.push_constants,
                         sampled = %sampled.join(","),
+                        sampled_by_a_state = if sampled_target { "yes" } else { "no" },
+                        painters_seen,
                         "painter: the state that draws into this target, and what it samples"
                     );
                     // The vertex stream as the pipeline will read it: each of the first three
@@ -9056,11 +12176,48 @@ impl Executor {
                         }
                         tracing::warn!(
                             state = format_args!("0x{key:x}"),
+                            vs = %made.vertex_hash,
                             inputs = %made.input_map.join(" "),
+                            declared = %made.declared_inputs,
                             stride,
                             vertices = %vertices.join(" | "),
                             "painter-input: the element map this pipeline was built with, and the first vertices as it reads them"
                         );
+                    }
+                    // The count the window cannot otherwise give. `painter-input` is capped, so a
+                    // log carrying three of them cannot say how many states the title has, and a
+                    // sweep across 756 logs on a slow drive is the wrong shape for the question --
+                    // it timed out at 605 s. One line per state, with the totals beside it.
+                    //
+                    // `count_mismatch` is the only disagreement this host can see without the
+                    // semantic names: the layout's element count against the shader's declared
+                    // input count. An order disagreement with equal counts is invisible here and
+                    // is what `element-name` exists to expose.
+                    {
+                        static STATES: AtomicU64 = AtomicU64::new(0);
+                        static WITH_ELEMENTS: AtomicU64 = AtomicU64::new(0);
+                        static COUNT_MISMATCH: AtomicU64 = AtomicU64::new(0);
+                        let states = STATES.fetch_add(1, Ordering::Relaxed) + 1;
+                        let elements = made.input_map.len();
+                        let declared = made.declared_inputs.matches("loc").count();
+                        if elements > 0 {
+                            WITH_ELEMENTS.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if elements != declared {
+                            COUNT_MISMATCH.fetch_add(1, Ordering::Relaxed);
+                        }
+                        // Every eighth state, and the first four. `states == 1 || states % 64`
+                        // printed once, before any state with elements existed, and the window
+                        // read `with_elements=0` as a steady state -- the same mistake as reading
+                        // `issued=0 nopipe=6652` from the first 60 s of a window.
+                        if states <= 4 || states % 8 == 0 {
+                            tracing::warn!(
+                                states,
+                                with_elements = WITH_ELEMENTS.load(Ordering::Relaxed),
+                                count_mismatch = COUNT_MISMATCH.load(Ordering::Relaxed),
+                                "painter-input-count: states this host built a vertex stage for, how many named an element, and how many whose element count differs from the shader's declared input count"
+                            );
+                        }
                     }
                     // The push block exactly as it is sent, and the list's own root writes: a base
                     // that was never written and a base that was written and dropped read
@@ -9080,6 +12237,77 @@ impl Executor {
                         push_block = %sent.join(","),
                         "painter-constants: the push block as sent, and every root write this list made"
                     );
+                    // `VICTORY_INTERP=1`: a vertex stage whose position comes out of the storage buffer at
+                    // `DATA_BINDING` rather than out of a vertex stream. The builtins it declares are its whole
+                    // interface, and Vulkan allows only `VertexIndex` (42), `InstanceIndex` (43), `BaseVertex`
+                    // (4424) and `BaseInstance` (4425) as vertex inputs. `FragCoord` is builtin 15, not 41 — 41
+                    // is `SubgroupLocalInvocationId`, which is the builtin module `0xd30e02745bf8da45` forms its
+                    // buffer index from. Whether that builtin is defined in a vertex stage is not a module rule
+                    // at all: it is `supportedStages`, and this device reports `FRAGMENT|COMPUTE`, so a vertex
+                    // stage that reads it reads an undefined value. The states that draw use
+                    // `0x023bb6812ac4334e`, which declares only `Position`, `VertexIndex` and `InstanceIndex`,
+                    // all legal — so its index varies per vertex and the question is its stride and base. The
+                    // page and its first words are printed beside the push block because the index the module
+                    // forms is a function of both, and neither is visible in any other line.
+                    if std::env::var_os("VICTORY_INTERP").is_some() {
+                        static INTERP: AtomicU64 = AtomicU64::new(0);
+                        if INTERP.fetch_add(1, Ordering::Relaxed) < 6 {
+                            let builtins = made
+                                .vertex_builtins
+                                .iter()
+                                .map(u32::to_string)
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            let invalid = made
+                                .vertex_builtins
+                                .iter()
+                                .filter(|builtin| !matches!(**builtin, 42 | 43 | 4424 | 4425))
+                                .map(u32::to_string)
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            let window = self
+                                .windows
+                                .values()
+                                .find(|window| window.binding == DATA_BINDING);
+                            let page = window
+                                .map(|window| {
+                                    format!(
+                                        "0x{:x}+0x{:016x} bytes={} uploaded={}",
+                                        window.page, window.bias, window.bytes, window.uploaded
+                                    )
+                                })
+                                .unwrap_or_else(|| "none".to_owned());
+                            let head = window
+                                .map(|window| {
+                                    let mut words = [0u8; 64];
+                                    if read(window.page, &mut words) {
+                                        words
+                                            .chunks_exact(4)
+                                            .map(|word| {
+                                                format!(
+                                                    "{:08x}",
+                                                    u32::from_le_bytes(word.try_into().expect("four"))
+                                                )
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join(",")
+                                    } else {
+                                        "unreadable".to_owned()
+                                    }
+                                })
+                                .unwrap_or_else(|| "none".to_owned());
+                            tracing::warn!(
+                                state = format_args!("0x{key:x}"),
+                                module = %made.vertex_hash,
+                                builtins = %builtins,
+                                invalid = %invalid,
+                                page = %page,
+                                head = %head,
+                                push_block = %sent.join(","),
+                                "interp-input: the builtins this vertex stage declares, which of them Vulkan forbids as a vertex input, and the page its position is read from"
+                            );
+                        }
+                    }
                     // What the fragment would compute from, and what the table actually names: the constant
                     // buffer behind a descriptor slot, its first dwords in the title's own memory, and the
                     // window's bytes at the page and at the offset the whole-page scan found data at.
@@ -9087,20 +12315,81 @@ impl Executor {
                         static TERMS: AtomicU64 = AtomicU64::new(0);
                         if TERMS.fetch_add(1, Ordering::Relaxed) < 6 {
                             let mut slots: Vec<String> = Vec::new();
+                            let mut targets: Vec<String> = Vec::new();
                             let mut cvb_found = 0u64;
                             if let Some(table_address) = table {
                                 for slot in 0..8u64 {
-                                    let at = table_address + slot * 32;
+                                    let at = record_at(read, table_address + slot * heap_stride_at(table_address));
                                     let mut buf = [0u8; 32];
-                                    if !read(at, &mut buf) {
+                                    if at == 0 || !read(at, &mut buf) {
                                         slots.push(format!("s{slot}:unreadable"));
                                         continue;
                                     }
                                     let value = u64::from_le_bytes(buf[0..8].try_into().expect("eight bytes"));
-                                    let looks = value >= 0x1_0000 && value < 0x8000_0000_0000 && value & 0xf == 0;
-                                    slots.push(format!("s{slot}:0x{value:x}{}", if looks { "*" } else { "" }));
-                                    if looks && cvb_found == 0 {
-                                        cvb_found = value;
+                                    // A table entry can carry a guest address with bits above the forty-eight it
+                                    // needs to name one: `s2` holds bit 52 over `0x68d15cdc40`. The shape test asks
+                                    // the low forty-eight, and marks a slot `~` when the high bits had to go, so the
+                                    // line says which entries are addresses only after masking.
+                                    let masked = value & 0xffff_ffff_ffff;
+                                    let addressable =
+                                        masked >= 0x1_0000 && masked < 0x8000_0000_0000 && masked & 0xf == 0;
+                                    slots.push(format!(
+                                        "s{slot}:0x{value:x}{}",
+                                        if !addressable {
+                                            ""
+                                        } else if masked == value {
+                                            "*"
+                                        } else {
+                                            "~"
+                                        }
+                                    ));
+                                    if addressable {
+                                        // What the entry points at, in words, and one level deeper when its own
+                                        // first dword is address-shaped: the layout rather than the descriptor bits.
+                                        let probe = |at: u64| -> Option<[u8; 32]> {
+                                            let mut head = [0u8; 32];
+                                            read(at, &mut head).then_some(head)
+                                        };
+                                        let words = |head: [u8; 32]| -> String {
+                                            (0..8usize)
+                                                .map(|at| {
+                                                    format!(
+                                                        "{:08x}",
+                                                        u32::from_le_bytes(
+                                                            head[at * 4..at * 4 + 4].try_into().expect("four")
+                                                        )
+                                                    )
+                                                })
+                                                .collect::<Vec<_>>()
+                                                .join(",")
+                                        };
+                                        let mut line = match probe(masked) {
+                                            Some(head) => {
+                                                let first =
+                                                    u64::from_le_bytes(head[0..8].try_into().expect("eight"));
+                                                let inner = first & 0xffff_ffff_ffff;
+                                                let mut text = format!("0x{masked:x}:{}", words(head));
+                                                if inner >= 0x1_0000
+                                                    && inner < 0x8000_0000_0000
+                                                    && inner & 0xf == 0
+                                                {
+                                                    let deep = match probe(inner) {
+                                                        Some(deep) => words(deep),
+                                                        None => "unreadable".to_owned(),
+                                                    };
+                                                    text.push_str(&format!(" ->0x{inner:x}:{deep}"));
+                                                }
+                                                text
+                                            }
+                                            None => format!("0x{masked:x}:unreadable"),
+                                        };
+                                        if masked != value {
+                                            line.push_str(&format!(" (high=0x{:x})", value >> 44));
+                                        }
+                                        targets.push(format!("s{slot}@{line}"));
+                                        if cvb_found == 0 {
+                                            cvb_found = masked;
+                                        }
                                     }
                                 }
                             }
@@ -9150,6 +12439,7 @@ impl Executor {
                                 state = format_args!("0x{key:x}"),
                                 table = format_args!("0x{:x}", table.unwrap_or(0)),
                                 slots = %slots.join(","),
+                                slot_targets = %targets.join(" | "),
                                 cbv = format_args!("0x{cvb_found:x}"),
                                 cbv_dwords = %cbv_dwords.join(","),
                                 window = format_args!("0x{window:x}"),
@@ -9407,11 +12697,650 @@ impl Executor {
             } else {
                 None
             };
+            // `VICTORY_DRAW_PARTS=1`: the draw's shape, printed here where every part of it is in hand.
+            // Recording only -- no bind, no state and no submit depends on this block.
+            if draw_shape() {
+                let n = SHAPE_DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                let (door, state_rva) = self
+                    .state_callsite
+                    .get(&key)
+                    .copied()
+                    .map(|(door, rva)| (door, format!("0x{rva:x}")))
+                    .unwrap_or((u32::MAX, "unrecorded".to_owned()));
+                let built = self.pipelines.get(&key);
+                let module = built.map(|entry| entry.module_source.clone()).unwrap_or_else(|| "unknown".to_owned());
+                let input = built
+                    .map(|entry| {
+                        format!(
+                            "{} shape={}",
+                            if entry.input { "declared" } else { "none" },
+                            entry.input_shape
+                        )
+                    })
+                    .unwrap_or_else(|| "unrecorded".to_owned());
+                let (index_count, index_start) = match index {
+                    Some(_) => (pending.parameters[0], pending.parameters[2]),
+                    None => (pending.parameters[0], pending.parameters[2]),
+                };
+                let (vertex_address, vertex_stride) = match scope.first() {
+                    Some((_, address, _, stride)) => (format!("0x{address:x}"), stride.to_string()),
+                    None => ("none".to_owned(), "-".to_owned()),
+                };
+                let viewport = pending
+                    .recorded
+                    .viewports
+                    .first()
+                    .map(|v| format!("{:.1},{:.1} {:.1}x{:.1}", v.x, v.y, v.width, v.height))
+                    .unwrap_or_else(|| "not recorded".to_owned());
+                let scissor = pending
+                    .recorded
+                    .scissors
+                    .first()
+                    .map(|s| format!("{},{},{}x{}", s.0, s.1, s.2, s.3))
+                    .unwrap_or_else(|| "not recorded".to_owned());
+                let presented = if self.presented_seen.contains(&resource) { "yes" } else { "no" };
+                // The viewport and scissor this host actually set, beside the title's stored word: XBOX-46's
+                // reading of the negated-height pairing depends on which path we take, and one number settles it.
+                let applied = format!(
+                    "{:.0},{:.0} {:.0}x{:.0} scissor={}x{}@{},{}",
+                    draw_viewport.x,
+                    draw_viewport.y,
+                    draw_viewport.width,
+                    draw_viewport.height,
+                    draw_area.extent.width,
+                    draw_area.extent.height,
+                    draw_area.offset.x,
+                    draw_area.offset.y
+                );
+                // What this draw samples, with the resource's guest range, the bytes this host uploaded and whether
+                // the guest content at the head is black: `src=ONE dst=ZERO` over an all-zero colour writes black
+                // with perfect coverage, and a resource that was cut by one of our own caps looks identical to a
+                // resource the title never filled unless the line says which it is.
+                // The b31 index chain, from the block the shader was actually handed: `pc1`/`pc2` are the bias the
+                // module adds before its `>>2`, `addr` is the guest address of the resource the first declared
+                // binding holds, and the index is `(bias + addr) >> 2` -- the same arithmetic the write path asserts
+                // at the window's own start, where `bias + window_base` must index 0. Every word that formed it is
+                // printed beside it, so the arithmetic is checkable rather than trusted.
+                let pc1 = self.last_push.get(1).copied().unwrap_or(0);
+                let pc2 = self.last_push.get(2).copied().unwrap_or(0);
+                let bias = u64::from(pc1) | (u64::from(pc2) << 32);
+                let bound_first = made.sampled.first().map(|(_, _, sampled, _)| *sampled);
+                let addr = bound_first
+                    .and_then(|sampled| resources.get(&sampled))
+                    .map(|entry| entry.address)
+                    .unwrap_or(0);
+                let bound_bytes = bound_first
+                    .and_then(|sampled| self.resources_gpu.get(&sampled))
+                    .map(|entry| entry.bytes)
+                    .unwrap_or(0);
+                let formed = !self.last_push.is_empty() && addr != 0;
+                let index = bias.wrapping_add(addr) >> 2;
+                let inside = bound_bytes > 0 && index.saturating_mul(4) < bound_bytes;
+                let mut dwords = "unformed".to_owned();
+                if formed {
+                    let mut head = [0u8; 64];
+                    dwords = if unsafe { self.window_bytes(device, index.wrapping_mul(4), &mut head) } {
+                        head.chunks_exact(4)
+                            .map(|word| format!("{:08x}", u32::from_le_bytes([word[0], word[1], word[2], word[3]])))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    } else {
+                        "unreadable-at-that-offset".to_owned()
+                    };
+                }
+                let srvs = {
+                    let mut out = Vec::new();
+                    for (set, binding, sampled, _) in made.sampled.iter().take(4) {
+                        let guest: (u64, u64) = resources
+                            .get(sampled)
+                            .map(|entry| (entry.address, entry.bytes))
+                            .unwrap_or((0, 0));
+                        let (uploads, gpu_bytes) = self
+                            .resources_gpu
+                            .get(sampled)
+                            .map(|entry| (entry.uploads, entry.bytes))
+                            .unwrap_or((0, 0));
+                        let mut head = [0u8; 64];
+                        let readable = guest.0 != 0 && read(guest.0, &mut head);
+                        let head_word = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+                        let covers = if guest.1 > 0 {
+                            (gpu_bytes.saturating_mul(100) / guest.1).min(999)
+                        } else {
+                            0
+                        };
+                        out.push(format!(
+                            "s{set}/b{binding}=0x{sampled:x} guest=0x{:x}/{} bound={gpu_bytes} covers={covers}% uploads={uploads} head=0x{head_word:08x} head_readable={}",
+                            guest.0,
+                            guest.1,
+                            if readable { "yes" } else { "no" }
+                        ));
+                    }
+                    if out.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        out.join(" ")
+                    }
+                };
+                // `VICTORY_COMPOSITE_INPUTS=1`: what this draw's fragment stage actually samples, for draws
+                // whose pixel module is the 4654-word compositor. Images first, because "the targets are empty
+                // when the compositor reads them" and "the compositor reads them wrongly" are different bugs and
+                // this line separates them: each bound image prints the resource's own size, the bytes this host
+                // bound, `covers=%`, and a content census over the whole guest range -- dwords spread end to end,
+                // with the method named, so a corner read or a cap can never pass for "the image is black".
+                if std::env::var_os("VICTORY_COMPOSITE_INPUTS").is_some()
+                    && built
+                        .map(|entry| entry.module_hash.contains("words:4654"))
+                        .unwrap_or(false)
+                {
+                    static COMPOSITE_ROWS: AtomicU64 = AtomicU64::new(0);
+                    let rows = COMPOSITE_ROWS.fetch_add(1, Ordering::Relaxed);
+                    if rows < 24 || rows % 128 == 0 {
+                        let mut images: Vec<String> = Vec::new();
+                        for (set, binding, sampled, kind) in made.sampled.iter().take(8) {
+                            let guest = resources
+                                .get(sampled)
+                                .map(|entry| {
+                                    (entry.address, entry.bytes, entry.format(), entry.width(), entry.height())
+                                })
+                                .unwrap_or((0, 0, 0, 0, 0));
+                            let bound = self.resources_gpu.get(sampled).map(|entry| entry.bytes).unwrap_or(0);
+                            let covers = if guest.1 > 0 {
+                                bound.saturating_mul(100) / guest.1
+                            } else {
+                                0
+                            };
+                            let mut nonblack = 0u32;
+                            let mut top = 0u32;
+                            let mut read_words = 0u32;
+                            if guest.1 >= 4 {
+                                let step = (guest.1 / 1024).max(4) & !3;
+                                let mut at = 0u64;
+                                while at + 4 <= guest.1 && read_words < 1024 {
+                                    let mut word = [0u8; 4];
+                                    if read(guest.0 + at, &mut word) {
+                                        let value = u32::from_le_bytes(word);
+                                        if value != 0 {
+                                            nonblack += 1;
+                                            if top == 0 {
+                                                top = value;
+                                            }
+                                        }
+                                    }
+                                    read_words += 1;
+                                    at += step.max(4);
+                                }
+                            }
+                            images.push(format!(
+                                "s{set}/b{binding}={kind:?} guest=0x{:x}/{} size={}x{} format={} bound={bound} covers={covers}% content:nonblack={nonblack}/{read_words} top=0x{top:08x} method=spread-dwords",
+                                guest.0, guest.1, guest.3, guest.4, guest.2
+                            ));
+                        }
+                        let slots = made
+                            .storage
+                            .iter()
+                            .take(8)
+                            .map(|(set, binding)| format!("s{set}/b{binding}"))
+                            .collect::<Vec<_>>();
+                        tracing::warn!(
+                            state = format_args!("0x{key:x}"),
+                            module_hash = %built.map(|entry| entry.module_hash.clone()).unwrap_or_default(),
+                            images = %if images.is_empty() { "none".to_owned() } else { images.join(" ") },
+                            storage_slots = %if slots.is_empty() { "none".to_owned() } else { slots.join(",") },
+                            storage_resource = "not recorded in this row: the b31 chain, dwords= and index_inside_binding= beside it are the same resource's",
+                            images_declared = built.map(|entry| entry.declared_images).unwrap_or(0),
+                            images_bound = made.sampled.len() as u32,
+                            images_bound_of_declared = format_args!(
+                                "{} bound of {} declared",
+                                made.sampled.len(),
+                                built.map(|entry| entry.declared_images).unwrap_or(0)
+                            ),
+                            // The same number under the name the brief asks for: how many of this
+                            // state's declared image slots were filled, so a state that samples
+                            // element 3 of an array with one element bound says so on its own row.
+                            filled = format_args!(
+                                "{} of {}",
+                                made.sampled.len(),
+                                built.map(|entry| entry.declared_images).unwrap_or(0)
+                            ),
+                            root_srv = %built.map_or_else(|| "none".to_owned(), |entry| entry.root_srv.map_or_else(|| "none".to_owned(), |root| format!("0x{root:x}"))),
+                            root_srv_classified = %built.and_then(|entry| entry.root_srv).map_or_else(
+                                || "absent".to_owned(),
+                                |root| match resources.get(&root) {
+                                    Some(entry) => format!("{}x{} format{} bytes{}", entry.width(), entry.height(), entry.format(), entry.bytes),
+                                    None => "no-resource-recorded-for-this-address".to_owned(),
+                                }
+                            ),
+                            table = %built.map_or_else(|| "none".to_owned(), |entry| entry.table.map_or_else(|| "none".to_owned(), |at| format!("0x{at:x}"))),
+                            table_entries = %{
+                                let mut said = Vec::new();
+                                if let Some(at) = built.and_then(|entry| entry.table) {
+                                    for index in 0..4u64 {
+                                        let base = record_at(read, at.wrapping_add(index * heap_stride_at(at)));
+                                        let mut raw = String::new();
+                                        let mut first = None;
+                                        let mut readable = true;
+                                        for word in 0..8u64 {
+                                            let mut bytes = [0u8; 4];
+                                            if read(base + word * 4, &mut bytes) {
+                                                let value = u32::from_le_bytes(bytes);
+                                                if first.is_none() {
+                                                    first = Some(value);
+                                                }
+                                                raw.push_str(&format!("{value:08x} "));
+                                            } else {
+                                                readable = false;
+                                            }
+                                        }
+                                        if !readable {
+                                            said.push(format!("d{index}=unreadable"));
+                                            continue;
+                                        }
+                                        let kind = first.unwrap_or(0);
+                                        let classified = match kind {
+                                            0 => "unused",
+                                            1 => "cbv",
+                                            2 => "srv",
+                                            3 => "uav",
+                                            _ => "unknown",
+                                        };
+                                        said.push(format!("d{index}=kind{kind}({classified}) raw={tail}", tail = raw.trim_end()));
+                                    }
+                                }
+                                if said.is_empty() { "none".to_owned() } else { said.join(" ") }
+                            },
+                            rows = rows + 1,
+                            "composite-inputs: what this draw's fragment stage samples"
+                        );
+                    }
+                }
+                // The state's own rasterizer words, beside the shape: `cull=BACK` against a clockwise triangle
+                // drops every fragment while every other number in this row looks perfect, and our own composite
+                // quad is the only draw that has ever painted precisely because its cull mode is empty.
+                let (cull, front, fill) = match built {
+                    Some(entry) => (
+                        if crate::vulkan::pipeline::no_cull() { "disabled-by-switch".to_owned() } else { entry.cull_mode.clone() },
+                        entry.front_face.clone(),
+                        entry.fill_mode.clone(),
+                    ),
+                    None => ("unrecorded".to_owned(), "unrecorded".to_owned(), "unrecorded".to_owned()),
+                };
+                // The first three vertices at the address the draw binds, decoded by the elements the state
+                // declares: position as three floats, the colour word as hex, the trailing float. Three identical
+                // points cover nothing and look exactly like a culling failure in the counters, so the content is
+                // the tie-breaker the shape alone cannot be.
+                let vertices = match scope.first() {
+                    Some((_, address, _, stride)) if *stride >= 20 && *stride <= 128 => {
+                        let mut out = Vec::with_capacity(3);
+                        for vertex in 0..3u64 {
+                            let mut raw = [0u8; 128];
+                            let base = address + vertex * stride;
+                            if !read(base, &mut raw[..*stride as usize]) {
+                                out.push(format!("v{vertex}:unreadable"));
+                                break;
+                            }
+                            let at = |offset: usize| {
+                                f32::from_le_bytes([
+                                    raw[offset],
+                                    raw[offset + 1],
+                                    raw[offset + 2],
+                                    raw[offset + 3],
+                                ])
+                            };
+                            let colour = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+                            out.push(format!(
+                                "v{vertex}:({:.4},{:.4},{:.4}) colour=0x{colour:08x} extra={:.4}",
+                                at(0),
+                                at(4),
+                                at(8),
+                                at(16)
+                            ));
+                        }
+                        out.join(" ")
+                    }
+                    _ => "no-vertex-buffer".to_owned(),
+                };
+                // Whether this draw opened a query. Read from the real `cover_query` below, never by calling
+                // `cover_take` here: that call advances the per-frame query quota, and a second caller would
+                // hand the instrument the next index and misalign every answer after it.
+                let queried = cover_query.is_some();
+                if queried {
+                    SHAPE_QUERIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if key == COVER_STARRED_STATE {
+                        SHAPE_QUERIED_STARRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                if SHAPE_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                    tracing::warn!(
+                        n,
+                        state = format_args!("0x{key:x}"),
+                        state_rva = %state_rva,
+                        door = if door == u32::MAX { "none".to_owned() } else { door.to_string() },
+                        module = %module,
+                        topology = ?made.topology,
+                        input = %input,
+                        indexed = pending.indexed,
+                        index_count,
+                        index_start,
+                        vertex_address = %vertex_address,
+                        vertex_stride = %vertex_stride,
+                        viewport = %viewport,
+                        scissor = %scissor,
+                        target = format_args!("0x{resource:x}"),
+                        presented,
+                        cull = %cull,
+                        front = %front,
+                        fill = %fill,
+                        vertices = %vertices,
+                        applied = %applied,
+                        srvs = %srvs,
+                        module_hash = %built.map(|entry| entry.module_hash.clone()).unwrap_or_else(|| "unrecorded".to_owned()),
+                        pc1 = format_args!("0x{pc1:08x}"),
+                        pc2 = format_args!("0x{pc2:08x}"),
+                        addr = format_args!("0x{addr:x}"),
+                        index = %if formed { index.to_string() } else { "unformed".to_owned() },
+                        index_inside_binding = if !formed { "unformed" } else if inside { "yes" } else { "no" },
+                        dwords = %dwords,
+                        // A draw whose coverage was not measured must never look like one that covered nothing.
+                        fragments = if queried { "queried" } else { "unqueried" },
+                        "draw-parts: the shape this draw was issued with, as the title set it"
+                    );
+                } else {
+                    tracing::debug!(n, fragments = if queried { "queried" } else { "unqueried" }, "draw-parts: bounded table is full");
+                }
+            }
             if let (Some(pool), Some(query)) = (self.cover_pool, cover_query) {
                 unsafe {
                     device.cmd_begin_query(self.command, pool, query, vk::QueryControlFlags::empty());
                 }
             }
+            // What the vertex stage reads through a foreign bind: the first three vertices at the address the
+            // title's own descriptor named. `degenerate` is three points identical, which covers nothing and paints
+            // nothing while every other counter in this log looks healthy; three distinct in-clip points say the
+            // fetch was the whole problem.
+            if let Some((foreign_address, foreign_size)) = made.foreign.first().copied() {
+                static ORD: AtomicU64 = AtomicU64::new(0);
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                let ordinal = ORD.fetch_add(1, Ordering::Relaxed);
+                let stride = scope.first().map(|(_, _, _, stride)| *stride).unwrap_or(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 16 && stride >= 12 {
+                    let mut points: Vec<(f32, f32, f32, f32, bool)> = Vec::with_capacity(3);
+                    for vertex in 0..3u64 {
+                        let mut raw = [0u8; 16];
+                        let at = foreign_address + vertex * stride;
+                        let inside = at + 16 <= foreign_address + foreign_size && read(at, &mut raw);
+                        let word = |offset: usize| {
+                            f32::from_le_bytes([raw[offset], raw[offset + 1], raw[offset + 2], raw[offset + 3]])
+                        };
+                        points.push(if inside {
+                            (word(0), word(4), word(8), word(12), true)
+                        } else {
+                            (0.0, 0.0, 0.0, 0.0, false)
+                        });
+                    }
+                    let readable = points.iter().all(|point| point.4);
+                    let same = points[0].0 == points[1].0
+                        && points[0].1 == points[1].1
+                        && points[0].2 == points[1].2
+                        && points[1].0 == points[2].0
+                        && points[1].1 == points[2].1
+                        && points[1].2 == points[2].2;
+                    let in_clip = |point: &(f32, f32, f32, f32, bool)| {
+                        point.4 && point.3 > 0.0 && point.0.abs() <= point.3 && point.1.abs() <= point.3
+                    };
+                    let clip = if !readable {
+                        "unreadable"
+                    } else if same {
+                        "degenerate"
+                    } else if points.iter().all(in_clip) {
+                        "inside"
+                    } else {
+                        "outside"
+                    };
+                    tracing::warn!(
+                        draw = ordinal,
+                        bindings = made.foreign.len(),
+                        address = format_args!("0x{foreign_address:x}"),
+                        stride,
+                        v0 = %format!("({},{},{},{})", points[0].0, points[0].1, points[0].2, points[0].3),
+                        v1 = %format!("({},{},{},{})", points[1].0, points[1].1, points[1].2, points[1].3),
+                        v2 = %format!("({},{},{},{})", points[2].0, points[2].1, points[2].2, points[2].3),
+                        clip,
+                        "vertex-fetch: the first three vertices the vertex stage reads through the title's own address"
+                    );
+                }
+            }
+            // A draw is legal only inside a begun pass and under a bound pipeline, and neither has ever been counted:
+            // every field printed tonight looks perfect while a `vkCmdDraw` with no pipeline before it writes nothing.
+            static PASS_BEGINS: AtomicU64 = AtomicU64::new(0);
+            static PIPELINE_BINDS: AtomicU64 = AtomicU64::new(0);
+
+            // `VICTORY_TITLE_STREAM=1`: the vertices this draw actually starts at, decoded by the elements the
+            // state declares, with the draw's own FirstVertex and VertexCount beside them. The three-vertex form
+            // above starts at index zero, and a stream that is right at zero and wrong at 4096 is a different
+            // finding; `stream-source` is `title` only when the address is a range this host uploaded from the
+            // title's own memory, and `unknown` otherwise rather than a guess.
+            if std::env::var_os("VICTORY_TITLE_STREAM").is_some() {
+                static STREAM: AtomicU64 = AtomicU64::new(0);
+                if STREAM.fetch_add(1, Ordering::Relaxed) < 24 {
+                    let first_vertex = pending.parameters[2] as u64;
+                    let vertex_count = pending.parameters[0] as u64;
+                    let (address, size, stride) = match scope.first() {
+                        Some((_, address, size, stride)) => (*address, *size, *stride),
+                        None => (0, 0, 0),
+                    };
+                    let source = if address != 0
+                        && self.uploaded.contains_key(&(address, size.clamp(1, 64 << 20)))
+                    {
+                        "title"
+                    } else {
+                        "unknown"
+                    };
+                    let rows = if stride >= 24 && stride <= 128 {
+                        let mut rows = Vec::with_capacity(8);
+                        for index in 0..8u64 {
+                            let vertex = first_vertex + index;
+                            if vertex >= vertex_count {
+                                break;
+                            }
+                            let mut raw = [0u8; 128];
+                            if !read(address + vertex * stride, &mut raw[..stride as usize]) {
+                                rows.push(format!("v{vertex}:unreadable"));
+                                break;
+                            }
+                            let float_at = |offset: usize| {
+                                f32::from_le_bytes([
+                                    raw[offset],
+                                    raw[offset + 1],
+                                    raw[offset + 2],
+                                    raw[offset + 3],
+                                ])
+                            };
+                            rows.push(format!(
+                                "v{}:pos=({:.4},{:.4},{:.4}) colour=0x{:08x} uv=({:.4},{:.4})",
+                                vertex,
+                                float_at(0),
+                                float_at(4),
+                                float_at(8),
+                                u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
+                                float_at(16),
+                                float_at(20)
+                            ));
+                        }
+                        rows.join(" ")
+                    } else {
+                        "unreadable-stride".to_owned()
+                    };
+                    // Where those vertices land once the transform is applied, and the triangle's screen-space area with
+                    // its sign: a culled triangle and a triangle that does not cover look identical in every counter,
+                    // and the sign of the area is the winding the rasterizer sees.
+                    let (mut clip, mut area) = ("unreadable".to_owned(), 0.0f32);
+                    if stride >= 20 && stride <= 128 {
+                        let (width, height) = std::env::var("VICTORY_VIEWPORT")
+                            .ok()
+                            .and_then(|text| {
+                                let (left, right) = text.split_once('x')?;
+                                Some((left.parse::<f32>().ok()?, right.parse::<f32>().ok()?))
+                            })
+                            .unwrap_or((3840.0, 2160.0));
+                        let mut points = Vec::with_capacity(3);
+                        for index in 0..3u64 {
+                            let mut raw = [0u8; 128];
+                            if !read(address + (first_vertex + index) * stride, &mut raw[..stride as usize]) {
+                                break;
+                            }
+                            let fx = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                            let fy = f32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+                            points.push((fx * 2.0 / width - 1.0, 1.0 - fy * 2.0 / height));
+                        }
+                        if points.len() == 3 {
+                            area = 0.5
+                                * ((points[1].0 - points[0].0) * (points[2].1 - points[0].1)
+                                    - (points[2].0 - points[0].0) * (points[1].1 - points[0].1));
+                            clip = points
+                                .iter()
+                                .map(|(x, y)| {
+                                    format!("({x:.3},{y:.3}){}", if x.abs() <= 1.0 && y.abs() <= 1.0 { "in" } else { "out" })
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                        }
+                    }
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        buffer = format_args!("0x{address:x}"),
+                        size,
+                        stride,
+                        first_vertex,
+                        vertex_count,
+                        vertices = 8,
+                        stream_source = source,
+                        rows = %rows,
+                        "title-stream: the vertices this draw starts at, decoded by the elements the state declares"
+                    );
+                    // The state as this host actually created it, beside the field that has never been printed: the
+                    // topology is the pipeline's own, not the list's, and the colour attachment's format, samples,
+                    // blend factors and write mask are what the driver was handed rather than what we recorded.
+                    let state_fields = match self.pipelines.get(&key) {
+                        Some(entry) => format!(
+                            "topology={:?} target_format={} samples={} blend={} blend_src={} blend_dst={} blend_op={} write_mask_created={} fragment_hash={} cull={} fill={} front={}",
+                            entry.topology,
+                            entry.target_format,
+                            entry.samples,
+                            entry.blend,
+                            entry.blend_src,
+                            entry.blend_dst,
+                            entry.blend_op,
+                            entry.write_mask,
+                            entry.module_hash,
+                            entry.cull_mode,
+                            entry.fill_mode,
+                            entry.front_face
+                        ),
+                        None => "topology=unrecorded state=unrecorded".to_owned(),
+                    };
+                    let emit = format!(
+                        "count={} first={} instance_count={} indexed=false",
+                        pending.parameters[0], pending.parameters[2], pending.parameters[1]
+                    );
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        clip = %clip,
+                        area = format_args!("{area:.4}"),
+                        winding = if area < 0.0 { "one" } else if area > 0.0 { "other" } else { "degenerate" },
+                        cull = crate::vulkan::pipeline::no_cull().then(|| "disabled-by-switch".to_owned()),
+                        control = if std::env::var_os("VICTORY_VS_PIXEL").is_some() { "vs-pixel" } else { "title" },
+                        CONTROL = if std::env::var_os("VICTORY_VS_PIXEL").is_some() { "yes" } else { "no" },
+                        pipeline = %state_fields,
+                        emit = %emit,
+                        pass_begins = PASS_BEGINS.load(Ordering::Relaxed),
+                        pipeline_binds = PIPELINE_BINDS.load(Ordering::Relaxed),
+                        recorded = self.recorded,
+                        frame_ends = FRAME_ENDS.load(Ordering::Relaxed),
+                        frame_submits = FRAME_SUBMITS.load(Ordering::Relaxed),
+                        "vs-clip: where those vertices land, the triangle's area, and the state as created beside the draw as emitted"
+                    );
+                }
+            }
+            // `bind-census`: the handle we actually bind, and a count of draws made while it is null. A pipeline that
+            // failed to create binds as a null handle, and every counter in the log counts our attempt, not the
+            // driver's success.
+            {
+                static NULL_BINDS: AtomicU64 = AtomicU64::new(0);
+                static BIND_ROWS: AtomicU64 = AtomicU64::new(0);
+                static DRAWS_NULL: AtomicU64 = AtomicU64::new(0);
+                let null = draw_pipeline == vk::Pipeline::null();
+                if null {
+                    DRAWS_NULL.fetch_add(1, Ordering::Relaxed);
+                }
+                if BIND_ROWS.fetch_add(1, Ordering::Relaxed) < 24 {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        pipeline = format_args!("0x{:x}", vk::Handle::as_raw(draw_pipeline)),
+                        bound_nonnull = if null { "no" } else { "yes" },
+                        pipeline_done = crate::vulkan::pipeline::compile_progress().0,
+                        pipeline_failures = crate::vulkan::pipeline::compile_progress().1,
+                        draws_after_null = DRAWS_NULL.load(Ordering::Relaxed),
+                        null_binds = NULL_BINDS.load(Ordering::Relaxed),
+                        "bind-census: the pipeline handle this draw is issued under, and whether it is null"
+                    );
+                }
+            }
+            // `draw-state-join`: one row that carries a draw and its state together - target, whether that target is
+            // the presented one, the state, and the two program identities that state was built from. Three creations
+            // and three draws are not a join; this is the line that makes one.
+            {
+                static JOIN: AtomicU64 = AtomicU64::new(0);
+                if JOIN.fetch_add(1, Ordering::Relaxed) < 48 {
+                    let built = self.pipelines.get(&key);
+                    tracing::warn!(
+                        draw = JOIN.load(Ordering::Relaxed),
+                        state = format_args!("0x{key:x}"),
+                        target = format_args!("0x{resource:x}"),
+                        presented = if self.presented_seen.contains(&resource) { "yes" } else { "no" },
+                        vs = %built.map(|entry| entry.vertex_hash.clone()).unwrap_or_else(|| "unrecorded".to_owned()),
+                        vs_len = built.map(|entry| entry.vertex_bytes).unwrap_or(0),
+                        container = %built.map(|entry| entry.vertex_container.clone()).unwrap_or_else(|| "unknown".to_owned()),
+                        frag = %built.map(|entry| entry.module_hash.clone()).unwrap_or_else(|| "unrecorded".to_owned()),
+                        "draw-state-join: this draw, its target, and the two programs its state was built from"
+                    );
+                }
+            }
+            // `VICTORY_SKIP_DRAW=<index>`: a labelled control. The draw at that index in each frame is not issued, so a
+            // frame that paints with it skipped says the frame was painted and then wiped by that draw.
+            let this_draw = DRAWS_THIS_FRAME.fetch_add(1, Ordering::Relaxed);
+            if std::env::var("VICTORY_SKIP_DRAW")
+                .ok()
+                .and_then(|text| text.parse::<u64>().ok())
+                == Some(this_draw)
+            {
+                static SKIPPED: AtomicU64 = AtomicU64::new(0);
+                if SKIPPED.fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        index = this_draw,
+                        target = format_args!("0x{resource:x}"),
+                        "draw-skip-control: this draw was not issued, by switch"
+                    );
+                }
+                continue;
+            }
+            // The draw as issued, counted where it is issued: this is the only site that sees every draw, so the
+            // joint distribution lives here rather than in the per-target shape, which cannot say what a draw
+            // carried when it had no target at all.
+            count_draw_totals(
+                {
+                    let mut slots: Vec<u32> = scope.iter().map(|(slot, _, _, _)| *slot).collect();
+                    slots.sort_unstable();
+                    slots.dedup();
+                    slots.len()
+                },
+                index.is_some(),
+                made.sampled
+                    .iter()
+                    .any(|(_, _, sampled, _)| resources.get(sampled).map(|entry| entry.address != 0).unwrap_or(false)),
+                made.push_constants > 0,
+                self.presented_seen.contains(&resource),
+            );
             unsafe {
                 match index {
                     Some((address, length, format)) => {
@@ -9451,7 +13380,7 @@ impl Executor {
                     query,
                     state: key,
                     target: resource,
-                    presented: self.present_watch == Some(resource),
+                    presented: self.presented_seen.contains(&resource),
                     topology: made.topology,
                     write_mask: made.write_mask.clone(),
                     title: pending.recorded.viewports.first().copied(),
@@ -9472,14 +13401,25 @@ impl Executor {
                         .take(6)
                         .map(|(set, binding, sampled, _)| {
                             let image = if self.targets.contains_key(sampled) { "yes" } else { "no" };
-                            let (uploads, bytes) = self
-                                .resources_gpu
-                                .get(sampled)
-                                .map(|entry| (entry.uploads, entry.bytes))
-                                .unwrap_or((0, 0));
+                            // `resources_gpu` holds the buffer-backed resources. A texture this host
+                            // uploaded into an image is not in it, and `unwrap_or((0, 0))` turned
+                            // "not in this table" into "no uploads, no bytes" — in window TX4 this
+                            // line read `uploads=0 bytes=0` about a resource the port had just
+                            // uploaded 33 177 600 bytes into. A field that is not measured says so.
+                            let (uploads, bytes) = match self.resources_gpu.get(sampled) {
+                                Some(entry) => (entry.uploads.to_string(), entry.bytes.to_string()),
+                                None => ("unqueried".to_owned(), "unqueried".to_owned()),
+                            };
+                            // The image side of the same question: whether this host made an image
+                            // from the title's bytes for it, which is what the upload arm records.
+                            let uploaded = if self.sample_memory.contains_key(sampled) {
+                                "yes"
+                            } else {
+                                "no"
+                            };
                             let carried = carried_target(*sampled);
                             format!(
-                                "s{set}/b{binding}:0x{sampled:x}:image={image}:uploads={uploads}:bytes={bytes}:ever_list_target={carried}"
+                                "s{set}/b{binding}:0x{sampled:x}:image={image}:uploaded={uploaded}:buffer_uploads={uploads}:buffer_bytes={bytes}:ever_list_target={carried}"
                             )
                         })
                         .collect();
@@ -9527,7 +13467,7 @@ impl Executor {
             // What the presented target samples this frame: the question "does the image this
             // draw painted ever reach the screen" is answered from the bindings of the passes
             // that paint the presented target, not from this draw's own.
-            let cover_sampled: Vec<u64> = if draw_cover() && self.present_watch == Some(resource) {
+            let cover_sampled: Vec<u64> = if draw_cover() && self.presented_seen.contains(&resource) {
                 made.sampled.iter().map(|(_, _, sampled, _)| *sampled).collect()
             } else {
                 Vec::new()
@@ -9555,8 +13495,7 @@ impl Executor {
                     );
                 }
             }
-            if pending.parameters[0] == 0 || (pending.indexed && index.is_none()) {
-                // A GPU accepts this and draws nothing. Counted apart: a draw that
+            if pending.parameters[0] == 0 || (pending.indexed && index.is_none()) {                // A GPU accepts this and draws nothing. Counted apart: a draw that
                 // ran and a draw that covered no pixels are different answers.
                 report.refusals.zero_count += 1;
                 report.drawn(white).zero_count += 1;
@@ -9573,11 +13512,12 @@ impl Executor {
                 Some((_, count)) => *count += 1,
                 None => self.batch_states.push((key, 1)),
             }
-            if self.present_watch == Some(resource)
+            let mut captured: Vec<(u64, u32, u32, u64, bool, u32, bool)> = Vec::new();
+            if self.presented_seen.contains(&resource)
                 && std::env::var("VICTORY_PRESENT_DRAW").ok().as_deref() == Some("1")
             {
                 static NAMED: AtomicU64 = AtomicU64::new(0);
-                if NAMED.fetch_add(1, Ordering::Relaxed) < 24 {
+                if NAMED.fetch_add(1, Ordering::Relaxed) < 48 {
                     // The first three vertices the state's own vertex stage fetches, read
                     // from the texel buffer it is bound to: for a pass-through shader these
                     // *are* the clip positions, and a set of them inside [-w, w] is a
@@ -9617,9 +13557,64 @@ impl Executor {
                         })
                         .flatten()
                         .unwrap_or_else(|| "none".to_owned());
+                    let from_title = made.table.is_some() || made.root_srv.is_some();
+                    let vertex_builtins = made
+                        .vertex_builtins
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",");
                     tracing::warn!(
-                        "present-draw: state=0x{key:x} module={} kind={} count={} instances={} indexed={} stand_in={} depth_test={} depth_write={} depth_attachment={} blend={} write_mask={} cull_mode={} fill_mode={} front_face={} depth_range=0..1 viewport={:.0},{:.0} {:.0}x{:.0} scissor={}x{}@{},{} decoded_fill={} formats={:?} depth_clip={} input={} constructed={} positions[3]={positions}",
+                        state = format_args!("0x{key:x}"),
+                        module = %made.vertex_hash,
+                        path = %format!("modules/vertex-{}", made.vertex_hash.replace(':', "-")),
+                        bytes = made.vertex_bytes,
+                        "vertex-blob: the vertex module this state runs, as the identity a blob can be exported under"
+                    );
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        chain = "output-position",
+                        storage = %made.position.0,
+                        location = %made.position.1,
+                        loads = made.position.2,
+                        writes = made.position.3,
+                        analytic = if made.position.4 { "yes" } else { "no" },
+                        reads_vertex_index = if made.position.5 { "yes" } else { "no" },
+                        "vertex-position-source: where the vertex stage's position chain bottoms out"
+                    );
+                    let reads_vertex_index = if made.vertex_builtins.contains(&42) {
+                        "yes"
+                    } else {
+                        "no"
+                    };
+                    let declared_images = made.declared_images;
+                    captured = made
+                        .sampled
+                        .iter()
+                        .map(|(set, binding, resource, kind)| {
+                            (
+                                key,
+                                *set,
+                                *binding,
+                                *resource,
+                                matches!(
+                                    *kind,
+                                    vk::DescriptorType::SAMPLED_IMAGE
+                                        | vk::DescriptorType::COMBINED_IMAGE_SAMPLER
+                                        | vk::DescriptorType::STORAGE_IMAGE
+                                ),
+                                declared_images,
+                                from_title,
+                            )
+                        })
+                        .chain(made.storage.iter().map(|(set, binding)| {
+                            (key, *set as u32, *binding, 0u64, false, declared_images, from_title)
+                        }))
+                        .collect();
+                    tracing::warn!(
+                        "present-draw: state=0x{key:x} module={} pipeline={} kind={} count={} instances={} indexed={} stand_in={} depth_test={} depth_write={} depth_attachment={} blend={} write_mask_recorded={} cull_mode={} fill_mode={} front_face={} depth_range=0..1 viewport={:.0},{:.0} {:.0}x{:.0} scissor={}x{}@{},{} decoded_fill={} formats={:?} depth_clip={} input={} constructed={} views={} declared_images={} census={} vertex_builtins={vertex_builtins} reads_vertex_index={reads_vertex_index} vertex_module={} positions[3]={positions}",
                         made.module_source,
+                        if made.stand_in { "stand-in" } else { "title-module" },
                         made.kind,
                         pending.parameters[0],
                         pending.parameters[1],
@@ -9645,9 +13640,18 @@ impl Executor {
                         made.formats,
                         made.depth_clip,
                         made.input,
-                        self.constructed.contains(&key)
+                        self.constructed.contains(&key),
+                        made.sampled.len(),
+                        made.declared_images,
+                        made.sampled.len() + made.storage.len(),
+                        made.vertex_hash
                     );
                 }
+            }
+            // The slots the presenting draws read, kept for the caller to read the images
+            // themselves: a bound slot is not an image with content.
+            if !captured.is_empty() {
+                self.present_samples.extend(captured);
             }
             // The query's bookkeeping is recorded here, after the last read of the pipeline
             // this draw runs under: the draw body borrows `self.pipelines` immutably, so
@@ -9690,18 +13694,96 @@ impl Executor {
                         size >= want as u64 && read(address, &mut bytes[..want])
                     });
                     let census = vertex_census(&bytes[..want], readable);
+                    // Every bound slot, and every slot the pipeline declares that nothing bound: a
+                    // declared slot with no buffer reads zeros for every attribute sourced from it,
+                    // and `slot0` alone cannot say whether that happened. `first` is the draw's own
+                    // first vertex, which has never been printed: a nonzero value reads vertices 1,
+                    // 2 and 3 - one correct vertex and two past the end of a 72-byte stream.
+                    let bound: Vec<String> = scope
+                        .iter()
+                        .map(|(slot, address, size, stride)| {
+                            format!("{slot}:0x{address:x}+{size}s{stride}")
+                        })
+                        .collect();
+                    let mut declared_bindings: Vec<u32> =
+                        made.inputs.iter().map(|(binding, _, _, _)| *binding).collect();
+                    declared_bindings.sort_unstable();
+                    declared_bindings.dedup();
+                    let unbound: Vec<String> = declared_bindings
+                        .iter()
+                        .filter(|binding| !scope.iter().any(|(slot, _, _, _)| slot == *binding))
+                        .map(|binding| binding.to_string())
+                        .collect();
+                    // The fragment's own colour source: `0x02efbb0b` reads the dword at `StorageBuffer
+                    // set 0 binding 31` offset 0 and multiplies the varying by it, so a zero there makes
+                    // every fragment zero no matter what the vertex stage does. Printed at the draw, from
+                    // the window the binding actually names, so it cannot be a stale guest read.
+                    let binding31: Vec<String> = made
+                        .sampled
+                        .iter()
+                        .filter(|(_, binding, _, _)| *binding == DATA_BINDING)
+                        .filter_map(|(_, _, resource, _)| {
+                            resources.get(resource).map(|entry| entry.address)
+                        })
+                        .map(|address| {
+                            let mut word = [0u8; 4];
+                            if read(address, &mut word) {
+                                format!("0x{address:x}=0x{:08x}", u32::from_le_bytes(word))
+                            } else {
+                                format!("0x{address:x}=unreadable")
+                            }
+                        })
+                        .collect();
+                    // The storage set's own binding 31, which is where the fragment's colour factor lives:
+                    // the window's page plus its bias is offset 0 as the shader sees it, and `uploaded` says
+                    // whether anything was ever written there. A window that was made and never filled reads
+                    // zeros, and a zero factor makes every fragment zero whatever the vertex stage does.
+                    let storage31 = self
+                        .windows
+                        .get(&DATA_BINDING)
+                        .map(|window| {
+                            // A correctly biased window has `bias == -page`, so `page + bias` is 0 and
+                            // reading there reads guest memory at address 0. Read the page itself and say
+                            // which of the two addresses the line printed.
+                            let composed = window.page.wrapping_add(window.bias);
+                            let biased = window.bias == window.page.wrapping_neg();
+                            let address = if biased { window.page } else { composed };
+                            let mut word = [0u8; 4];
+                            let value = if read(address, &mut word) {
+                                format!("0x{:08x}", u32::from_le_bytes(word))
+                            } else {
+                                "unreadable".to_owned()
+                            };
+                            format!(
+                                "page=0x{:x}+0x{:x}=0x{:x}{}:{value} uploaded={}",
+                                window.page,
+                                window.bias,
+                                address,
+                                if biased { " bias-relative" } else { "" },
+                                window.uploaded
+                            )
+                        })
+                        .unwrap_or_else(|| "no-window".to_owned());
                     tracing::info!(
-                        "draw-input: target=0x{resource:x} state=0x{key:x} module={} count={} instances={} \
-                         indexed={} index_count={} views={} slot0={:?} input={} census={census} \
+                        "draw-input: target=0x{resource:x} state=0x{key:x} module={} vs={} count={} instances={} \
+                         first={} indexed={} index_count={} views={} slot0={:?} slots={} unbound={} \
+                         input={} declared={} binding31={} storage31={} census={census} \
                          viewport=0,{} {}x-{} scissor=0,0 {}x{} extent={}x{} depth_clip={}",
                         made.module_source,
+                        made.vertex_hash,
                         pending.parameters[0],
                         pending.parameters[1],
+                        pending.parameters[2],
                         pending.indexed,
                         index.map(|(_, length, _)| length).unwrap_or(0),
                         scope.len(),
                         slot0.map(|(slot, address, size, stride)| format!("{slot}:0x{address:x}+{size}s{stride}")),
+                        if bound.is_empty() { "none".to_owned() } else { bound.join(" ") },
+                        if unbound.is_empty() { "none".to_owned() } else { unbound.join(",") },
                         made.input_shape,
+                        made.declared_inputs,
+                        if binding31.is_empty() { "none".to_owned() } else { binding31.join(",") },
+                        storage31,
                         extent.height,
                         extent.width,
                         extent.height,
@@ -9795,6 +13877,20 @@ impl Executor {
         // The binding this list leaves behind is the binding the next one starts from.
         self.bindings_vertex = vertex_views.clone();
         self.bindings_index = index_buffer;
+        self.bindings_root_srv = root_srv;
+        {
+            static LIST_LINES: AtomicU64 = AtomicU64::new(0);
+            if LIST_LINES.fetch_add(1, Ordering::Relaxed) < 64 {
+                tracing::warn!(
+                    seed = %seed_root_srv.map(|a| format!("0x{a:x}")).unwrap_or_else(|| "none".to_owned()),
+                    stored = %root_srv.map(|a| format!("0x{a:x}")).unwrap_or_else(|| "none".to_owned()),
+                    fills = fills_here,
+                    from_srv = fills_from_srv,
+                    srv_bind_at = %srv_bind_at.map(|at| at.to_string()).unwrap_or_else(|| "none".to_owned()),
+                    "list-srv: what this list seeded, what it stored, how many fills it made, how many took the SRV's page, and the fill index at which an SRV was bound"
+                );
+            }
+        }
         // What the target is left holding when this list is done: the clear runs
         // before the draws, so a list that issued one leaves a draw on top, and a
         // list that issued none leaves the clear. A frame's targets end whatever
@@ -10037,6 +14133,42 @@ impl Executor {
         std::mem::take(&mut self.batch_states)
     }
 
+    /// The sampled slots of the draws that wrote a presented image, drained per frame:
+    /// `(state, set, binding, resource, is_image, declared_images, from_title_table)`.
+    pub fn take_present_samples(&mut self) -> Vec<(u64, u32, u32, u64, bool, u32, bool)> {
+        std::mem::take(&mut self.present_samples)
+    }
+
+    /// What this frame did to the image the display samples, drained so the caller
+    /// can print one frame's numbers rather than a running total: the lists whose
+    /// target resolved to the presented resource, the draws issued into it, and the
+    /// clear commands that named it. A frame whose presented image is black has three
+    /// possible writers and this is the count of each of them.
+    pub fn take_present_writers(&mut self) -> (u32, u32, u32) {
+        (
+            std::mem::take(&mut self.present_lists),
+            std::mem::take(&mut self.present_draws),
+            std::mem::take(&mut self.present_clears),
+        )
+    }
+
+    /// The handles the display has sampled this run, joined into one string for the line
+    /// that says which surfaces the title's draws reached.
+    pub fn presented_set_text(&self) -> String {
+        let mut seen: Vec<u64> = self.presented_seen.iter().copied().collect();
+        seen.sort_unstable();
+        if seen.is_empty() {
+            "none".to_owned()
+        } else {
+            seen.iter().map(|handle| format!("0x{handle:x}")).collect::<Vec<_>>().join(",")
+        }
+    }
+
+    /// The resource the display is expected to sample, as this host last recorded it.
+    pub fn watched_present(&self) -> Option<u64> {
+        self.present_watch
+    }
+
     /// Everything about one built state that can make its draws write nothing, as
     /// the driver was given it: the viewport and scissor this loop actually sets,
     /// topology, cull and winding, blend and its write mask, depth test, write and
@@ -10149,6 +14281,10 @@ impl Executor {
     /// built with an input layout. When either answer is never yes, the line says
     /// so in words -- a zero that says nothing is what this replaces.
     pub fn report_draw_shapes(&self) {
+        // The joint distribution first: a shape table says what one target's draws bound, and cannot answer
+        // "did any draw carry anything at all", which is the question the black frame turns on.
+        report_draw_totals();
+        report_pc_source();
         let mut rows: Vec<(u64, DrawShape)> = self.shapes.iter().map(|(target, shape)| (*target, *shape)).collect();
         rows.sort_by(|left, right| right.1.draws.cmp(&left.1.draws));
         for (target, shape) in rows.iter().take(16) {
@@ -10181,12 +14317,26 @@ impl Executor {
         }
     }
 
+    /// The resource the frame's present named, for the callers that have to say which image the display was given.
+    pub fn presented_resource(&self) -> Option<u64> {
+        self.presented_last
+    }
+
     /// The resource the frame's present named. `VICTORY_RT_CHECK=auto` reads this to
     /// pick the image the display was given, which is the only target the black frame
     /// is actually about.
     pub fn note_present(&mut self, resource: u64) {
         self.presented_last = Some(resource);
+        self.presented_seen.insert(resource);
         self.note_op(resource, "present", 0, None);
+        // The batch that was just submitted is the one the display samples, so the presented
+        // image's writers are read from that batch's own maps rather than from a live
+        // comparison with present_watch: a frame's lists run before the present that names
+        // its image, and the title alternates two images, so a live comparison looks at the
+        // previous frame's image and reports zero for both.
+        self.present_lists = self.lists_by_target.get(&resource).copied().unwrap_or(0);
+        self.present_draws = self.draws_by_target.get(&resource).copied().unwrap_or(0);
+        self.present_clears = self.clears_by_target.get(&resource).copied().unwrap_or(0);
     }
 
     /// Which target `VICTORY_RT_CHECK=auto` compares: the resource the frame's own
@@ -10265,6 +14415,90 @@ impl Executor {
         unsafe { self.readback(device, memory, image, extent, from, resource) }
     }
 
+    /// The readback's own known-answer test: this host clears the image to a colour it chose, reads it back through
+    /// the same path the dump uses, and reports what came out. A readback that cannot see a colour it wrote itself
+    /// cannot be trusted to report a frame it did not write, and every dump since PB48 has rested on that.
+    pub unsafe fn readback_check(
+        &mut self,
+        device: &ash::Device,
+        memory: &vk::PhysicalDeviceMemoryProperties,
+        resource: u64,
+    ) -> Result<Option<String>> {
+        let Some(target) = self.targets.get(&resource) else {
+            return Ok(None);
+        };
+        let (image, extent, from) = (target.image.image, target.extent, target.layout);
+        let colour = vk::ClearColorValue {
+            float32: [0.25, 0.5, 0.75, 1.0],
+        };
+        let range = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .level_count(1)
+            .layer_count(1);
+        unsafe {
+            device.queue_wait_idle(self.queue)?;
+            device.reset_command_buffer(self.command, vk::CommandBufferResetFlags::empty())?;
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            device.begin_command_buffer(self.command, &begin)?;
+            let to_dst = vk::ImageMemoryBarrier::default()
+                .old_layout(from)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .image(image)
+                .subresource_range(range)
+                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::SHADER_READ)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+            device.cmd_pipeline_barrier(
+                self.command,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[to_dst],
+            );
+            device.cmd_clear_color_image(
+                self.command,
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &colour,
+                &[range],
+            );
+            device.end_command_buffer(self.command)?;
+            let commands = [self.command];
+            let submit = vk::SubmitInfo::default().command_buffers(&commands);
+            device.queue_submit(self.queue, &[submit], self.fence)?;
+            device.wait_for_fences(&[self.fence], true, 3_000_000_000)?;
+        }
+        let summary = unsafe {
+            self.readback(
+                device,
+                memory,
+                image,
+                extent,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                resource,
+            )
+        }?;
+        Ok(summary.map(|summary| {
+            format!(
+                "wrote=0x4080bfff read_top={} nonblack={} alpha_written={} ties={} distinct={}",
+                summary
+                    .top
+                    .first()
+                    .map(|(rgba, count)| format!(
+                        "0x{:02x}{:02x}{:02x}{:02x}:{count}",
+                        rgba[3], rgba[0], rgba[1], rgba[2]
+                    ))
+                    .unwrap_or_else(|| "none".to_owned()),
+                summary.total.saturating_sub(summary.black),
+                summary.alpha_written,
+                summary.ties,
+                summary.distinct
+            )
+        }))
+    }
+
     /// The same readback asked of the image a sampled texture was uploaded into: the
     /// composite's source is the title's own texture, not a target, and "the title
     /// never filled it" has to be told apart from "we lost what it filled".
@@ -10336,6 +14570,10 @@ impl Executor {
         unsafe { device.bind_buffer_memory(buffer, owned, 0) }
             .context("binding the readback memory")?;
         let result = (|| -> Result<Summary> {
+            // The readback must not race the draws. A copy that runs before the frame's own submission has landed
+            // reads the image as it was, and an empty read is then indistinguishable from a frame nothing wrote -
+            // which is exactly the shape every dump since PB48 has had. Idle the queue first, then read.
+            unsafe { device.queue_wait_idle(self.queue) }.context("waiting for the queue before the readback")?;
             let reset = unsafe { device.reset_command_buffer(self.command, vk::CommandBufferResetFlags::empty()) };
             reset.context("resetting the readback command buffer")?;
             let begin = vk::CommandBufferBeginInfo::default()
@@ -10422,6 +14660,8 @@ impl Executor {
                 alpha_written: 0,
                 dominant: [0u8; 3],
                 top: Vec::new(),
+                ties: 0,
+                distinct: 0,
                 corner_total: 0,
                 corner_nonblack: 0,
                 corner_alpha: 0,
@@ -10461,6 +14701,9 @@ impl Executor {
             summary.corner_colours = corner;
             let mut top: Vec<([u8; 4], u64)> = counts.iter().map(|(colour, count)| (*colour, *count)).collect();
             top.sort_by(|left, right| right.1.cmp(&left.1));
+            let largest = top.first().map(|(_, count)| *count).unwrap_or(0);
+            summary.ties = top.iter().filter(|(_, count)| *count == largest).count() as u64;
+            summary.distinct = top.len() as u64;
             top.truncate(4);
             summary.top = top;
             if let Some((colour, _)) = summary.top.first() {
@@ -11103,6 +15346,250 @@ impl Executor {
             );
         }
         Ok(true)
+    }
+
+    /// `VICTORY_CONTROL_TRIANGLE=1`: the host's own magenta triangle, drawn into the target the
+    /// present will show with the two stages `compute::control_triangle` assembles.
+    ///
+    /// This is the control the last three arms did not have. It reads nothing of the title's: no
+    /// `.dxbc` container, no push block, no binding 31, no vertex buffer, no descriptor set. The
+    /// pass that draws it also clears with it, so an image that comes back magenta was painted by
+    /// this host's own pipeline and by nothing else. The target is read back once just before the
+    /// pass and once just after it, so "after is magenta" is a statement about the draw rather
+    /// than about what the target already held.
+    ///
+    /// `half` narrows the viewport to the left half of the target: run over a black clear, the
+    /// judgement has to report a *partially* painted image, which is the one thing that says it
+    /// can see coverage at all rather than only all-or-nothing.
+    ///
+    /// # Safety
+    ///
+    /// The device is live and the frame's batch has already been submitted. This opens, records,
+    /// submits and waits on its own, and leaves the target in `SHADER_READ_ONLY_OPTIMAL` -- the
+    /// layout the present that samples it expects.
+    pub unsafe fn control_paint(
+        &mut self,
+        device: &ash::Device,
+        memory: &vk::PhysicalDeviceMemoryProperties,
+        clear: [f32; 4],
+        half: bool,
+    ) -> Result<ControlPaint> {
+        // The presented target is the one the display samples, so that is the image the
+        // question is about; the last bound target and the target drawn into most are the
+        // fallbacks, and which one won is printed with the reading.
+        let (resource, source) = if let Some(resource) = self
+            .presented_last
+            .filter(|resource| self.targets.contains_key(resource))
+        {
+            (resource, "presented")
+        } else if let Some((resource, _)) = self
+            .current
+            .filter(|(resource, _)| self.targets.contains_key(resource))
+        {
+            (resource, "current")
+        } else if let Some(resource) = self.auto_target() {
+            (resource, "auto")
+        } else {
+            return Err(anyhow!("control-triangle: this host holds no target to draw into"));
+        };
+        let target = self.targets.get(&resource).expect("the pick was filtered for a target");
+        let (view, extent, format) = (target.image.view, target.extent, target.format);
+        if !matches!(&self.control, Some(control) if control.format == format) {
+            let (vertex_words, fragment_words, vertex_entry, fragment_entry) =
+                crate::vulkan::compute::control_triangle()?;
+            // One colour attachment, no depth, one sample: the pass clears what it is given and
+            // keeps it, and `initial_layout` of UNDEFINED says the previous contents may go --
+            // which is what a control that paints the whole frame wants.
+            let attachment = vk::AttachmentDescription::default()
+                .format(format)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+            let reference = vk::AttachmentReference::default()
+                .attachment(0)
+                .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+            let subpass = vk::SubpassDescription::default()
+                .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+                .color_attachments(std::slice::from_ref(&reference));
+            let pass_create = vk::RenderPassCreateInfo::default()
+                .attachments(std::slice::from_ref(&attachment))
+                .subpasses(std::slice::from_ref(&subpass));
+            let pass = unsafe { device.create_render_pass(&pass_create, None) }
+                .context("the control triangle's pass")?;
+            let layout_create = vk::PipelineLayoutCreateInfo::default();
+            let layout = unsafe { device.create_pipeline_layout(&layout_create, None) }
+                .context("the control triangle's layout")?;
+            let vertex = unsafe {
+                Stage::new(device, &vertex_words, CString::new(vertex_entry.clone())?)
+            }
+            .context("the control triangle's vertex stage")?;
+            let fragment = unsafe {
+                Stage::new(device, &fragment_words, CString::new(fragment_entry.clone())?)
+            }
+            .context("the control triangle's pixel stage")?;
+            // The same constructor every host pass this port builds uses: no depth, no blend, the
+            // colour mask opaque, the target's own format, viewport and scissor dynamic.
+            let made = unsafe {
+                pipeline::create(
+                    device,
+                    &pipeline::Graphics {
+                        target: &pipeline::Target::pass(pass, layout),
+                        state: &pipeline::State::screen(format),
+                        vertex: &vertex,
+                        fragment: &fragment,
+                        input: None,
+                    },
+                )
+            };
+            unsafe {
+                vertex.destroy(device);
+                fragment.destroy(device);
+            }
+            let pipeline = made.context("the control triangle's pipeline")?;
+            static BUILT: AtomicU64 = AtomicU64::new(0);
+            if BUILT.fetch_add(1, Ordering::Relaxed) < 4 {
+                tracing::warn!(
+                    format = format_args!("{format:?}"),
+                    vertex_words = vertex_words.len(),
+                    fragment_words = fragment_words.len(),
+                    vs_entry = %vertex_entry,
+                    fs_entry = %fragment_entry,
+                    "control-triangle: the host's own pass, layout and pipeline are built for this target's format"
+                );
+            }
+            self.control = Some(Control {
+                pass,
+                layout,
+                pipeline,
+                format,
+                framebuffer: None,
+                vertex_words: vertex_words.len(),
+                fragment_words: fragment_words.len(),
+                vertex_entry,
+                fragment_entry,
+            });
+        }
+        let Some(control) = self.control.as_ref() else {
+            return Err(anyhow!("control-triangle: the control's pipeline did not survive its own build"));
+        };
+        let (pass, pipeline_handle) = (control.pass, control.pipeline);
+        let (vertex_words, fragment_words) = (control.vertex_words, control.fragment_words);
+        let (vertex_entry, fragment_entry) = (control.vertex_entry.clone(), control.fragment_entry.clone());
+        let key = (vk::Handle::as_raw(view), format);
+        let cached = self
+            .control
+            .as_ref()
+            .and_then(|control| control.framebuffer)
+            .filter(|(at, _)| *at == key)
+            .map(|(_, framebuffer)| framebuffer);
+        let framebuffer = match cached {
+            Some(framebuffer) => framebuffer,
+            None => {
+                let views = [view];
+                let create = vk::FramebufferCreateInfo::default()
+                    .render_pass(pass)
+                    .attachments(&views)
+                    .width(extent.width)
+                    .height(extent.height)
+                    .layers(1);
+                let made = unsafe { device.create_framebuffer(&create, None) }
+                    .context("the control triangle's framebuffer")?;
+                if let Some(control) = self.control.as_mut() {
+                    control.framebuffer = Some((key, made));
+                }
+                made
+            }
+        };
+        // What the target held before this pass, from the GPU.
+        let before = unsafe { self.summary_of(device, memory, resource) }?;
+        let whole = vk::Rect2D::default()
+            .offset(vk::Offset2D { x: 0, y: 0 })
+            .extent(extent);
+        let area = if half {
+            vk::Rect2D::default().offset(vk::Offset2D { x: 0, y: 0 }).extent(vk::Extent2D {
+                width: (extent.width / 2).max(1),
+                height: extent.height,
+            })
+        } else {
+            whole
+        };
+        // The control's stages are written in Vulkan's clip space (naga's own axis adjustment), so
+        // this viewport carries no Y flip: the flip belongs to the console's translated modules.
+        let viewports = [vk::Viewport {
+            x: area.offset.x as f32,
+            y: 0.0,
+            width: area.extent.width as f32,
+            height: area.extent.height as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }];
+        let values = [vk::ClearValue {
+            color: vk::ClearColorValue { float32: clear },
+        }];
+        let begin = vk::RenderPassBeginInfo::default()
+            .render_pass(pass)
+            .framebuffer(framebuffer)
+            .render_area(whole)
+            .clear_values(&values);
+        unsafe {
+            self.begin(device).context("the control triangle's recording")?;
+            device.cmd_begin_render_pass(self.command, &begin, vk::SubpassContents::INLINE);
+            device.cmd_set_viewport(self.command, 0, &viewports);
+            device.cmd_set_scissor(self.command, 0, &[area]);
+            device.cmd_bind_pipeline(self.command, vk::PipelineBindPoint::GRAPHICS, pipeline_handle);
+            device.cmd_draw(self.command, 3, 1, 0, 0);
+            device.cmd_end_render_pass(self.command);
+            device
+                .end_command_buffer(self.command)
+                .context("ending the control triangle's recording")?;
+            let commands = [self.command];
+            let submit = vk::SubmitInfo::default().command_buffers(&commands);
+            device
+                .queue_submit(self.queue, &[submit], self.fence)
+                .context("submitting the control triangle")?;
+            match device.wait_for_fences(&[self.fence], true, 3_000_000_000) {
+                Ok(()) => {}
+                Err(vk::Result::TIMEOUT) => {
+                    return Err(anyhow!("the control triangle did not finish on the GPU within three seconds"));
+                }
+                Err(error) => return Err(error).context("waiting for the control triangle"),
+            }
+            device
+                .reset_fences(&[self.fence])
+                .context("resetting the control triangle's fence")?;
+        }
+        if let Some(target) = self.targets.get_mut(&resource) {
+            target.layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+        }
+        self.recorded = false;
+        self.note_op(resource, if half { "control-half" } else { "control" }, 0, Some(clear));
+        let after = unsafe { self.summary_of(device, memory, resource) }?;
+        if let Some(target) = self.targets.get_mut(&resource) {
+            target.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        }
+        Ok(ControlPaint {
+            target: resource,
+            source,
+            extent: (extent.width, extent.height),
+            viewport: [
+                area.offset.x as f32,
+                area.offset.y as f32,
+                area.extent.width as f32,
+                area.extent.height as f32,
+            ],
+            clear,
+            half,
+            vertex_words,
+            fragment_words,
+            vertex_entry,
+            fragment_entry,
+            before,
+            after,
+        })
     }
 
     /// Clears a target by beginning and ending a render pass whose colour attachment
@@ -11787,6 +16274,18 @@ impl Executor {
         // Uploads recorded by this build belong to this build: a state that fails and
         // is rebuilt with stand-ins must not hand its images to the next state's key.
         self.probe_pending.clear();
+        if std::env::var_os("VICTORY_FRAG_PASSTHROUGH").is_some() {
+            static BUILDS: AtomicU64 = AtomicU64::new(0);
+            let builds = BUILDS.fetch_add(1, Ordering::Relaxed) + 1;
+            if builds <= 8 || builds % 128 == 0 {
+                tracing::warn!(
+                    builds,
+                    state = format_args!("0x{key:x}"),
+                    bytes = pipeline.bytes.len(),
+                    "frag-passthrough: armed, this state asks for a pipeline"
+                );
+            }
+        }
         let description = &pipeline.bytes[..];
         // The title creates its pipeline states in two forms that are not
         // distinguishable by size: `CreatePipelineState` takes the 0x248-byte
@@ -11978,6 +16477,171 @@ impl Executor {
         let snapshotted = snapshot_elements(&pipeline.layout);
         let from_snapshot = !snapshotted.is_empty();
         let mut elements = if from_snapshot { snapshotted } else { state.elements() };
+        // `input-layout-raw`: the 584-byte description's first eight bytes are a guest pointer, and
+        // the eighteen records proposed at offset 8 are pointer-shaped garbage (window P4:
+        // `valid=2 offsets_ordered=no`). The array is read where the pointer names it, and it is
+        // judged by a test noise cannot pass: every `Format` a vertex format, `AlignedByteOffset`
+        // non-decreasing, `InputClassification` 0 or 1.
+        let mut layout_candidate: Option<Vec<(u32, u32, u32, u32)>> = None;
+        if elements.is_empty() && description.len() == 584 {
+            let array_at = u64::from_le_bytes(description[0..8].try_into().expect("eight bytes"));
+            let mut array = [0u8; 576];
+            let readable = array_at > 0x10000 && read(array_at, &mut array);
+            let mut parsed: Vec<(u32, u32, u32, u32)> = Vec::new();
+            let mut first_invalid: Option<(usize, u64, u32, u32, u32, u32)> = None;
+            if readable {
+                for index in 0..18usize {
+                    let record = &array[index * 32..(index + 1) * 32];
+                    let word = |n: usize| {
+                        u32::from_le_bytes(record[n * 4..n * 4 + 4].try_into().expect("four bytes"))
+                    };
+                    let semantic_at = u64::from_le_bytes(record[0..8].try_into().expect("eight bytes"));
+                    let (format, slot, offset, class) = (word(3), word(4), word(5), word(6));
+                    let ok = format_of(format).is_some()
+                        && class <= 1
+                        && parsed.last().map(|previous| previous.2 <= offset).unwrap_or(true);
+                    if !ok && first_invalid.is_none() {
+                        first_invalid = Some((index, semantic_at, format, slot, offset, class));
+                    }
+                    parsed.push((format, slot, offset, class));
+                }
+            }
+            let valid = parsed
+                .iter()
+                .filter(|(format, _, _, class)| format_of(*format).is_some() && *class <= 1)
+                .count();
+            let ordered = parsed.windows(2).all(|pair| pair[0].2 <= pair[1].2);
+            // The vertex module is not in this scope: the build is handed views and a state blob, not
+            // the module words, so the count of the module declared input locations is unknown here.
+            let module_inputs: u32 = 0;
+            let module_inputs_known = "no";
+            let mut after = [0u8; 64];
+            let after_readable = array_at > 0x10000 && read(array_at + 576, &mut after);
+            tracing::warn!(
+                array_at = format_args!("0x{array_at:x}"),
+                readable,
+                bytes = array.len(),
+                elements = parsed.len(),
+                valid,
+                ordered = if ordered { "yes" } else { "no" },
+                module_inputs = "unknown",
+                module_inputs_known,
+                agree = "unknown",
+                first_invalid = %first_invalid
+                    .map(|(index, semantic_at, format, slot, offset, class)| format!(
+                        "index={index} semantic_at=0x{semantic_at:x} format={format} slot={slot} offset={offset} class={class}"
+                    ))
+                    .unwrap_or_else(|| "none".to_owned()),
+                after_576 = %if after_readable {
+                    after
+                        .chunks_exact(4)
+                        .map(|word| format!("0x{:08x}", u32::from_le_bytes([word[0], word[1], word[2], word[3]])))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                } else {
+                    "unreadable".to_owned()
+                },
+                "input-layout-raw: the element array at the address the description names, judged before anything is built"
+            );
+            // `array-raw`: the bytes themselves, so the shape is decided by what is in memory rather
+            // than by which offset we guessed. A record whose semantic pointer is set and whose other
+            // seven words are zero is either a filled record that genuinely says UNKNOWN, a stride we
+            // are reading one field late, or a placeholder the title fills later.
+            static RAW_STATES: AtomicU64 = AtomicU64::new(0);
+            if readable && RAW_STATES.fetch_add(1, Ordering::Relaxed) < 6 {
+                let words_at = |address: u64| -> String {
+                    let mut bytes = [0u8; 64];
+                    if address <= 0x10000 || !read(address, &mut bytes) {
+                        return "unreadable".to_owned();
+                    }
+                    bytes
+                        .chunks_exact(4)
+                        .map(|word| format!("0x{:08x}", u32::from_le_bytes([word[0], word[1], word[2], word[3]])))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                let string_at = |address: u64| -> String {
+                    let mut bytes = [0u8; 64];
+                    if address == 0 || !read(address, &mut bytes) {
+                        return "unreadable".to_owned();
+                    }
+                    let printable = |byte: &u8| *byte == b'_' || u8::is_ascii_graphic(byte);
+                    let text: String = bytes
+                        .iter()
+                        .take_while(|byte| **byte != 0 && printable(byte))
+                        .take(48)
+                        .map(|byte| *byte as char)
+                        .collect();
+                    format!("\"{text}\"")
+                };
+                // Whether the eighteen semantic pointers differ is the one number that decides the
+                // reading: different pointers are eighteen records the title never filled, one pointer
+                // repeated eighteen times is our stride walking something that is not a record array.
+                let pointers: Vec<u64> = (0..18usize)
+                    .map(|index| {
+                        u64::from_le_bytes(array[index * 32..index * 32 + 8].try_into().expect("eight bytes"))
+                    })
+                    .collect();
+                let mut distinct: Vec<u64> = Vec::new();
+                for pointer in &pointers {
+                    if !distinct.contains(pointer) {
+                        distinct.push(*pointer);
+                    }
+                }
+                tracing::warn!(
+                    base = format_args!("0x{array_at:x}"),
+                    distinct_semantic_ptrs = distinct.len(),
+                    semantic_at = %pointers
+                        .iter()
+                        .map(|pointer| format!("0x{pointer:x}"))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    repeated = distinct.len() == 1,
+                    "array-raw: all eighteen semantic pointers of the array at the address the description names"
+                );
+                let first = pointers.first().copied().unwrap_or(0);
+                for index in 0..18usize {
+                    if index >= 3 && pointers[index] == first {
+                        continue;
+                    }
+                    let at = array_at + (index as u64) * 32;
+                    tracing::warn!(
+                        base = format_args!("0x{array_at:x}"),
+                        i = index,
+                        words = %words_at(at),
+                        "array-raw: the record whose pointer differs from the first, or the first three"
+                    );
+                    tracing::warn!(
+                        address = format_args!("0x{:x}", pointers[index]),
+                        bytes = %string_at(pointers[index]),
+                        plus32 = %string_at(pointers[index] + 32),
+                        plus64 = %string_at(pointers[index] + 64),
+                        "string-at: the bytes at a semantic pointer, and the next two words"
+                    );
+                }
+                tracing::warn!(
+                    base = format_args!("0x{array_at:x}"),
+                    before = %words_at(array_at.saturating_sub(64)),
+                    after = %words_at(array_at + 576),
+                    "array-raw: sixty-four bytes either side of the array"
+                );
+            }
+            if valid == 18 && ordered {
+                layout_candidate = Some(parsed);
+            }
+        }
+        if elements.is_empty()
+            && std::env::var("VICTORY_INPUT_LAYOUT").ok().as_deref() == Some("1")
+            && let Some(chosen) = layout_candidate.clone()
+        {
+            tracing::warn!(
+                state = format_args!("0x{key:x}"),
+                elements = chosen.len(),
+                first = ?chosen.first(),
+                "input-layout: this state's vertex elements are the title's own array, read at the address its description names"
+            );
+            elements = chosen;
+        }
         // A record's description carries no D3D12 input layout: the payload's
         // `+0x1E4`/`+0x1EC` are zero, and the vertex stage whose program came
         // from the payload would be fed nothing. The layout is in the payload
@@ -11985,6 +16649,94 @@ impl Executor {
         let identity_on = std::env::var("VICTORY_RECORD_IDENTITY")
             .map(|value| value != "0")
             .unwrap_or(true);
+        // `record-slice`: the facts the record-recovery gate tests, slot by slot, for every state whose own layout
+        // array is empty. The gate is an equality on `description.len() == 0x248`, so the length prints first.
+        // Off by default: this walks and classifies every slot at capture time, and the one thing a capture-time
+        // walk must not do is stall the title. `VICTORY_RECORD_SLICE=1` turns it on for a window that is reading
+        // the record and not measuring the title's progress.
+        if elements.is_empty() && std::env::var_os("VICTORY_RECORD_SLICE").is_some() {
+            static SLICE: AtomicU64 = AtomicU64::new(0);
+            if SLICE.fetch_add(1, Ordering::Relaxed) < 8 {
+                let mut walked = 0u64;
+                let mut bounded = 0u64;
+                let mut slots: Vec<String> = Vec::new();
+                let mut first_ok = String::from("none");
+                for index in 0..13usize {
+                    walked += 1;
+                    let at = state.quad(0x08 + index * 16);
+                    let len = state.quad(0x10 + index * 16);
+                    if at > 0x10000 && len != 0 && len <= 0x100_000 {
+                        bounded += 1;
+                    }
+                    let mut head = [0u8; 24];
+                    let head_ok = at > 0x10000 && len != 0 && len <= 0x100_000 && read(at, &mut head);
+                    let identity = head_ok && identify(&head).is_some();
+                    let mut blob = vec![0u8; (len as usize).min(1 << 20)];
+                    let blob_ok = head_ok && !identity && read(at, &mut blob);
+                    let count = blob.get(0x4C..0x50)
+                        .map(|four| u32::from_le_bytes([four[0], four[1], four[2], four[3]]))
+                        .unwrap_or(u32::MAX);
+                    let parsed = blob_ok && declaration(&blob).is_some();
+                    let skip = if at <= 0x10000 {
+                        "at<=0x10000"
+                    } else if len == 0 || len > 0x100_000 {
+                        "len-out-of-range"
+                    } else if !head_ok {
+                        "unreadable"
+                    } else if identity {
+                        "program-slice"
+                    } else if !parsed {
+                        "declaration-failed"
+                    } else {
+                        "none"
+                    };
+                    if parsed && first_ok == "none" {
+                        first_ok = format!("{index}@0x{at:x}");
+                    }
+                    // What the slot *is*, not only whether the declaration parser accepted it: a slot the walk
+                    // skipped as `program-slice` is a program, and the bytes say so before any parser does.
+                    let head32 = if head_ok {
+                        (0..4)
+                            .map(|word| {
+                                let at = word * 4;
+                                format!(
+                                    "0x{:08x}",
+                                    u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]])
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    } else {
+                        String::from("unread")
+                    };
+                    let container = if !head_ok {
+                        "unread"
+                    } else if &head[0..4] == b"DXBC" {
+                        "DXBC"
+                    } else if identify(&head).is_some() {
+                        "program"
+                    } else {
+                        "unknown"
+                    };
+                    slots.push(format!(
+                        "slot{index}=[at=0x{at:x} len={len} count4C={count} parsed={} skip={skip} head32={head32} container={container}]",
+                        if parsed { "yes" } else { "no" }
+                    ));
+                }
+                tracing::warn!(
+                    state = format_args!("0x{key:x}"),
+                    description_len = format_args!("0x{:x}", description.len()),
+                    elements_empty = "yes",
+                    identity_on = if identity_on { "yes" } else { "no" },
+                    slots_walked = walked,
+                    passed_bounds = bounded,
+                    first_ok_slot = %first_ok,
+                    slots = %slots.join(" "),
+                    "record-slice: the record-recovery gate's own facts, slot by slot"
+                );
+            }
+        }
+        let mut sibling_at: u64 = 0;
         if elements.is_empty() && description.len() == 0x248 && identity_on {
             for index in 0..13usize {
                 let at = state.quad(0x08 + index * 16);
@@ -12023,10 +16775,21 @@ impl Executor {
                 if let Ok(mut slot) = RECORD_INPUT.lock() {
                     *slot = Some((key, named.clone()));
                 }
+                sibling_at = at;
                 elements = named;
                 break;
             }
         }
+        // What the record says about its input layout, beside what this host did with it: a state created from a record
+        // has zero at `+0x1E4`/`+0x1EC`, and if the sibling slice was not found its vertex stage is fed nothing.
+        let record_state = format!(
+            "built_from={} field_1E4=0x{:x} field_1EC=0x{:x} sibling_188={} layout_from_sibling={}",
+            if description.len() == 0x248 { "record" } else { "shader" },
+            state.quad(0x1E4),
+            state.quad(0x1EC),
+            if sibling_at != 0 { format!("0x{sibling_at:x}") } else { "none".to_owned() },
+            if sibling_at != 0 { "yes" } else { "no" }
+        );
         // A D3D12 pipeline state carries no stride -- the view does -- so the binding has to be described from the
         // elements themselves. Deriving it from the views bound at build time was the defect behind every
         // `input_none`: a state built while the list had bound nothing had no binding for any slot, so each element was
@@ -12038,6 +16801,16 @@ impl Executor {
         let mut attributes: Vec<vk::VertexInputAttributeDescription> = Vec::new();
         let mut input_map: Vec<String> = Vec::new();
         let mut needed: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+        // The shader's own input signature, and the semantic each element carries. D3D matches a
+        // layout element to a shader input on `SemanticName` + `SemanticIndex`; this host matched
+        // on the element's array position, which is the same thing only when the title declares
+        // its layout in the order its shader declares its inputs. It does not: the two-element
+        // layout is `COLOR, POSITION` and the shader asks for `POSITION0, COLOR0, TEXCOORD0`, so
+        // the index mapping put the colour at location 0 and the position at location 1 -- the
+        // exact opposite of what the fragment and vertex stages read.
+        let signature = dxbc_input_signature(read, vertex_at);
+        let names = snapshot_names(&pipeline.layout);
+        let mut locations: Vec<String> = Vec::new();
         for (index, (format, slot, offset, class)) in elements.iter().enumerate() {
             // `DXGI_FORMAT_UNKNOWN` consumes no vertex data in a D3D12 input
             // layout: it holds a place in the element list without feeding the
@@ -12123,26 +16896,151 @@ impl Executor {
                 }
                 bail!("input element {index} of its vertex stage has format {format}, which has no Vulkan form here");
             };
+            // Which location this element belongs at, and how that was decided. A name match is
+            // D3D's own rule; the index fallback is the old behaviour, kept only for a state whose
+            // signature or names this host could not read, and printed so a silent fallback cannot
+            // pass for a match.
+            let (location, decided) = match (&signature, names.get(index)) {
+                (Some(signature), Some((name, semantic))) if !name.is_empty() => {
+                    match signature.iter().position(|(wanted, wanted_index, system, _)| {
+                        *system == 0 && wanted.eq_ignore_ascii_case(name) && wanted_index == semantic
+                    }) {
+                        Some(found) => (found as u32, "name"),
+                        None => (index as u32, "index-fallback"),
+                    }
+                }
+                _ => (index as u32, "index-fallback"),
+            };
             // Every element the layout names becomes an attribute, whether or not this list had bound its slot: the
             // pipeline is per state, and the buffers arrive per list.
             attributes.push(
                 vk::VertexInputAttributeDescription::default()
-                    .location(index as u32)
+                    .location(location)
                     .binding(*slot)
                     .format(vk_format)
                     .offset(*offset),
             );
+            // The components the shader reads at that location, from the signature's own mask. A
+            // `POSITION0` with `mask=0x07` reads three and the layout supplies `R32G32_SFLOAT` --
+            // two -- and Vulkan fills the missing ones with `(0, 0, 0, 1)`, which is D3D's own
+            // default. The attribute is built format-for-format, so nothing here widens it; the
+            // number is printed because a widened format would silently defeat that fill.
+            let reads = signature
+                .as_ref()
+                .and_then(|signature| signature.get(location as usize))
+                .map(|(_, _, _, mask)| mask.count_ones())
+                .unwrap_or(0);
+            let semantic = names
+                .get(index)
+                .map(|(name, semantic)| format!("{name}{semantic}"))
+                .unwrap_or_else(|| "unnamed".to_owned());
+            locations.push(format!("el{index}:{semantic}:loc{location}:{decided}:reads{reads}"));
             // The mapping the pipeline is actually built with, kept for a print: the element's own
             // four fields, the location D3D12 order gave it, and the Vulkan format it became. A
             // `{position, colour}` stream whose elements arrive in the other order is invisible in
             // either list alone and obvious in this one.
             input_map.push(format!(
-                "el{index}:fmt{format}/slot{slot}/+{offset}/c{class}->loc{index}:{vk_format:?}/+{offset}/bind{slot}"
+                "el{index}:fmt{format}/slot{slot}/+{offset}/c{class}->loc{location}:{vk_format:?}/+{offset}/bind{slot}"
             ));
             let end = offset.saturating_add(dxgi_element_bytes(*format) as u32);
             let entry = needed.entry(*slot).or_insert(0);
             if end > *entry {
                 *entry = end;
+            }
+        }
+        // Where every element was placed, and what decided it. The signature is printed whole so a
+        // reader can check the mapping against the shader's own declaration rather than against
+        // this host's summary of it.
+        if !locations.is_empty() {
+            tracing::warn!(
+                state = format_args!("0x{key:x}"),
+                container = if signature.is_some() { "DXBC-ISG1" } else { "none" },
+                signature = %signature
+                    .as_ref()
+                    .map(|signature| signature
+                        .iter()
+                        .enumerate()
+                        .map(|(at, (name, index, system, mask))| format!(
+                            "loc{at}:{name}{index}{}/m{mask:02x}",
+                            if *system == 0 { String::new() } else { format!(":sv{system}") }
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(" "))
+                    .unwrap_or_else(|| "unread".to_owned()),
+                elements = %locations.join(" "),
+                "input-locations: where each element was placed, and whether the shader's own signature or its array position decided it"
+            );
+        }
+        // `VICTORY_LAYOUT_FROM_MODULE=1`: a state whose own layout array is the unfilled placeholder has no elements,
+        // and its compiled module still declares what it wants. The declarations are the title's own, the stride is
+        // the title's own `StrideInBytes`, and the offsets are packed in location order — printed against the stride
+        // so a disagreement is visible instead of silent. Nothing here invents a location the module did not name.
+        if attributes.is_empty() && layout_from_module() && vertex_len != 0 {
+            // The module's own declarations, translated here because this build path translates after the layout:
+            // the guest bytes are the title's, and the declarations printed are the ones its compiled stage carries.
+            let declared_words: Option<Vec<u32>> = unsafe { guest(vertex_at, vertex_len) }
+                .ok()
+                .and_then(|bytes| translate(bytes).ok())
+                .and_then(|(words, _entry, _cached)| Some(words));
+            let declared = declared_words
+                .as_ref()
+                .map(|words| super::interface::inputs_typed(words))
+                .unwrap_or_default();
+            let stride = view_strides.get(&0).copied().filter(|stride| *stride != 0).unwrap_or(0);
+            let mut packed = 0u32;
+            let mut built: Vec<vk::VertexInputAttributeDescription> = Vec::new();
+            let mut kinds: Vec<String> = Vec::new();
+            for (location, name) in declared.iter() {
+                let (format, width) = match name.as_str() {
+                    "vec4<f32>" => (vk::Format::R32G32B32A32_SFLOAT, 16u32),
+                    "vec3<f32>" => (vk::Format::R32G32B32_SFLOAT, 12),
+                    "vec2<f32>" => (vk::Format::R32G32_SFLOAT, 8),
+                    "f32" => (vk::Format::R32_SFLOAT, 4),
+                    "vec4<u32>" => (vk::Format::R32G32B32A32_UINT, 16),
+                    "vec2<u32>" => (vk::Format::R32G32_UINT, 8),
+                    "u32" => (vk::Format::R32_UINT, 4),
+                    _ => {
+                        kinds.push(format!("{name}?"));
+                        continue;
+                    }
+                };
+                built.push(
+                    vk::VertexInputAttributeDescription::default()
+                        .location(*location)
+                        .binding(0)
+                        .format(format)
+                        .offset(packed),
+                );
+                kinds.push(name.clone());
+                packed += width;
+            }
+            if !built.is_empty() {
+                static LFM: AtomicU64 = AtomicU64::new(0);
+                if LFM.fetch_add(1, Ordering::Relaxed) < 16 {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        inputs = declared.len(),
+                        elements = built.len(),
+                        stride,
+                        offsets = %built
+                            .iter()
+                            .map(|attribute| attribute.offset.to_string())
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        types = %kinds.join(","),
+                        stride_check = if stride == 0 {
+                            "no-stride-title-bound-none"
+                        } else if packed <= stride {
+                            "agree"
+                        } else {
+                            "mismatch"
+                        },
+                        packed,
+                        source = "module",
+                        "layout-from-module: the vertex elements this host built from the module's own declarations"
+                    );
+                }
+                attributes = built;
             }
         }
         let mut bindings: Vec<vk::VertexInputBindingDescription> = Vec::new();
@@ -12218,6 +17116,39 @@ impl Executor {
             attributes: &attributes,
         });
         static HEADED: AtomicU64 = AtomicU64::new(0);
+        // `VICTORY_DXIL_CAPTURE=1`: the bytes the title handed this host for the state's vertex stage, hashed and
+        // written once per hash so they can be pulled and read offline. A copy and a write on our own tick: nothing
+        // here parses, walks or decides, because that is the shape of work that stalled a title from inside a call.
+        if std::env::var_os("VICTORY_DXIL_CAPTURE").is_some() {
+            static CAPTURED: AtomicU64 = AtomicU64::new(0);
+            if CAPTURED.fetch_add(1, Ordering::Relaxed) < 8 {
+                let mut bytes = vec![0u8; (vertex_len as usize).clamp(1, 1 << 20)];
+                let got = read(vertex_at, &mut bytes);
+                let words: Vec<u32> = bytes
+                    .chunks_exact(4)
+                    .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                    .collect();
+                let hash = block_hash(&words);
+                let root = std::env::var("VICTORY_BLOB_DIR")
+                    .unwrap_or_else(|_| "/data/user/0/com.victory.android/files".to_owned());
+                let path = format!("{root}/dxil/vertex-{hash:016x}.bin");
+                let saved = std::fs::create_dir_all(format!("{root}/dxil")).is_ok()
+                    && std::fs::write(&path, &bytes).is_ok();
+                tracing::warn!(
+                    state = format_args!("0x{key:x}"),
+                    stage = "vs",
+                    at = format_args!("0x{vertex_at:x}"),
+                    len = vertex_len,
+                    read_ok = got,
+                    sha = format_args!("fnv:0x{hash:016x}"),
+                    head = %bytes.iter().take(16).map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(" "),
+                    container = if bytes.starts_with(b"DXBC") { "DXBC" } else { "unknown" },
+                    saved = if saved { "yes" } else { "no" },
+                    path = %path,
+                    "dxil-capture: the vertex program this state names, as this host received it"
+                );
+            }
+        }
         if HEADED.fetch_add(1, Ordering::Relaxed) < 1 {
             for (name, at, len) in [("vertex", vertex_at, vertex_len), ("pixel", pixel_at, pixel_len)] {
                 let mut head = [0u8; 32];
@@ -12547,6 +17478,44 @@ impl Executor {
                 },
             },
         };
+        // `VICTORY_VS_STANDIN=1`: a control, not a measurement. The title's own draws run with the title's own fragment
+        // stage through a pass-through vertex stage of ours that writes a full-screen triangle from `VertexIndex`. It
+        // separates "the vertex stage's output is the fault" from "the fault is downstream of it", which is the one
+        // thing no counter on either side of the pipeline can tell apart on its own.
+        let (vertex_words, vertex_entry, vertex_cached) = if vs_standin() {
+            match super::interface::stand_in_vertex() {
+                Some((words, entry)) => {
+                    static VS: AtomicU64 = AtomicU64::new(0);
+                    if VS.fetch_add(1, Ordering::Relaxed) < 16 {
+                        tracing::warn!(
+                            state = format_args!("0x{key:x}"),
+                            fragment = "title",
+                            positions = "ours",
+                            clip = "full-screen",
+                            triangle = "(-1,-1) (3,-1) (-1,3)",
+                            inputs = 0,
+                            applied = "yes",
+                            title_wrote = "no",
+                            CONTROL = "yes",
+                            "vs-standin: the title's draws through a pass-through vertex stage of ours"
+                        );
+                    }
+                    (words, entry, false)
+                }
+                None => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "no",
+                        reason = "this host could not assemble its own vertex stage",
+                        CONTROL = "yes",
+                        "vs-standin: the control could not be built, so the title's own stage ran"
+                    );
+                    (vertex_words, vertex_entry, vertex_cached)
+                }
+            }
+        } else {
+            (vertex_words, vertex_entry, vertex_cached)
+        };
         let (pixel_words, pixel_entry, pixel_cached) = match pixel_baked {
             Some((words, entry)) => (words, entry, false),
             None => match record_pixel {
@@ -12593,14 +17562,1017 @@ impl Executor {
         } else {
             (vertex_words, vertex_entry)
         };
-        // Vulkan links the two stages by location, and the console numbers its user varyings
+        // The vertex's 64-bit multiplies, in 32-bit partial products: the driver creates a pipeline
+        // over a vertex module whose `OpIMul %ulong` is replaced and accepts the packing, adds,
+        // selects, comparisons and truncations around it untouched — measured one class at a time.
+        // `VICTORY_LOWER_I64=off` turns both rewrites off.
+        //
+        // This runs BEFORE the screen-transform gate, not after it. It used to run after, and the
+        // consequence was measured on 2026-12-21: the gate printed `module=fnv:0x2f6a6c3d2956461e`
+        // (5557 words) for a state whose pipeline was built from `vs=fnv:0x023bb6812ac4334e` (6257
+        // words), because this rewrite replaced `vertex_words` wholesale between the gate and
+        // `Stage::new`. The gate was classifying a module the driver never compiled. An edit is not
+        // applied until the words the driver compiles are the words the edit produced, so the words
+        // are settled first and the gate sees what the pipeline will get.
+        if std::env::var("VICTORY_LOWER_I64").map(|value| value != "off").unwrap_or(true)
+            && super::lower::has_i64(&vertex_words)
+        {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            // The whole island first: the driver refuses a vertex with 64-bit arithmetic and accepts
+            // one without, so the arithmetic is rewritten rather than neutralised instruction by
+            // instruction — a lowered multiply that keeps the re-pack in 64 bits was still refused.
+            let mut attempt = vertex_words.clone();
+            let whole = match super::lower::lower_i64_island(&mut attempt) {
+                Ok(line) => {
+                    if SAID.fetch_add(1, Ordering::Relaxed) < 12 {
+                        tracing::warn!(
+                            words = attempt.len(),
+                            line,
+                            "lower-i64: the vertex's 64-bit island is 32-bit arithmetic"
+                        );
+                    }
+                    vertex_words = attempt;
+                    true
+                }
+                Err(error) => {
+                    if SAID.fetch_add(1, Ordering::Relaxed) < 12 {
+                        tracing::warn!(
+                            error = %error,
+                            "lower-i64: the island rewrite declined on this vertex"
+                        );
+                    }
+                    false
+                }
+            };
+            if !whole && super::lower::has_i64_multiply(&vertex_words) {
+                let mut multiply_only = vertex_words.clone();
+                match super::lower::lower_i64_multiplies(&mut multiply_only) {
+                    Ok(line) => {
+                        if SAID.fetch_add(1, Ordering::Relaxed) < 12 {
+                            tracing::warn!(
+                                words = multiply_only.len(),
+                                line,
+                                "lower-i64: only the vertex's 64-bit multiplies were lowered"
+                            );
+                        }
+                        vertex_words = multiply_only;
+                    }
+                    Err(error) => {
+                        if SAID.fetch_add(1, Ordering::Relaxed) < 12 {
+                            tracing::warn!(
+                                error = %error,
+                                words = vertex_words.len(),
+                                "lower-i64: the vertex rewrite declined; the module is handed over as it arrived"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // `VICTORY_VS_PIXEL=1`: a control, not a measurement. The title's own attribute stream goes through a vertex
+        // stage of ours that maps its pixel coordinates to clip space (`x*2/W-1`, `1-y*2/H`) and passes every other
+        // varying through by location, with the title's own fragment stage and target kept. The title's own module
+        // hands `(0,0) (0,2160) (3840,2160)` to `gl_Position` unchanged, which is outside the clip volume, so this
+        // decides in one window whether that missing transform is the whole fault.
+        // `VICTORY_VS_SCREEN=1`: the console's screen transform, inserted into the title's own vertex stage on our
+        // own tick by `vulkan::screen`, on the words this build is about to hand the driver. The title's stage is
+        // not replaced by ours: the module is the title's with the transform added before the store into
+        // `BuiltIn Position`, and the entry point, varyings and fragment stage are untouched. An edit that cannot be
+        // made is refused, and a refused state draws nothing rather than running the untransformed stage.
+        let (mut vertex_words, mut vertex_entry) = if std::env::var_os("VICTORY_VS_INDEX").is_some() {
+            // `VICTORY_VS_INDEX=1`: a labelled control, not a measurement. The title's own module keeps its
+            // entry point, its varyings, its spill array, its pipeline and its fragment stage; the only thing
+            // that changes is where the position comes from - `gl_VertexIndex` instead of the attribute. If
+            // this paints, the module and its pipeline are sound and the attribute path is the fault; if it
+            // does not, the module or its pipeline is the fault whatever it computes.
+            let before = block_hash(&vertex_words);
+            match super::screen::index_transform(&vertex_words) {
+                Ok(edited) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "yes",
+                        control = "vs-index",
+                        module_words = vertex_words.len(),
+                        edited_words = edited.len(),
+                        before = format_args!("fnv:0x{before:016x}"),
+                        edited = format_args!("fnv:0x{:016x}", block_hash(&edited)),
+                        position = "(-1,1) (-1,-1) (1,-1) from gl_VertexIndex",
+                        "vs-index: the title's own vertex stage with its position taken from the vertex index"
+                    );
+                    (edited, vertex_entry)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "no",
+                        module = format_args!("fnv:0x{before:016x}"),
+                        reason = ?error,
+                        "vs-index: refused, and this state's draw will not run on the untransformed stage"
+                    );
+                    return Err(anyhow::anyhow!("vs-index: refused for 0x{before:016x}: {error:?}"));
+                }
+            }
+        } else if std::env::var_os("VICTORY_VS_SINGLE").is_some() {
+            // `VICTORY_VS_SINGLE=1`: a labelled control, not a measurement. The position round trip goes
+            // through a one-element `OpTypeArray` at index 0 - same storage class, same bitcast, same store
+            // and load - so a frame that covers says the fault is the array's length or the index value and
+            // a frame that does not says it is the array type or the access chain itself.
+            let (width, height) = std::env::var("VICTORY_VIEWPORT")
+                .ok()
+                .and_then(|text| {
+                    let (left, right) = text.split_once('x')?;
+                    Some((left.parse::<f32>().ok()?, right.parse::<f32>().ok()?))
+                })
+                .unwrap_or((3840.0, 2160.0));
+            let before = block_hash(&vertex_words);
+            match super::screen::array_transform(&vertex_words, 1, 0, 7).and_then(|built| {
+                super::screen::screen_transform(&built, (width as u32, height as u32))
+            }) {
+                Ok(edited) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "yes",
+                        control = "vs-single",
+                        extent = format_args!("{width}x{height}"),
+                        module_words = vertex_words.len(),
+                        edited_words = edited.len(),
+                        before = format_args!("fnv:0x{before:016x}"),
+                        edited = format_args!("fnv:0x{:016x}", block_hash(&edited)),
+                        position = "a one-element array at index 0, transformed",
+                        "vs-single: the title's own vertex stage with a one-element array"
+                    );
+                    (edited, vertex_entry)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "no",
+                        module = format_args!("fnv:0x{before:016x}"),
+                        reason = ?error,
+                        "vs-single: the one-element array or the transform refused"
+                    );
+                    return Err(anyhow::anyhow!("vs-single: refused for 0x{before:016x}: {error:?}"));
+                }
+            }
+        } else if std::env::var_os("VICTORY_VS_LONG").is_some() {
+            // `VICTORY_VS_LONG=1`: a labelled control, not a measurement. The same fresh array as
+            // `VICTORY_VS_SINGLE`, at the title's own length of 256, read at index 0. A frame that covers
+            // says the index value is the fault; a frame that does not says the length is.
+            let (width, height) = std::env::var("VICTORY_VIEWPORT")
+                .ok()
+                .and_then(|text| {
+                    let (left, right) = text.split_once('x')?;
+                    Some((left.parse::<f32>().ok()?, right.parse::<f32>().ok()?))
+                })
+                .unwrap_or((3840.0, 2160.0));
+            let before = block_hash(&vertex_words);
+            match super::screen::array_transform(&vertex_words, 256, 0, 7).and_then(|built| {
+                super::screen::screen_transform(&built, (width as u32, height as u32))
+            }) {
+                Ok(edited) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "yes",
+                        control = "vs-long",
+                        extent = format_args!("{width}x{height}"),
+                        module_words = vertex_words.len(),
+                        edited_words = edited.len(),
+                        before = format_args!("fnv:0x{before:016x}"),
+                        edited = format_args!("fnv:0x{:016x}", block_hash(&edited)),
+                        position = "a 256-element array read at index 0, transformed",
+                        "vs-long: the title's own vertex stage with a 256-element array at index 0"
+                    );
+                    (edited, vertex_entry)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "no",
+                        module = format_args!("fnv:0x{before:016x}"),
+                        reason = ?error,
+                        "vs-long: the 256-element array or the transform refused"
+                    );
+                    return Err(anyhow::anyhow!("vs-long: refused for 0x{before:016x}: {error:?}"));
+                }
+            }
+        } else if std::env::var_os("VICTORY_VS_PRIVATE").is_some() {
+            // `VICTORY_VS_PRIVATE=1`: a labelled control, not a measurement. The same fresh 256-element
+            // array at index 0, in `Private` storage instead of `Function` - a different allocation path in
+            // the driver's compiler - so a frame that covers says the storage class is the fix.
+            let (width, height) = std::env::var("VICTORY_VIEWPORT")
+                .ok()
+                .and_then(|text| {
+                    let (left, right) = text.split_once('x')?;
+                    Some((left.parse::<f32>().ok()?, right.parse::<f32>().ok()?))
+                })
+                .unwrap_or((3840.0, 2160.0));
+            let before = block_hash(&vertex_words);
+            match super::screen::array_transform(&vertex_words, 256, 4, 6).and_then(|built| {
+                super::screen::screen_transform(&built, (width as u32, height as u32))
+            }) {
+                Ok(edited) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "yes",
+                        control = "vs-private",
+                        extent = format_args!("{width}x{height}"),
+                        module_words = vertex_words.len(),
+                        edited_words = edited.len(),
+                        before = format_args!("fnv:0x{before:016x}"),
+                        edited = format_args!("fnv:0x{:016x}", block_hash(&edited)),
+                        position = "a 256-element Private array read at index 4, transformed",
+                        "vs-private: the title's own vertex stage with a Private array"
+                    );
+                    (edited, vertex_entry)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "no",
+                        module = format_args!("fnv:0x{before:016x}"),
+                        reason = ?error,
+                        "vs-private: the Private array or the transform refused"
+                    );
+                    return Err(anyhow::anyhow!("vs-private: refused for 0x{before:016x}: {error:?}"));
+                }
+            }
+        } else if std::env::var_os("VICTORY_VS_BCAST").is_some() {
+            // `VICTORY_VS_BCAST=1`: a labelled control, not a measurement. `VS_ATTR` covers with no bitcast;
+            // this inserts the same `f32` -> `u32` -> `f32` round trip the title's stores use, on all four
+            // components, so a frame that stops covering says the bitcast is the fault.
+            let (width, height) = std::env::var("VICTORY_VIEWPORT")
+                .ok()
+                .and_then(|text| {
+                    let (left, right) = text.split_once('x')?;
+                    Some((left.parse::<f32>().ok()?, right.parse::<f32>().ok()?))
+                })
+                .unwrap_or((3840.0, 2160.0));
+            let before = block_hash(&vertex_words);
+            match super::screen::bitcast_transform(&vertex_words, 4).and_then(|built| {
+                super::screen::screen_transform(&built, (width as u32, height as u32))
+            }) {
+                Ok(edited) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "yes",
+                        control = "vs-bcast",
+                        lanes = 4,
+                        extent = format_args!("{width}x{height}"),
+                        module_words = vertex_words.len(),
+                        edited_words = edited.len(),
+                        before = format_args!("fnv:0x{before:016x}"),
+                        edited = format_args!("fnv:0x{:016x}", block_hash(&edited)),
+                        position = "the attribute's components through f32 -> u32 -> f32, all four",
+                        "vs-bcast: the attribute composite with a bitcast round trip"
+                    );
+                    (edited, vertex_entry)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "no",
+                        module = format_args!("fnv:0x{before:016x}"),
+                        reason = ?error,
+                        "vs-bcast: the bitcast composite or the transform refused"
+                    );
+                    return Err(anyhow::anyhow!("vs-bcast: refused for 0x{before:016x}: {error:?}"));
+                }
+            }
+        } else if std::env::var_os("VICTORY_VS_BCAST1").is_some() {
+            // `VICTORY_VS_BCAST1=1`: the same arm on one component only. A frame that covers but is wrong in
+            // one axis says the bitcast corrupts the value rather than zeroing it.
+            let (width, height) = std::env::var("VICTORY_VIEWPORT")
+                .ok()
+                .and_then(|text| {
+                    let (left, right) = text.split_once('x')?;
+                    Some((left.parse::<f32>().ok()?, right.parse::<f32>().ok()?))
+                })
+                .unwrap_or((3840.0, 2160.0));
+            let before = block_hash(&vertex_words);
+            match super::screen::bitcast_transform(&vertex_words, 1).and_then(|built| {
+                super::screen::screen_transform(&built, (width as u32, height as u32))
+            }) {
+                Ok(edited) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "yes",
+                        control = "vs-bcast1",
+                        lanes = 1,
+                        extent = format_args!("{width}x{height}"),
+                        module_words = vertex_words.len(),
+                        edited_words = edited.len(),
+                        before = format_args!("fnv:0x{before:016x}"),
+                        edited = format_args!("fnv:0x{:016x}", block_hash(&edited)),
+                        position = "the attribute's x through f32 -> u32 -> f32, the rest untouched",
+                        "vs-bcast1: the attribute composite with one bitcast round trip"
+                    );
+                    (edited, vertex_entry)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "no",
+                        module = format_args!("fnv:0x{before:016x}"),
+                        reason = ?error,
+                        "vs-bcast1: the bitcast composite or the transform refused"
+                    );
+                    return Err(anyhow::anyhow!("vs-bcast1: refused for 0x{before:016x}: {error:?}"));
+                }
+            }
+        } else if std::env::var_os("VICTORY_VS_DUP").is_some() {
+            // `VICTORY_VS_DUP=1`: a labelled control, not a measurement. The title's own four stores stay
+            // where they are; the same values are also written into a second array of the same type, and the
+            // position's four loads read that one. A frame that covers says the values and the read path are
+            // sound and the title's own array is where the round trip fails.
+            let (width, height) = std::env::var("VICTORY_VIEWPORT")
+                .ok()
+                .and_then(|text| {
+                    let (left, right) = text.split_once('x')?;
+                    Some((left.parse::<f32>().ok()?, right.parse::<f32>().ok()?))
+                })
+                .unwrap_or((3840.0, 2160.0));
+            let before = block_hash(&vertex_words);
+            match super::screen::duplicate_transform(&vertex_words).and_then(|built| {
+                super::screen::screen_transform(&built, (width as u32, height as u32))
+            }) {
+                Ok(edited) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "yes",
+                        control = "vs-dup",
+                        extent = format_args!("{width}x{height}"),
+                        module_words = vertex_words.len(),
+                        edited_words = edited.len(),
+                        before = format_args!("fnv:0x{before:016x}"),
+                        edited = format_args!("fnv:0x{:016x}", block_hash(&edited)),
+                        position = "the title's own stores duplicated into a second array, read from there",
+                        "vs-dup: the title's own vertex stage with the position read from a second array"
+                    );
+                    (edited, vertex_entry)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "no",
+                        module = format_args!("fnv:0x{before:016x}"),
+                        reason = ?error,
+                        "vs-dup: the duplicate or the transform refused"
+                    );
+                    return Err(anyhow::anyhow!("vs-dup: refused for 0x{before:016x}: {error:?}"));
+                }
+            }
+        } else if std::env::var_os("VICTORY_VS_REDIRECT").is_some() {
+            // `VICTORY_VS_REDIRECT=1`: a labelled control, not a measurement. The position's four stores and
+            // four loads stay in the title's own array at the title's own slots; every other access into
+            // that array moves to a second array of the same type, so the only thing removed is the other
+            // traffic through it.
+            let (width, height) = std::env::var("VICTORY_VIEWPORT")
+                .ok()
+                .and_then(|text| {
+                    let (left, right) = text.split_once('x')?;
+                    Some((left.parse::<f32>().ok()?, right.parse::<f32>().ok()?))
+                })
+                .unwrap_or((3840.0, 2160.0));
+            let before = block_hash(&vertex_words);
+            match super::screen::redirect_transform(&vertex_words).and_then(|built| {
+                super::screen::screen_transform(&built, (width as u32, height as u32))
+            }) {
+                Ok(edited) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "yes",
+                        control = "vs-redirect",
+                        extent = format_args!("{width}x{height}"),
+                        module_words = vertex_words.len(),
+                        edited_words = edited.len(),
+                        before = format_args!("fnv:0x{before:016x}"),
+                        edited = format_args!("fnv:0x{:016x}", block_hash(&edited)),
+                        position = "the title's own round trip with the other traffic moved to a second array",
+                        "vs-redirect: the title's own vertex stage with the array's other traffic isolated"
+                    );
+                    (edited, vertex_entry)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "no",
+                        module = format_args!("fnv:0x{before:016x}"),
+                        reason = ?error,
+                        "vs-redirect: the redirect or the transform refused"
+                    );
+                    return Err(anyhow::anyhow!("vs-redirect: refused for 0x{before:016x}: {error:?}"));
+                }
+            }
+        } else if std::env::var_os("VICTORY_VS_NOREAD").is_some() {
+            // `VICTORY_VS_NOREAD=1`: a labelled control, not a measurement. The title loads its own
+            // `Position` output before writing it and feeds that load to an `OpSelect` on `OpConstantTrue`.
+            // This removes the load and the select and stores the constructed value directly.
+            let (width, height) = std::env::var("VICTORY_VIEWPORT")
+                .ok()
+                .and_then(|text| {
+                    let (left, right) = text.split_once('x')?;
+                    Some((left.parse::<f32>().ok()?, right.parse::<f32>().ok()?))
+                })
+                .unwrap_or((3840.0, 2160.0));
+            let before = block_hash(&vertex_words);
+            match super::screen::no_read_transform(&vertex_words).and_then(|built| {
+                super::screen::screen_transform(&built, (width as u32, height as u32))
+            }) {
+                Ok(edited) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "yes",
+                        control = "vs-noread",
+                        extent = format_args!("{width}x{height}"),
+                        module_words = vertex_words.len(),
+                        edited_words = edited.len(),
+                        before = format_args!("fnv:0x{before:016x}"),
+                        edited = format_args!("fnv:0x{:016x}", block_hash(&edited)),
+                        position = "the constructed value stored directly, with no read of the output",
+                        "vs-noread: the title's own vertex stage with the output read removed"
+                    );
+                    (edited, vertex_entry)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "no",
+                        module = format_args!("fnv:0x{before:016x}"),
+                        reason = ?error,
+                        "vs-noread: the read removal or the transform refused"
+                    );
+                    return Err(anyhow::anyhow!("vs-noread: refused for 0x{before:016x}: {error:?}"));
+                }
+            }
+        } else if std::env::var_os("VICTORY_VS_DYNAMIC").is_some() {
+            // `VICTORY_VS_DYNAMIC=1`: a labelled control, not a measurement. A fresh 256-element array with
+            // four accesses, indexed by `gl_VertexIndex` loaded from the module's own input, so no compiler
+            // can fold the index and the array has to live in memory. A frame that does not cover says the
+            // scratch path is broken in vertex shaders; a frame that covers says it is fine.
+            let (width, height) = std::env::var("VICTORY_VIEWPORT")
+                .ok()
+                .and_then(|text| {
+                    let (left, right) = text.split_once('x')?;
+                    Some((left.parse::<f32>().ok()?, right.parse::<f32>().ok()?))
+                })
+                .unwrap_or((3840.0, 2160.0));
+            let before = block_hash(&vertex_words);
+            match super::screen::dynamic_array_transform(&vertex_words).and_then(|built| {
+                super::screen::screen_transform(&built, (width as u32, height as u32))
+            }) {
+                Ok(edited) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "yes",
+                        control = "vs-dynamic",
+                        extent = format_args!("{width}x{height}"),
+                        module_words = vertex_words.len(),
+                        edited_words = edited.len(),
+                        before = format_args!("fnv:0x{before:016x}"),
+                        edited = format_args!("fnv:0x{:016x}", block_hash(&edited)),
+                        position = "a fresh 256-element array at a non-constant index, transformed",
+                        "vs-dynamic: the title's own vertex stage with a dynamic array index"
+                    );
+                    (edited, vertex_entry)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "no",
+                        module = format_args!("fnv:0x{before:016x}"),
+                        reason = ?error,
+                        "vs-dynamic: the dynamic array or the transform refused"
+                    );
+                    return Err(anyhow::anyhow!("vs-dynamic: refused for 0x{before:016x}: {error:?}"));
+                }
+            }
+        } else if std::env::var_os("VICTORY_VS_HOIST").is_some() {
+            // `VICTORY_VS_HOIST=1`: a labelled control, not a measurement. Every instruction stays; the
+            // position's four loads move to immediately after the stores that write them, so the gap a
+            // forwarding pass has to scan is four instructions instead of forty-eight.
+            let (width, height) = std::env::var("VICTORY_VIEWPORT")
+                .ok()
+                .and_then(|text| {
+                    let (left, right) = text.split_once('x')?;
+                    Some((left.parse::<f32>().ok()?, right.parse::<f32>().ok()?))
+                })
+                .unwrap_or((3840.0, 2160.0));
+            let before = block_hash(&vertex_words);
+            match super::screen::hoist_transform(&vertex_words).and_then(|built| {
+                super::screen::screen_transform(&built, (width as u32, height as u32))
+            }) {
+                Ok(edited) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "yes",
+                        control = "vs-hoist",
+                        extent = format_args!("{width}x{height}"),
+                        module_words = vertex_words.len(),
+                        edited_words = edited.len(),
+                        before = format_args!("fnv:0x{before:016x}"),
+                        edited = format_args!("fnv:0x{:016x}", block_hash(&edited)),
+                        position = "the title's own round trip with the loads moved next to their stores",
+                        "vs-hoist: the title's own vertex stage with the loads hoisted"
+                    );
+                    (edited, vertex_entry)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "no",
+                        module = format_args!("fnv:0x{before:016x}"),
+                        reason = ?error,
+                        "vs-hoist: the hoist or the transform refused"
+                    );
+                    return Err(anyhow::anyhow!("vs-hoist: refused for 0x{before:016x}: {error:?}"));
+                }
+            }
+        } else if std::env::var_os("VICTORY_VS_INDEX4").is_some() {
+            // `VICTORY_VS_INDEX4=1`: the control for `VICTORY_VS_PRIVATE`. The same fresh 256-element array
+            // in `Function` storage, read at index 4 - the title's own index - so a frame that does not
+            // cover confirms the index is the fault before the storage class is blamed.
+            let (width, height) = std::env::var("VICTORY_VIEWPORT")
+                .ok()
+                .and_then(|text| {
+                    let (left, right) = text.split_once('x')?;
+                    Some((left.parse::<f32>().ok()?, right.parse::<f32>().ok()?))
+                })
+                .unwrap_or((3840.0, 2160.0));
+            let before = block_hash(&vertex_words);
+            match super::screen::array_transform(&vertex_words, 256, 4, 7).and_then(|built| {
+                super::screen::screen_transform(&built, (width as u32, height as u32))
+            }) {
+                Ok(edited) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "yes",
+                        control = "vs-index4",
+                        extent = format_args!("{width}x{height}"),
+                        module_words = vertex_words.len(),
+                        edited_words = edited.len(),
+                        before = format_args!("fnv:0x{before:016x}"),
+                        edited = format_args!("fnv:0x{:016x}", block_hash(&edited)),
+                        position = "a 256-element Function array read at index 4, transformed",
+                        "vs-index4: the title's own vertex stage with a Function array at index 4"
+                    );
+                    (edited, vertex_entry)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "no",
+                        module = format_args!("fnv:0x{before:016x}"),
+                        reason = ?error,
+                        "vs-index4: the array or the transform refused"
+                    );
+                    return Err(anyhow::anyhow!("vs-index4: refused for 0x{before:016x}: {error:?}"));
+                }
+            }
+        } else if std::env::var_os("VICTORY_VS_SCALAR").is_some() {
+            // `VICTORY_VS_SCALAR=1`: a labelled control, not a measurement. The title's array round trip is
+            // replaced by four scalar `Function` variables - same storage class, same bitcast, no index and
+            // no access chain - so a frame that covers says the fault is specific to arrays and a frame that
+            // does not says it is `Function` storage itself.
+            let (width, height) = std::env::var("VICTORY_VIEWPORT")
+                .ok()
+                .and_then(|text| {
+                    let (left, right) = text.split_once('x')?;
+                    Some((left.parse::<f32>().ok()?, right.parse::<f32>().ok()?))
+                })
+                .unwrap_or((3840.0, 2160.0));
+            let before = block_hash(&vertex_words);
+            match super::screen::scalar_transform(&vertex_words).and_then(|built| {
+                super::screen::screen_transform(&built, (width as u32, height as u32))
+            }) {
+                Ok(edited) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "yes",
+                        control = "vs-scalar",
+                        extent = format_args!("{width}x{height}"),
+                        module_words = vertex_words.len(),
+                        edited_words = edited.len(),
+                        before = format_args!("fnv:0x{before:016x}"),
+                        edited = format_args!("fnv:0x{:016x}", block_hash(&edited)),
+                        position = "four scalar Function variables instead of the array, transformed",
+                        "vs-scalar: the title's own vertex stage with the array replaced by scalars"
+                    );
+                    (edited, vertex_entry)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "no",
+                        module = format_args!("fnv:0x{before:016x}"),
+                        reason = ?error,
+                        "vs-scalar: the scalar round trip or the transform refused"
+                    );
+                    return Err(anyhow::anyhow!("vs-scalar: refused for 0x{before:016x}: {error:?}"));
+                }
+            }
+        } else if std::env::var_os("VICTORY_VS_SHRINK").is_some() {
+            // `VICTORY_VS_SHRINK=1`: a labelled control, not a measurement. The title's two spill arrays are
+            // 1 024 and 512 bytes of `Function` storage per invocation; this cuts both to 64 elements - the
+            // highest index the module uses is 59 - and then applies the same select strip and screen
+            // transform as `VICTORY_VS_SELECT`, so a frame that covers says the round trip fails on size.
+            let (width, height) = std::env::var("VICTORY_VIEWPORT")
+                .ok()
+                .and_then(|text| {
+                    let (left, right) = text.split_once('x')?;
+                    Some((left.parse::<f32>().ok()?, right.parse::<f32>().ok()?))
+                })
+                .unwrap_or((3840.0, 2160.0));
+            let before = block_hash(&vertex_words);
+            match super::screen::shrink_arrays(&vertex_words).and_then(|(small, shrunk)| {
+                super::screen::select_transform(&small)
+                    .and_then(|without| super::screen::screen_transform(&without, (width as u32, height as u32)))
+                    .map(|edited| (edited, shrunk))
+            }) {
+                Ok((edited, shrunk)) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "yes",
+                        control = "vs-shrink",
+                        shrunk,
+                        extent = format_args!("{width}x{height}"),
+                        module_words = vertex_words.len(),
+                        edited_words = edited.len(),
+                        before = format_args!("fnv:0x{before:016x}"),
+                        edited = format_args!("fnv:0x{:016x}", block_hash(&edited)),
+                        position = "the select's true arm, transformed, with both spill arrays cut to 64",
+                        "vs-shrink: the title's own vertex stage with its scratch arrays shrunk"
+                    );
+                    (edited, vertex_entry)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "no",
+                        module = format_args!("fnv:0x{before:016x}"),
+                        reason = ?error,
+                        "vs-shrink: the shrink, the select or the transform refused"
+                    );
+                    return Err(anyhow::anyhow!("vs-shrink: refused for 0x{before:016x}: {error:?}"));
+                }
+            }
+        } else if std::env::var_os("VICTORY_VS_UV").is_some() {
+            // `VICTORY_VS_UV=1`: a labelled control, not a measurement. The port binds layout element index to
+            // shader `Location`, so the title's colour at `+12` lands on `Location 1` and is forwarded as the
+            // varying the fragment samples with. This writes `(0.5, 0.5, 0, 1)` into that output whatever the
+            // module computed: a frame that changes says the varying reaches the fragment and the mapping is
+            // the fault; a frame that does not says the fragment is not sampling at all. The position is left
+            // exactly as the title computes it, because `B31A` measured that it covers.
+            let before = block_hash(&vertex_words);
+            match super::screen::varying_transform(&vertex_words) {
+                Ok(edited) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "yes",
+                        control = "vs-uv",
+                        module_words = vertex_words.len(),
+                        edited_words = edited.len(),
+                        before = format_args!("fnv:0x{before:016x}"),
+                        edited = format_args!("fnv:0x{:016x}", block_hash(&edited)),
+                        varying = "Location 1 forced to (0.5, 0.5, 0, 1)",
+                        "vs-uv: the title's own vertex stage with its forwarded varying replaced by a known UV"
+                    );
+                    (edited, vertex_entry)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "no",
+                        module = format_args!("fnv:0x{before:016x}"),
+                        reason = ?error,
+                        "vs-uv: the varying transform refused"
+                    );
+                    return Err(anyhow::anyhow!("vs-uv: refused for 0x{before:016x}: {error:?}"));
+                }
+            }
+        } else if std::env::var_os("VICTORY_VS_ATTR").is_some() {
+            // `VICTORY_VS_ATTR=1`: a labelled control, not a measurement. The title's module carries the
+            // vertex attribute through a `Function`-storage array and back before it becomes a position.
+            // This builds the position composite directly from the attribute load's four components - no
+            // array, no bitcast - and applies the screen transform, so a frame that covers says the
+            // attribute load works in this module and the array is the fault.
+            let (width, height) = std::env::var("VICTORY_VIEWPORT")
+                .ok()
+                .and_then(|text| {
+                    let (left, right) = text.split_once('x')?;
+                    Some((left.parse::<f32>().ok()?, right.parse::<f32>().ok()?))
+                })
+                .unwrap_or((3840.0, 2160.0));
+            let before = block_hash(&vertex_words);
+            match super::screen::attribute_transform(&vertex_words).and_then(|built| {
+                super::screen::screen_transform(&built, (width as u32, height as u32))
+            }) {
+                Ok(edited) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "yes",
+                        control = "vs-attr",
+                        extent = format_args!("{width}x{height}"),
+                        module_words = vertex_words.len(),
+                        edited_words = edited.len(),
+                        before = format_args!("fnv:0x{before:016x}"),
+                        edited = format_args!("fnv:0x{:016x}", block_hash(&edited)),
+                        position = "the attribute load's four components, transformed, with no array round trip",
+                        "vs-attr: the title's own vertex stage with the array round trip removed"
+                    );
+                    (edited, vertex_entry)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "no",
+                        module = format_args!("fnv:0x{before:016x}"),
+                        reason = ?error,
+                        "vs-attr: the attribute composite or the transform refused"
+                    );
+                    return Err(anyhow::anyhow!("vs-attr: refused for 0x{before:016x}: {error:?}"));
+                }
+            }
+        } else if std::env::var_os("VICTORY_VS_NOINIT").is_some() {
+            // `VICTORY_VS_NOINIT=1`: a labelled control, not a measurement. The title's scratch arrays are
+            // `Function` variables with `OpConstantNull` initialisers, and every position slot is written
+            // before it is read. This strips the initialisers, removes the `OpSelect` from the position
+            // chain and applies the screen transform, so a frame that covers says the initialiser was the
+            // fault and a frame that does not says the stores into the array never land.
+            let (width, height) = std::env::var("VICTORY_VIEWPORT")
+                .ok()
+                .and_then(|text| {
+                    let (left, right) = text.split_once('x')?;
+                    Some((left.parse::<f32>().ok()?, right.parse::<f32>().ok()?))
+                })
+                .unwrap_or((3840.0, 2160.0));
+            let before = block_hash(&vertex_words);
+            match super::screen::strip_initialisers(&vertex_words) {
+                Ok((bare, stripped)) => {
+                    match super::screen::select_transform(&bare).and_then(|without| {
+                        super::screen::screen_transform(&without, (width as u32, height as u32))
+                    }) {
+                        Ok(edited) => {
+                            tracing::warn!(
+                                state = format_args!("0x{key:x}"),
+                                applied = "yes",
+                                control = "vs-noinit",
+                                stripped,
+                                extent = format_args!("{width}x{height}"),
+                                module_words = vertex_words.len(),
+                                edited_words = edited.len(),
+                                before = format_args!("fnv:0x{before:016x}"),
+                                edited = format_args!("fnv:0x{:016x}", block_hash(&edited)),
+                                position = "the select's true arm, transformed, with no Function initialiser",
+                                "vs-noinit: the title's own vertex stage with its scratch arrays' initialisers stripped"
+                            );
+                            (edited, vertex_entry)
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                state = format_args!("0x{key:x}"),
+                                applied = "no",
+                                stripped,
+                                module = format_args!("fnv:0x{before:016x}"),
+                                reason = ?error,
+                                "vs-noinit: the select or the transform refused after the strip"
+                            );
+                            return Err(anyhow::anyhow!("vs-noinit: refused for 0x{before:016x}: {error:?}"));
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "no",
+                        module = format_args!("fnv:0x{before:016x}"),
+                        reason = ?error,
+                        "vs-noinit: no Function initialiser to strip, so this state is left alone"
+                    );
+                    return Err(anyhow::anyhow!("vs-noinit: refused for 0x{before:016x}: {error:?}"));
+                }
+            }
+        } else if std::env::var_os("VICTORY_VS_SELECT").is_some() {
+            // `VICTORY_VS_SELECT=1`: a labelled control, not a measurement. The title's module builds its
+            // position as `OpSelect(OpConstantTrue, attribute-composite, OpLoad(Position))`, and the false
+            // arm reads an output that has not been written. This removes the select from the chain and
+            // then applies the screen transform, so a frame that covers says the select was the fault and
+            // a frame that does not says the value reaching the store was never the attribute.
+            let (width, height) = std::env::var("VICTORY_VIEWPORT")
+                .ok()
+                .and_then(|text| {
+                    let (left, right) = text.split_once('x')?;
+                    Some((left.parse::<f32>().ok()?, right.parse::<f32>().ok()?))
+                })
+                .unwrap_or((3840.0, 2160.0));
+            let before = block_hash(&vertex_words);
+            match super::screen::select_transform(&vertex_words).and_then(|without| {
+                super::screen::screen_transform(&without, (width as u32, height as u32))
+            }) {
+                Ok(edited) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "yes",
+                        control = "vs-select",
+                        extent = format_args!("{width}x{height}"),
+                        module_words = vertex_words.len(),
+                        edited_words = edited.len(),
+                        before = format_args!("fnv:0x{before:016x}"),
+                        edited = format_args!("fnv:0x{:016x}", block_hash(&edited)),
+                        position = "the select's true arm, transformed",
+                        "vs-select: the title's own vertex stage with the position taken from the select's true arm"
+                    );
+                    (edited, vertex_entry)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "no",
+                        module = format_args!("fnv:0x{before:016x}"),
+                        reason = ?error,
+                        "vs-select: refused, and this state's draw will not run on the untransformed stage"
+                    );
+                    return Err(anyhow::anyhow!("vs-select: refused for 0x{before:016x}: {error:?}"));
+                }
+            }
+        } else if std::env::var_os("VICTORY_VS_SCREEN").is_some() {
+            let (width, height) = std::env::var("VICTORY_VIEWPORT")
+                .ok()
+                .and_then(|text| {
+                    let (left, right) = text.split_once('x')?;
+                    Some((left.parse::<f32>().ok()?, right.parse::<f32>().ok()?))
+                })
+                .unwrap_or((3840.0, 2160.0));
+            let before = block_hash(&vertex_words);
+            let source = super::screen::position_source(&vertex_words);
+            if source != super::screen::PositionSource::Attribute {
+                tracing::warn!(
+                    state = format_args!("0x{key:x}"),
+                    applied = "no",
+                    reason = "position-not-from-attribute",
+                    source = source.name(),
+                    module = format_args!("fnv:0x{before:016x}"),
+                    "vs-screen: the transform is only correct where the position is the attribute, so this state is left alone"
+                );
+                (vertex_words, vertex_entry)
+            } else {
+                match super::screen::screen_transform(&vertex_words, (width as u32, height as u32)) {
+                Ok(edited) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "yes",
+                        extent = format_args!("{width}x{height}"),
+                        module_words = vertex_words.len(),
+                        edited_words = edited.len(),
+                        before = format_args!("fnv:0x{before:016x}"),
+                        edited = format_args!("fnv:0x{:016x}", block_hash(&edited)),
+                        transform = "x*2/W-1, 1-y*2/H, z, w",
+                        inputs_before = %format!("{:?}", super::interface::inputs(&vertex_words)),
+                        inputs_after = %format!("{:?}", super::interface::inputs(&edited)),
+                        outputs_before = %format!("{:?}", super::interface::outputs(&vertex_words)),
+                        outputs_after = %format!("{:?}", super::interface::outputs(&edited)),
+                        bindings_before = %super::reflect::module(&vertex_words)
+                            .map(|module| module.bindings.len())
+                            .map(|count| count.to_string())
+                            .unwrap_or_else(|_| "unread".to_owned()),
+                        bindings_after = %super::reflect::module(&edited)
+                            .map(|module| module.bindings.len())
+                            .map(|count| count.to_string())
+                            .unwrap_or_else(|_| "unread".to_owned()),
+                        "vs-screen: the title's own vertex stage with the console's screen transform inserted"
+                    );
+                    // Where the edit actually landed: `applied=yes` says the module changed, not that the change
+                    // reached the position store. The first differing words, with both values, are the only evidence
+                    // that the transform was written into the instruction that computes the position.
+                    let mut changed: Vec<String> = Vec::new();
+                    let mut at = 0usize;
+                    while at < edited.len().min(vertex_words.len()) && changed.len() < 24 {
+                        if edited[at] != vertex_words[at] {
+                            changed.push(format!("w{at}:0x{:08x}->0x{:08x}", vertex_words[at], edited[at]));
+                        }
+                        at += 1;
+                    }
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        first_difference = at,
+                        shown = changed.len(),
+                        changed = %if changed.is_empty() { "none".to_owned() } else { changed.join(" ") },
+                        "vs-screen-words: the words the transform changed, and where"
+                    );
+                    (edited, vertex_entry)
+                }
+                Err(error) => {                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "no",
+                        module = format_args!("fnv:0x{before:016x}"),
+                        reason = ?error,
+                        "vs-screen: refused, and this state's draw will not run on the untransformed stage"
+                    );
+                    return Err(anyhow::anyhow!("vs-screen: refused for 0x{before:016x}: {error:?}"));
+                }
+            }
+            }
+        } else if std::env::var_os("VICTORY_VS_PIXEL").is_some() {
+            let (width, height) = std::env::var("VICTORY_VIEWPORT")
+                .ok()
+                .and_then(|text| {
+                    let (left, right) = text.split_once('x')?;
+                    Some((left.parse::<f32>().ok()?, right.parse::<f32>().ok()?))
+                })
+                .unwrap_or((3840.0, 2160.0));
+            let declared = super::interface::inputs(&vertex_words);
+            // `VICTORY_VS_PIXEL=attr`: the vertex stage PB20 painted with, unchanged except for how the position is
+            // computed - no varyings at all, exactly as the arm that painted wrote none, and the attribute stream
+            // transformed instead of a constant full-screen triangle. The interface is therefore byte-identical to a
+            // module that has already run and painted through the title's own fragment stage.
+            let attr_only = std::env::var("VICTORY_VS_PIXEL").ok().as_deref() == Some("attr");
+            let written = if attr_only {
+                Vec::new()
+            } else {
+                super::interface::inputs(&pixel_words)
+            };
+            match super::interface::stand_in_pixel_vertex(width, height, &declared, &written) {
+                Ok((words, entry)) => {
+                    static PIXEL_VS: AtomicU64 = AtomicU64::new(0);
+                    if PIXEL_VS.fetch_add(1, Ordering::Relaxed) < 24 {
+                        let sample = |found: &[(u32, u32)]| {
+                            found.iter().map(|(at, n)| format!("{at}:{n}")).collect::<Vec<_>>().join(",")
+                        };
+                        tracing::warn!(
+                            state = format_args!("0x{key:x}"),
+                            extent = format_args!("{width}x{height}"),
+                            vertex_inputs = %sample(&declared),
+                            fragment_declares = %sample(&written),
+                            forwarded = %sample(&written),
+                            missing = "none",
+                            varyings_written = {
+                                // What the generated stage writes, not what this host wishes it wrote. The
+                                // constant arm writes `0x3C003C00` in every word, so its value is known here.
+                                // Every other arm writes the vertex stream's own attribute -- `vec4(p0.xyz, 1.0)`
+                                // at location 0, `a{location}` elsewhere -- and this host has not read that
+                                // stream at build time. Printing `(1,1,1,1)` for an attribute arm was a claim
+                                // about the title's vertex data that nothing in this build measured, and a
+                                // brief was built on it.
+                                let constant = std::env::var("VICTORY_VS_PIXEL").ok().as_deref() == Some("const");
+                                let mut said: Vec<String> = Vec::new();
+                                for (location, components) in written.iter().take(4) {
+                                    let (value, source) = if constant {
+                                        (
+                                            format!(
+                                                "({})",
+                                                (0..*components)
+                                                    .map(|_| format!("{:.4}", f16_to_f32(0x3C00)))
+                                                    .collect::<Vec<_>>()
+                                                    .join(",")
+                                            ),
+                                            "constant:0x3C003C00-per-word",
+                                        )
+                                    } else if *location == 0 {
+                                        ("(p0.x,p0.y,p0.z,1.0)".to_owned(), "attribute:location-0,w=1")
+                                    } else {
+                                        (format!("(a{location})"), "attribute:unmeasured")
+                                    };
+                                    said.push(format!(
+                                        "location={location} type=vec{components} value={value} source={source}"
+                                    ));
+                                }
+                                said.join(" | ")
+                            },
+                            pixel_inputs = %sample(&written),
+                            transform = "x*2/W-1, 1-y*2/H",
+                            source = if attr_only { "standin-plus-transform" } else { "attribute-and-varyings" },
+                            varyings = if attr_only { "pb20" } else { "declared" },
+                            fragment = "title",
+                            words = words.len(),
+                            replaced = vertex_words.len(),
+                            position_ours = "yes",
+                            CONTROL = "yes",
+                            "vs-pixel: the title's stream mapped to clip space by this host's vertex stage"
+                        );
+                    }
+                    (words, entry)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        applied = "no",
+                        reason = %error,
+                        CONTROL = "yes",
+                        "vs-pixel: the control could not be built, so the title's own stage ran"
+                    );
+                    (vertex_words, vertex_entry)
+                }
+            }
+        } else {
+            (vertex_words, vertex_entry)
+        };
         // after `SV_Position`, so a state whose vertex module writes Locations 1 and 2 paired
         // with a stand-in pixel shader reading Location 0 is an interface no driver builds --
         // Adreno reports it as `VK_ERROR_UNKNOWN`, the same word a broken module gets. The
         // stand-in's inputs are therefore the varyings the vertex module actually writes,
         // read out of the module rather than assumed.
         let mut blit_pixel = false;
-        let (mut pixel_words, pixel_entry) = if pixel_stood_in {
+        let (mut pixel_words, mut pixel_entry) = if pixel_stood_in {
             let written = super::interface::outputs(&vertex_words);
             // A pass whose own container did not convert is often a blit: it samples the
             // frame and writes it out. Painting a hue over that puts a flat colour on
@@ -12690,6 +18662,56 @@ impl Executor {
         } else {
             (pixel_words, pixel_entry)
         };
+        // `VICTORY_PIXEL_CONSTANT=1`: a state that draws with its own translated pixel module draws
+        // instead with a pixel stage this host assembles whose only instruction is the constant store
+        // at Location 0. The store is the thing under test -- the title's module decides that colour
+        // from loads we cannot see, and a flat colour from the same pipeline, the same vertex module,
+        // the same descriptor sets and the same geometry separates "the module paints nothing" from
+        // "nothing downstream of the fragment stage works". The stage declares exactly the varyings
+        // the vertex module writes, or the driver refuses to link the pair.
+        //
+        // A state already drawn with a stand-in is left alone: replacing one assembled stage with
+        // another says nothing. `colour` is the stand-in hue, so `VICTORY_STANDIN_COLOUR` chooses it.
+        if !pixel_stood_in && std::env::var("VICTORY_PIXEL_CONSTANT").ok().as_deref() == Some("1") {
+            let written = super::interface::outputs(&vertex_words);
+            match super::interface::stand_in_pixel(colour, &written) {
+                Some((words, entry)) => {
+                    static SUBSTITUTED: AtomicU64 = AtomicU64::new(0);
+                    if SUBSTITUTED.fetch_add(1, Ordering::Relaxed) < 16 {
+                        tracing::warn!(
+                            state = format_args!("0x{key:x}"),
+                            was_words = pixel_words.len(),
+                            words = words.len(),
+                            entry = %entry,
+                            varyings = %written
+                                .iter()
+                                .map(|(location, components)| format!("{location}:{components}"))
+                                .collect::<Vec<_>>()
+                                .join(","),
+                            colour = format_args!(
+                                "0x{:02x}{:02x}{:02x}{:02x}",
+                                (colour[0].clamp(0.0, 1.0) * 255.0) as u8,
+                                (colour[1].clamp(0.0, 1.0) * 255.0) as u8,
+                                (colour[2].clamp(0.0, 1.0) * 255.0) as u8,
+                                0xff
+                            ),
+                            "pixel-constant: this state's Location 0 store is a constant this host assembled; its vertex module, sets and geometry are its own"
+                        );
+                    }
+                    pixel_words = words;
+                    pixel_entry = entry;
+                }
+                None => {
+                    static REFUSED: AtomicU64 = AtomicU64::new(0);
+                    if REFUSED.fetch_add(1, Ordering::Relaxed) < 8 {
+                        tracing::warn!(
+                            state = format_args!("0x{key:x}"),
+                            "pixel-constant: the host could not assemble a constant stage for this state's varyings; drawing its own module"
+                        );
+                    }
+                }
+            }
+        }
         // A frame that comes back black has two possible authors, the geometry or the module
         // painting over it, and a fragment module whose colour is a literal is the module's
         // doing whatever the geometry was. Once per state, so the next black frame says which.
@@ -12787,6 +18809,64 @@ impl Executor {
                 attributes.len(),
                 vertex_words.len()
             );
+        }
+        // What this state's vertex stage reads through a descriptor, and what is there. A vertex module
+        // whose position comes from a storage buffer reads it at an index the module computes, and a
+        // window whose page is zero and whose bytes were never uploaded returns zeros — a position of
+        // `(0,0,0,0)`, `w = 0`, and every vertex clipped. The screen-transform gate refuses to transform
+        // such a state (`position-not-from-attribute`), so this is the line that says whether that
+        // refusal is the whole story or whether the data behind it is. Printed beside the module's own
+        // declared bindings, because a window at binding 31 says nothing about a module that reads
+        // binding 2.
+        {
+            static VERTEX_BINDINGS: AtomicU64 = AtomicU64::new(0);
+            if VERTEX_BINDINGS.fetch_add(1, Ordering::Relaxed) < 24 {
+                let declared = super::reflect::module(&vertex_words)
+                    .map(|module| {
+                        module
+                            .bindings
+                            .iter()
+                            .map(|binding| {
+                                format!(
+                                    "set{}:b{}({:?},x{},format{})",
+                                    binding.set, binding.binding, binding.kind, binding.count, binding.format
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_else(|_| "unread".to_owned());
+                let window = self
+                    .windows
+                    .get(&DATA_BINDING)
+                    .map(|window| {
+                        // A correctly biased window has `bias == -page`, so `page + bias` is 0 and reading
+                        // there reads guest memory at address 0 - which made a full window print
+                        // `head=no address`. Read the page itself and say which address was printed.
+                        let composed = window.page.wrapping_add(window.bias);
+                        let biased = window.bias == window.page.wrapping_neg();
+                        let address = if biased { window.page } else { composed };
+                        format!(
+                            "b{DATA_BINDING}=page=0x{:x}+0x{:x}=0x{:x}{} bytes={} uploaded={} head={}",
+                            window.page,
+                            window.bias,
+                            address,
+                            if biased { " bias-relative" } else { "" },
+                            window.bytes,
+                            window.uploaded,
+                            buffer_head(read, address, 32)
+                        )
+                    })
+                    .unwrap_or_else(|| format!("b{DATA_BINDING}=no-window"));
+                tracing::warn!(
+                    state = format_args!("0x{key:x}"),
+                    words = vertex_words.len(),
+                    bindings = %declared,
+                    window = %window,
+                    window_data_page = format_args!("0x{:x}", window_data_page()),
+                    "vertex-bindings: what this state's vertex stage declares, and what the window it reads through holds"
+                );
+            }
         }
         // Either bake road counts. The record's own identity block was the first, and
         // `bake1` read `false` for two states whose word counts were the cache's: the
@@ -12950,66 +19030,58 @@ impl Executor {
             }
         }
 
-        // The vertex's 64-bit multiplies, in 32-bit partial products: the driver creates a pipeline
-        // over a vertex module whose `OpIMul %ulong` is replaced and accepts the packing, adds,
-        // selects, comparisons and truncations around it untouched — measured one class at a time.
-        // `VICTORY_LOWER_I64=off` turns both rewrites off.
-        if std::env::var("VICTORY_LOWER_I64").map(|value| value != "off").unwrap_or(true)
-            && super::lower::has_i64(&vertex_words)
-        {
-            static SAID: AtomicU64 = AtomicU64::new(0);
-            // The whole island first: the driver refuses a vertex with 64-bit arithmetic and accepts
-            // one without, so the arithmetic is rewritten rather than neutralised instruction by
-            // instruction — a lowered multiply that keeps the re-pack in 64 bits was still refused.
-            let mut attempt = vertex_words.clone();
-            let whole = match super::lower::lower_i64_island(&mut attempt) {
-                Ok(line) => {
-                    if SAID.fetch_add(1, Ordering::Relaxed) < 12 {
-                        tracing::warn!(
-                            words = attempt.len(),
-                            line,
-                            "lower-i64: the vertex's 64-bit island is 32-bit arithmetic"
-                        );
-                    }
-                    vertex_words = attempt;
-                    true
+        dump_shaders(&vertex_words, &pixel_words);
+        // What this state last wrote, and what the frame is presenting, read here so "is the last
+        // writer to the display" is in the same line as the state's identity. Both are the record as
+        // it stands at build time -- the previous frame's -- and the row says so by naming the field.
+        let writes_target = self
+            .last_state_by_target
+            .iter()
+            .find(|(_, state)| **state == key)
+            .map(|(target, _)| *target);
+        let mut pixel_words = pixel_words;
+        let mut pixel_entry = pixel_entry;
+        // `VICTORY_NO_KILL=1`: a labelled control, not a measurement. Every `OpKill` in the title's fragment
+        // stage becomes `OpReturn`, which ends the invocation without discarding it. A triangle that covers and
+        // a fragment that kills produce the same dump - the clear survives and every counter reads as if
+        // nothing ran - so this separates "no fragment ran" from "every fragment was killed". One word per
+        // kill, and nothing else changes.
+        if std::env::var_os("VICTORY_NO_KILL").is_some() {
+            let mut killed = 0usize;
+            let mut at = 5usize;
+            while at < pixel_words.len() {
+                let opcode = pixel_words[at] & 0xffff;
+                let length = (pixel_words[at] >> 16) as usize;
+                if length == 0 || at + length > pixel_words.len() {
+                    break;
                 }
-                Err(error) => {
-                    if SAID.fetch_add(1, Ordering::Relaxed) < 12 {
-                        tracing::warn!(
-                            error = %error,
-                            "lower-i64: the island rewrite declined on this vertex"
-                        );
-                    }
-                    false
+                if opcode == 252 {
+                    pixel_words[at] = (pixel_words[at] & 0xffff_0000) | 253;
+                    killed += 1;
                 }
-            };
-            if !whole && super::lower::has_i64_multiply(&vertex_words) {
-                let mut multiply_only = vertex_words.clone();
-                match super::lower::lower_i64_multiplies(&mut multiply_only) {
-                    Ok(line) => {
-                        if SAID.fetch_add(1, Ordering::Relaxed) < 12 {
-                            tracing::warn!(
-                                words = multiply_only.len(),
-                                line,
-                                "lower-i64: only the vertex's 64-bit multiplies were lowered"
-                            );
-                        }
-                        vertex_words = multiply_only;
-                    }
-                    Err(error) => {
-                        if SAID.fetch_add(1, Ordering::Relaxed) < 12 {
-                            tracing::warn!(
-                                error = %error,
-                                words = vertex_words.len(),
-                                "lower-i64: the vertex rewrite declined; the module is handed over as it arrived"
-                            );
-                        }
-                    }
-                }
+                at += length;
             }
+            tracing::warn!(
+                state = format_args!("0x{key:x}"),
+                control = "no-kill",
+                kills = killed,
+                words = pixel_words.len(),
+                "no-kill: every OpKill in the title's fragment stage is an OpReturn, and nothing else changed"
+            );
         }
-
+        if let Some((words, entry)) = frag_passthrough(
+            key,
+            pipeline,
+            read,
+            &vertex_words,
+            &vertex_entry,
+            &pixel_words,
+            writes_target,
+            self.present_watch,
+        ) {
+            pixel_words = words;
+            pixel_entry = entry;
+        }
         let vertex_entry_name = vertex_entry.clone();
         let pixel_entry_name = pixel_entry.clone();
         // `empty-layout`: a pipeline built with no vertex input element, beside the inputs the
@@ -13038,63 +19110,31 @@ impl Executor {
             super::reflect::module(&vertex_words).unwrap_or_default(),
             super::reflect::module(&pixel_words).unwrap_or_default(),
         ];
-        // A sampled slot's descriptor type follows the resource it names, not the shader's
-        // declaration alone: a slot the module calls an image but whose resource is a buffer has
-        // to be a `UNIFORM_TEXEL_BUFFER`, or the fill skips it and the fragment samples nothing.
-        {
-            let named = root_srv.and_then(|address| containing_id(resources, address));
-            if let Some((buffer_resource, buffer_entry)) = named.filter(|(_, entry)| entry.is_buffer()) {
-                let sampled_images = |module: &super::reflect::Module| {
-                    module
-                        .bindings
-                        .iter()
-                        .filter(|binding| matches!(binding.kind, super::reflect::Kind::SampledImage))
-                        .count()
-                };
-                let declared_images = reflections.iter().map(sampled_images).max().unwrap_or(0);
-                // Only a module that declares exactly one sampled image can be re-typed without
-                // guessing which binding the root SRV fills. The shader keeps its own OpTypeImage,
-                // so a descriptor built as UNIFORM_TEXEL_BUFFER against a declaration that says
-                // SAMPLED_IMAGE is an invalid pipeline; with more than one image declared, nothing
-                // is re-typed and the line below says which state it was.
-                if declared_images == 1 {
-                    let mut declared = 0u32;
-                    let mut flipped = 0u64;
-                    for module in reflections.iter_mut() {
-                        if sampled_images(module) != 1 {
-                            continue;
-                        }
-                        for binding in module.bindings.iter_mut() {
-                            if matches!(binding.kind, super::reflect::Kind::SampledImage) {
-                                binding.kind = super::reflect::Kind::SampledTexelBuffer;
-                                declared = binding.format;
-                                flipped += 1;
-                            }
-                        }
-                    }
-                    static TEXEL_SLOT: AtomicU64 = AtomicU64::new(0);
-                    if flipped > 0 && TEXEL_SLOT.fetch_add(1, Ordering::Relaxed) < 16 {
-                        tracing::warn!(
-                            resource = format_args!("0x{buffer_resource:x}"),
-                            format = declared,
-                            bytes = buffer_entry.bytes,
-                            slots = flipped,
-                            "texel-slot: the sampled slot names a buffer, so its descriptor type follows the resource and the texel arm fills it"
-                        );
-                    }
-                } else {
-                    static TEXEL_SLOT_SKIP: AtomicU64 = AtomicU64::new(0);
-                    if TEXEL_SLOT_SKIP.fetch_add(1, Ordering::Relaxed) < 8 {
-                        tracing::warn!(
-                            resource = format_args!("0x{buffer_resource:x}"),
-                            sampled_images = declared_images,
-                            retyped = if declared_images == 0 { "no-declaration" } else { "more-than-one: the slot cannot be identified" },
-                            "texel-slot: the sampled slot names a buffer and the module does not declare exactly one sampled image, so the descriptors it fills are left as declared"
-                        );
-                    }
-                }
-            }
-        }
+        // Counted before the re-typing below: what the *module* declares, which a re-typed binding
+        // must not be allowed to overwrite. `VICTORY_ROOT_SRV_INDIRECT` prints it beside the layout's
+        // own count and the number of descriptors this host wrote, so one number cannot be quoted for
+        // three different things.
+        let module_images: usize = reflections
+            .iter()
+            .flat_map(|module| module.bindings.iter())
+            .filter(|binding| samples_image(binding.kind))
+            .count();
+        let module_runtime = reflections
+            .iter()
+            .flat_map(|module| module.bindings.iter())
+            .any(|binding| samples_image(binding.kind) && binding.count == 0);
+        let module_kinds: String = reflections
+            .iter()
+            .flat_map(|module| module.bindings.iter())
+            .filter(|binding| samples_image(binding.kind))
+            .map(|binding| {
+                format!(
+                    "s{}/b{}={:?}/{}",
+                    binding.set, binding.binding, binding.kind, binding.count
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
         let borrowed: Vec<&super::reflect::Module> = reflections.iter().collect();
         let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
         let layouts = unsafe { descriptor::layouts(device, &borrowed, stages) }?;
@@ -13110,6 +19150,9 @@ impl Executor {
                 }
             }
         }
+        // Recorded where the layout is known and always, not inside the resolver: the frame printer asks
+        // "did the judged writer declare a storage binding at all" and a switch-gated answer would be a lie.
+        note_storage_declared(key, storage_bindings.len() as u64);
         if storage_bindings.contains(&TABLE_BINDING) && storage_bindings.contains(&DATA_BINDING) {
             unsafe {
                 self.resolve_state(key, &storage_bindings, resources, root_cbv, root_srv, table, read, sites)
@@ -13231,13 +19274,27 @@ impl Executor {
         // state that depth-tests runs with the state the title asked for instead
         // of having the test turned off. Without the switch the colour-only pass
         // is what it was, and the block below is the reason it exists.
+        // `VICTORY_DEPTH_ATTACH=1`: the pass declares whatever depth format the state's own record declares.
+        // A record that declares none is printed as such and gets no attachment: inventing D32_SFLOAT here is
+        // exactly the kind of value this build exists to stop.
+        note_declared_depth(key, declared_depth_format(&pipeline.bytes));
         let depth_format = if depth_attach() {
-            pipeline_state.depth_format = Some(vk::Format::D32_SFLOAT);
+            let declared = declared_depth(key);
+            let chosen = declared.and_then(depth_vulkan_format);
+            pipeline_state.depth_format = chosen;
             static PASS: AtomicU64 = AtomicU64::new(0);
-            if PASS.fetch_add(1, Ordering::Relaxed) < 3 {
-                tracing::info!(attachments = "colour,depth", "the pass this host builds");
+            if PASS.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::info!(
+                    state = format_args!("0x{key:x}"),
+                    depth_format = %declared
+                        .map(|dxgi| format!("0x{dxgi:x}"))
+                        .unwrap_or_else(|| "undeclared".to_owned()),
+                    mapped = chosen.map(|format| format!("{format:?}")),
+                    attachments = if chosen.is_some() { "colour,depth" } else { "colour" },
+                    "depth-format: what this state's record declares for depth, and what the pass declares"
+                );
             }
-            Some(vk::Format::D32_SFLOAT)
+            chosen
         } else {
             None
         };
@@ -13326,6 +19383,21 @@ impl Executor {
             .subpasses(std::slice::from_ref(&subpass));
         let pass = unsafe { device.create_render_pass(&pass_create, None) }
             .context("creating the title's pass")?;
+        // The pass the title's draws run in, as this host created it: the store op and the attachment's layouts are
+        // the fields that decide whether anything a correct triangle writes ever lands in the image we read back.
+        tracing::warn!(
+            pass = format_args!("0x{:x}", vk::Handle::as_raw(pass)),
+            attachments = attachments.len(),
+            colour_attachments = references.len(),
+            depth = depth_format.is_some(),
+            dependencies = pass_create.dependency_count,
+            load_op = ?attachments.first().map(|attachment| attachment.load_op),
+            store_op = ?attachments.first().map(|attachment| attachment.store_op),
+            initial_layout = ?attachments.first().map(|attachment| attachment.initial_layout),
+            final_layout = ?attachments.first().map(|attachment| attachment.final_layout),
+            formats = ?formats,
+            "pass-created: the render pass the title's draws run in, as this host created it"
+        );
 
         let target = Pass::pass(pass, layouts.pipeline);
         // The side-by-side the two camps asked for: one line for every state this host builds,
@@ -13945,22 +20017,100 @@ impl Executor {
         // root views the list bound. The mapping is positional and said so: the
         // first root CBV goes in the first uniform slot and the first root SRV in
         // the first sampled slot.
+        //
+        // `VICTORY_RUNTIME_FILL=1`: what this state's layout declares for images, once per state.
+        // `N` is the number of image bindings, and `declared=runtime` says at least one of them has
+        // no length in the module, so the fill below has `reserve` slots to write rather than one.
+        if runtime_fill() {
+            static DECLARED: AtomicU64 = AtomicU64::new(0);
+            let image_bindings: Vec<&super::reflect::Binding> = layouts
+                .sets
+                .iter()
+                .flat_map(|set| set.bindings.iter())
+                .filter(|binding| {
+                    matches!(
+                        binding.kind,
+                        super::reflect::Kind::CombinedImageSampler
+                            | super::reflect::Kind::SampledImage
+                    )
+                })
+                .collect();
+            let listed: Vec<String> = image_bindings
+                .iter()
+                .map(|binding| {
+                    format!(
+                        "s{}/b{}/{:?}/{}",
+                        binding.set,
+                        binding.binding,
+                        binding.kind,
+                        if binding.count == 0 {
+                            "runtime".to_owned()
+                        } else {
+                            format!("count{}", binding.count)
+                        }
+                    )
+                })
+                .collect();
+            let runtime_arrays = image_bindings
+                .iter()
+                .filter(|binding| binding.count == 0)
+                .count();
+            if DECLARED.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(
+                    state = format_args!("0x{key:x}"),
+                    sets = layouts.sets.len(),
+                    bindings = %listed.join(" "),
+                    reserve = reflect_reserve(),
+                    slots = runtime_arrays * reflect_reserve() as usize,
+                    "layout-images={} (declared={})",
+                    image_bindings.len(),
+                    if runtime_arrays > 0 { "runtime" } else { "bounded" }
+                );
+            }
+        }
         let pool = unsafe { descriptor::pool(device, &layouts) }?;
         let set_layouts = layouts.handles();
         let allocate = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(pool)
             .set_layouts(&set_layouts);
-        let sets = unsafe { device.allocate_descriptor_sets(&allocate) }
-            .context("allocating the title's descriptor sets")?;
+        // A set the driver refuses names no binding on its own, so the runtime arrays this state
+        // declared are printed beside the error, verbatim, rather than paraphrased.
+        let sets = match unsafe { device.allocate_descriptor_sets(&allocate) } {
+            Ok(sets) => sets,
+            Err(error) => {
+                if runtime_fill() {
+                    let arrays: Vec<String> = layouts
+                        .sets
+                        .iter()
+                        .flat_map(|set| set.bindings.iter())
+                        .filter(|binding| binding.count == 0)
+                        .map(|binding| format!("s{}/b{}/{:?}", binding.set, binding.binding, binding.kind))
+                        .collect();
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        bindings = %arrays.join(" "),
+                        reserve = reflect_reserve(),
+                        sets = layouts.sets.len(),
+                        error = %format!("{error:#}"),
+                        "runtime-fill: the descriptor set was refused"
+                    );
+                }
+                return Err(error).context("allocating the title's descriptor sets");
+            }
+        };
 
         let mut storage_slots: Vec<(usize, u32)> = Vec::new();
         let mut buffers: Vec<(vk::Buffer, vk::DeviceMemory)> = Vec::new();
         let mut texel_views: Vec<vk::BufferView> = Vec::new();
         let mut texel_sampled: Vec<u64> = Vec::new();
+        let mut texel_refused: Vec<(u32, &'static str)> = Vec::new();
+        let mut foreign: Vec<(u64, u64)> = Vec::new();
         let mut images: Vec<Image> = Vec::new();
         let mut buffer_infos: Vec<vk::DescriptorBufferInfo> = Vec::new();
         let mut image_infos: Vec<vk::DescriptorImageInfo> = Vec::new();
-        let mut kinds: Vec<(usize, u32, vk::DescriptorType)> = Vec::new();
+        // `(set, binding, type, element)`: a runtime array fills one descriptor per reserved slot, and
+        // a write that does not name its element would land them all on element zero.
+        let mut kinds: Vec<(usize, u32, vk::DescriptorType, u32)> = Vec::new();
         let mut samplers: Vec<vk::Sampler> = Vec::new();
         let mut sampled: Vec<(u32, u32, u64, vk::DescriptorType)> = Vec::new();
         // Which sampled slot of this set is being filled, so a root descriptor
@@ -13973,6 +20123,23 @@ impl Executor {
             // slot that was never in the layout at all.
             static FILLING: AtomicU64 = AtomicU64::new(0);
             for binding in layouts.set(index) {
+                // `fill-arm:` every binding this fill reaches, before any arm decides anything: the census
+                // says `bound=0` for a module that declares one image, and a slot filled by nothing has to
+                // show up here as a binding the loop never visited or as one an arm refused.
+                static ARM_LINES: AtomicU64 = AtomicU64::new(0);
+                if ARM_LINES.fetch_add(1, Ordering::Relaxed) < 64 {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        set = index,
+                        binding = binding.binding,
+                        kind = ?binding.kind,
+                        count = binding.count,
+                        arm = "entered",
+                        sampled_at,
+                        table = table.map(|at| format!("0x{at:x}")),
+                        "fill-arm: one binding this descriptor fill reaches"
+                    );
+                }
                 if FILLING.fetch_add(1, Ordering::Relaxed) < 24 {
                     tracing::warn!(
                         state = format!("0x{key:x}"),
@@ -14005,11 +20172,187 @@ impl Executor {
                                 .offset(0)
                                 .range(size),
                         );
-                        kinds.push((index, binding.binding, vk::DescriptorType::UNIFORM_BUFFER));
+                        kinds.push((index, binding.binding, vk::DescriptorType::UNIFORM_BUFFER, 0));
                         buffers.push((buffer, allocated));
                     }
                     super::reflect::Kind::StorageBuffer => {
                         storage_slots.push((index, binding.binding));
+                        // `VICTORY_STORAGE_DESCRIPTOR=1`: the address comes from the descriptor the title itself
+                        // wrote. A descriptor carries a VA at `+16` or at `+8`; the allocation containing it gives
+                        // the bias that puts that VA at offset 0 of this binding's window. The window stays one
+                        // page, and `covers=` says what share of the allocation that is: a 64 KiB window into a
+                        // 38 MB heap is not the heap, and a zero read must not be blamed on the address alone.
+                        if storage_descriptor() {
+                            let ordinal = storage_slots.len().saturating_sub(1) as u64;
+                            let named = table
+                                .map(|at| record_at(read, at.wrapping_add(ordinal * heap_stride_at(at))))
+                                .filter(|at| *at != 0);
+                            let words = named.and_then(|at| {
+                                let mut raw = [0u8; 32];
+                                read(at, &mut raw).then_some(raw)
+                            });
+                            let pick = |offset: usize| {
+                                words
+                                    .map(|raw| {
+                                        u64::from_le_bytes(
+                                            raw[offset..offset + 8]
+                                                .try_into()
+                                                .expect("eight bytes"),
+                                        )
+                                    })
+                                    .unwrap_or(0)
+                            };
+                            let raw_text: String = words
+                                .map(|raw| {
+                                    raw
+                                        .chunks_exact(4)
+                                        .map(|word| {
+                                            format!(
+                                                "{:08x}",
+                                                u32::from_le_bytes([word[0], word[1], word[2], word[3]])
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join(",")
+                                })
+                                .unwrap_or_else(|| "unreadable".to_owned());
+                            // Both words, `+16` first: a descriptor carries a VA in one or the other and which
+                            // field it is is the descriptor's business, not this host's. The first that lands in an
+                            // allocation this host recorded is the binding's address, and `field=` says which.
+                            // A descriptor word is a **handle** when the loader reported a resource under
+                            // it, a **va** when it lands in an allocation, and **mapped** when it lands in a
+                            // span the title itself mapped. Reading a handle as a VA is how a real image was
+                            // refused; reading a mapped span as nothing is how half a state's bindings were.
+                            let resolve = |word: u64| -> Option<(&'static str, u64, u64)> {
+                                if word == 0 {
+                                    return None;
+                                }
+                                if let Some(entry) = resources.get(&word) {
+                                    return Some(("handle", entry.address, entry.bytes));
+                                }
+                                if let Some((_, entry)) = containing_id(resources, word) {
+                                    return Some(("va", entry.address, entry.bytes));
+                                }
+                                if let Some((base, size)) = mapped_span_containing(word) {
+                                    return Some(("mapped", base, size));
+                                }
+                                None
+                            };
+                            let candidates = [(16usize, pick(16)), (8usize, pick(8))];
+                            let chosen = candidates
+                                .iter()
+                                .find(|(_, word)| resolve(*word).is_some());
+                            static BIND_LINES: AtomicU64 = AtomicU64::new(0);
+                            match chosen.and_then(|(field, word)| {
+                                resolve(*word).map(|(how, base, bytes)| (*field, *word, how, base, bytes))
+                            }) {
+                                Some((field, va, how, alloc, alloc_bytes))
+                                    if BIND_LINES.fetch_add(1, Ordering::Relaxed) < 8 =>
+                                {
+                                    let page = va & !0xFFFFu64;
+                                    let bias = 0u64.wrapping_sub(page);
+                                    let mut bytes = vec![0u8; WINDOW_BYTES as usize];
+                                    let readable = read(page, &mut bytes);
+                                    let nonzero = bytes
+                                        .chunks_exact(4)
+                                        .filter(|word| word.iter().any(|byte| *byte != 0))
+                                        .count();
+                                    // Where the first nonzero dword sits and how long its run: a page with a
+                                    // hundred nonzero dwords and zeros at offset 0 says the table is not at the
+                                    // page base, and that is the bind's whole risk.
+                                    let first_nonzero = bytes
+                                        .chunks_exact(4)
+                                        .position(|word| word.iter().any(|byte| *byte != 0));
+                                    let run = first_nonzero
+                                        .map(|at| {
+                                            bytes
+                                                .chunks_exact(4)
+                                                .skip(at)
+                                                .take_while(|word| word.iter().any(|byte| *byte != 0))
+                                                .count()
+                                        })
+                                        .unwrap_or(0);
+                                    let first8: String = bytes
+                                        .chunks_exact(4)
+                                        .take(8)
+                                        .map(|word| {
+                                            format!(
+                                                "0x{:08x}",
+                                                u32::from_le_bytes([word[0], word[1], word[2], word[3]])
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join(",");
+                                    let covers = u64::from(
+                                        WINDOW_BYTES.saturating_mul(100) / alloc_bytes.max(1),
+                                    ) as u32;
+                                    let windowed = if readable {
+                                        unsafe {
+                                            self.set_window_for(
+                                                device,
+                                                memory,
+                                                binding.binding,
+                                                page,
+                                                bias,
+                                                &bytes,
+                                            )
+                                        }
+                                        .is_ok()
+                                    } else {
+                                        false
+                                    };
+                                    tracing::warn!(
+                                        state = format_args!("0x{key:x}"),
+                                        set = index,
+                                        binding = binding.binding,
+                                        address = format_args!("0x{va:x}"),
+                                        field = if field == 16 { "+16" } else { "+8" },
+                                        raw = %raw_text,
+                                        window_bytes = WINDOW_BYTES,
+                                        alloc = format_args!("0x{alloc:x}"),
+                                        alloc_size = alloc_bytes,
+                                        va_offset_in_alloc =
+                                            format_args!("0x{:x}", va.wrapping_sub(alloc)),
+                                        covers = %format!("{}%", covers),
+                                        readable,
+                                        nonzero_dwords = nonzero,
+                                        first8 = %first8,
+                                        source = "descriptor",
+                                        resolved = how,
+                                        inside = "yes",
+                                        nonzero_first_offset = first_nonzero
+                                            .map_or_else(|| "none".to_owned(), |at| format!("0x{:x}", at * 4)),
+                                        first_run = run,
+                                        bound = if windowed { "yes" } else { "no" },
+                                        bias = format_args!("0x{:016x}", bias),
+                                        "storage-bind: the address the title's own descriptor names, and the window this host filled with it"
+                                    );
+                                }
+                                _ => {
+                                    if BIND_LINES.fetch_add(1, Ordering::Relaxed) < 8 {
+                                        tracing::warn!(
+                                            state = format_args!("0x{key:x}"),
+                                            set = index,
+                                            binding = binding.binding,
+                                            at16 = format_args!("0x{:x}", pick(16)),
+                                            at8 = format_args!("0x{:x}", pick(8)),
+                                            raw = %raw_text,
+                                            source = if pick(16) == 0 && pick(8) == 0 {
+                                                "none"
+                                            } else {
+                                                "descriptor"
+                                            },
+                                            inside = "no",
+                                            bound = "no",
+                                            descriptor = %table
+                                                .map(|at| format!("0x{:x}:{}", at, ordinal))
+                                                .unwrap_or_else(|| "none".to_owned()),
+                                            "storage-bind: neither word of this binding's descriptor names an address inside a recorded allocation, so nothing is bound"
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         // Part 199: the arena at window offset 0, for the two bindings the console's modules
                         // resolve their own addresses through.
                         if arena_zero()
@@ -14026,7 +20369,7 @@ impl Executor {
                                         .offset(0)
                                         .range(held),
                                 );
-                                kinds.push((index, binding.binding, vk::DescriptorType::STORAGE_BUFFER));
+                                kinds.push((index, binding.binding, vk::DescriptorType::STORAGE_BUFFER, 0));
                                 static ARENA_LINES: AtomicU64 = AtomicU64::new(0);
                                 if ARENA_LINES.fetch_add(1, Ordering::Relaxed) < 4 {
                                     tracing::warn!(
@@ -14057,7 +20400,7 @@ impl Executor {
                                 .offset(0)
                                 .range(bytes),
                         );
-                        kinds.push((index, binding.binding, vk::DescriptorType::STORAGE_BUFFER));
+                        kinds.push((index, binding.binding, vk::DescriptorType::STORAGE_BUFFER, 0));
                     }
                     super::reflect::Kind::CombinedImageSampler | super::reflect::Kind::SampledImage => {
                         // A root SRV names a resource by address; a root
@@ -14066,102 +20409,645 @@ impl Executor {
                         // point a shader samples it, and the table's first entry
                         // is the only one this host can identify without the
                         // root signature's own layout.
-                        let ordinal = sampled_at;
-                        sampled_at += 1;
-                        // A root SRV first, but only when it names something a
-                        // shader can sample: the frame-painting list's root view
-                        // lands inside the arena that the descriptor heap's span
-                        // overlaps, which is a buffer and not a texture, and
-                        // stopping there skipped the table that holds the real
-                        // one. A buffer falls through to the table.
-                        let named = match (root_srv, table) {
-                            (Some(address), table_handle) => containing_id(resources, address)
-                                .filter(|(_, entry)| !entry.is_buffer())
-                                .or_else(|| {
-                                    table_handle
-                                        .and_then(|handle| table_texture(read, resources, handle, ordinal))
-                                }),
-                            (None, Some(handle)) => table_texture(read, resources, handle, ordinal),
-                            _ => None,
-                        };
-                        let Some((resource, entry)) = named else {
-                            static NAMED_NOTHING: AtomicU64 = AtomicU64::new(0);
-                            if NAMED_NOTHING.fetch_add(1, Ordering::Relaxed) < 8 {
+                        // `VICTORY_RUNTIME_FILL=1`: a binding whose module declares no length holds
+                        // `reflect_reserve()` slots in the layout, and this arm used to resolve one
+                        // resource for the binding and write one descriptor -- so a shader indexing
+                        // element 1 of a runtime array read an unwritten slot. On, every reserved
+                        // slot is resolved from the title's table in order and `sampled_at` keeps
+                        // marching, so the next binding's ordinal is where the table expects it.
+                        // Off, this is the one slot it always wrote.
+                        let runtime = runtime_fill() && binding.count == 0;
+                        let elements = if runtime { binding.reserve().max(1) } else { 1 };
+                        let mut filled = 0u32;
+                        let said = std::cell::Cell::new(0u32);
+                        // A capped print is never a count: the per-slot lines are capped at the
+                        // reserve, and the true total is printed again, uncapped, after the loop.
+                        // `why` is carried so a slot that named nothing says on what ground --
+                        // an address with no resource is not the same defect as a table with no
+                        // entry at that ordinal.
+                        let say_slot = |element: u32, ordinal: usize, named: bool, why: &str, filled: u32| {
+                            if !runtime {
+                                return;
+                            }
+                            let seen = said.get();
+                            said.set(seen + 1);
+                            if seen < reflect_reserve() {
                                 tracing::warn!(
-                                    state = format!("0x{key:x}"),
+                                    state = format_args!("0x{key:x}"),
+                                    set = index,
+                                    binding = binding.binding,
+                                    element,
                                     ordinal,
-                                    root_srv = ?root_srv,
-                                    table = ?table,
-                                    "srv-named-nothing: this sampled slot was left unwritten"
+                                    named = if named { "yes" } else { "no" },
+                                    filled,
+                                    why,
+                                    "runtime-fill: one reserved slot of a runtime array"
                                 );
                             }
-                            continue;
                         };
-                        note_resource_op(resource, "reads", self.frames);
-                        if entry.is_buffer() {
-                            continue;
-                        }
-                        if entry.address != 0 && self.sampled_address.is_none() {
-                            self.sampled_address = Some(entry.address);
-                            tracing::warn!(
-                                resource = format!("0x{resource:x}"),
-                                address = format!("0x{:x}", entry.address),
-                                page = format!("0x{:x}", entry.address & !0xFFFFu64),
-                                "sampled-page: the window follows the stage that paints"
-                            );
-                        }
-                        // A resource this frame has drawn into is sampled from the
-                        // port's own image; anything else keeps the upload.
-                        if let Some((view, sampler)) =
-                            unsafe { self.sampled_target(device, resource, entry) }
-                        {
+                        for element in 0..elements {
+                            let ordinal = sampled_at;
+                            sampled_at += 1;
+                            // A root SRV first, but only when it names something a
+                            // shader can sample: the frame-painting list's root view
+                            // lands inside the arena that the descriptor heap's span
+                            // overlaps, which is a buffer and not a texture, and
+                            // stopping there skipped the table that holds the real
+                            // one. A buffer falls through to the table.
+                            let named = match (root_srv, table) {
+                                (Some(address), table_handle) => containing_id(resources, address)
+                                    .filter(|(_, entry)| !entry.is_buffer())
+                                    .or_else(|| {
+                                        table_handle.and_then(|handle| {
+                                            table_texture(read, resources, handle, ordinal)
+                                        })
+                                    }),
+                                (None, Some(handle)) => table_texture(read, resources, handle, ordinal),
+                                _ => None,
+                            };
+                            // Why a slot named nothing, in words a report can quote: an address with no
+                            // resource recorded is the second defect's signature and stays out of this
+                            // switch's arm, and a table with no entry at that ordinal is the array
+                            // simply being longer than the table.
+                            let why = if named.is_some() {
+                                "named"
+                            } else if let Some(address) = root_srv {
+                                match containing_id(resources, address) {
+                                    Some((_, entry)) if entry.is_buffer() => "root-srv-is-a-buffer",
+                                    Some(_) => "root-srv-not-sampled-here",
+                                    None if root_srv_indirect() => "no-resource-direct-or-indirect",
+                                    None => "no-resource-for-this-address",
+                                }
+                            } else if table.is_some() {
+                                "table-entry-none"
+                            } else {
+                                "no-root-srv-no-table"
+                            };
+                            // `VICTORY_IMAGE_FROM_TABLE=1`: a root SRV that names a buffer cannot name an
+                            // image, and for an image binding the descriptor table entry at the binding's own
+                            // ordinal is where the image lives. Resolved with the same rule the storage bind
+                            // uses: a handle the loader reported first, then a VA by containment, then a span
+                            // the title mapped.
+                            let named = named.or_else(|| {
+                                if !image_from_table() || why != "root-srv-is-a-buffer" {
+                                    return None;
+                                }
+                                let at = table
+                                    .map(|at| record_at(read, at.wrapping_add(ordinal as u64 * heap_stride_at(at))))
+                                    .filter(|at| *at != 0);
+                                let words = at.and_then(|at| {
+                                    let mut raw = [0u8; 32];
+                                    read(at, &mut raw).then_some(raw)
+                                });
+                                let word = |offset: usize| {
+                                    words
+                                        .map(|raw| {
+                                            u64::from_le_bytes(
+                                                raw[offset..offset + 8]
+                                                    .try_into()
+                                                    .expect("eight bytes"),
+                                            )
+                                        })
+                                        .unwrap_or(0)
+                                };
+                                let (candidate, how) = if word(16) != 0 {
+                                    (word(16), "+16")
+                                } else {
+                                    (word(8), "+8")
+                                };
+                                let resolved = if candidate == 0 {
+                                    None
+                                } else if let Some(entry) = resources.get(&candidate) {
+                                    Some(("handle", candidate, entry))
+                                } else if let Some((_, entry)) = containing_id(resources, candidate) {
+                                    Some(("va", candidate, entry))
+                                } else {
+                                    mapped_span_containing(candidate)
+                                        .map(|(base, size)| ("mapped", base, resources.values().find(|entry| entry.address == base && entry.bytes == size)))
+                                        .filter(|(_, _, entry)| entry.is_some())
+                                        .map(|(how, base, entry)| (how, base, entry.expect("just filtered")))
+                                };
+                                match resolved {
+                                    Some((how, id, entry)) if !entry.is_buffer() => {
+                                        static TABLE_IMAGE: AtomicU64 = AtomicU64::new(0);
+                                        if TABLE_IMAGE.fetch_add(1, Ordering::Relaxed) < 16 {
+                                            tracing::warn!(
+                                                state = format_args!("0x{key:x}"),
+                                                ordinal,
+                                                element,
+                                                sampled_at,
+                                                entry_at = format_args!("0x{:x}:{}", at.unwrap_or(0), ordinal),
+                                                dimension = entry.dimension(),
+                                                format_number = entry.format(),
+                                                kind_as_the_record_says = if entry.is_buffer() { "buffer" } else { "texture" },
+                                                word = format_args!("0x{candidate:x}"),
+                                                field = how,
+                                                resolved = how,
+                                                resource = format_args!("0x{id:x}"),
+                                                address = format_args!("0x{:x}", entry.address),
+                                                extent = format!("{}x{}", entry.width(), entry.height()),
+                                                format = entry.format(),
+                                                uploaded = "attempted",
+                                                stand_in = "no",
+                                                reason = "the-table-entry-names-an-image",
+                                                "image-from-table: the image this binding names, resolved from its descriptor entry"
+                                            );
+                                        }
+                                        Some((id, entry))
+                                    }
+                                    _ => {
+                                        static REFUSED: AtomicU64 = AtomicU64::new(0);
+                                        if REFUSED.fetch_add(1, Ordering::Relaxed) < 8 {
+                                            tracing::warn!(
+                                                state = format_args!("0x{key:x}"),
+                                                ordinal,
+                                                word = format_args!("0x{candidate:x}"),
+                                                resolved = resolved.map(|(what, _, _)| what).unwrap_or("none"),
+                                                uploaded = "no",
+                                                stand_in = "yes",
+                                                reason = "the-table-entry-names-nothing-an-image-can-be",
+                                                "image-from-table: this binding's descriptor entry names no image, so the slot stays as it was"
+                                            );
+                                        }
+                                        None
+                                    }
+                                }
+                            });
+                            let Some((resource, entry)) = named else {
+                                note_fill_why(why);
+                                // `at-refusal:` beside the refusal itself, with no switch and no behaviour: the
+                                // same expression that prints `srv-named-nothing: why=root-srv-is-a-buffer` says
+                                // what the table would have given at this ordinal. If this reads `resolved=none`
+                                // for every ordinal, the table this host holds is not the table the entries live
+                                // in, which is an answer; a fallback that never fires only moves the question.
+                                static REFUSAL_LINES: AtomicU64 = AtomicU64::new(0);
+                                if REFUSAL_LINES.fetch_add(1, Ordering::Relaxed) < 16 {
+                                    let at = table
+                                        .map(|at| record_at(read, at.wrapping_add(ordinal as u64 * heap_stride_at(at))))
+                                        .filter(|at| *at != 0);
+                                    let words = at.and_then(|at| {
+                                        let mut raw = [0u8; 32];
+                                        read(at, &mut raw).then_some(raw)
+                                    });
+                                    let raw_text: String = words
+                                        .map(|raw| {
+                                            raw
+                                                .chunks_exact(4)
+                                                .map(|word| {
+                                                    format!(
+                                                        "{:08x}",
+                                                        u32::from_le_bytes([word[0], word[1], word[2], word[3]])
+                                                    )
+                                                })
+                                                .collect::<Vec<_>>()
+                                                .join(",")
+                                        })
+                                        .unwrap_or_else(|| "unreadable".to_owned());
+                                    let word = |offset: usize| {
+                                        words
+                                            .map(|raw| {
+                                                u64::from_le_bytes(
+                                                    raw[offset..offset + 8]
+                                                        .try_into()
+                                                        .expect("eight bytes"),
+                                                )
+                                            })
+                                            .unwrap_or(0)
+                                    };
+                                    let candidate = if word(16) != 0 { word(16) } else { word(8) };
+                                    let resolved = if candidate == 0 {
+                                        None
+                                    } else if let Some(entry) = resources.get(&candidate) {
+                                        Some(("handle", candidate, entry))
+                                    } else {
+                                        containing_id(resources, candidate)
+                                            .map(|(_, entry)| ("va", candidate, entry))
+                                    };
+                                    tracing::warn!(
+                                        state = format_args!("0x{key:x}"),
+                                        ordinal,
+                                        sampled_at,
+                                        element,
+                                        why,
+                                        table = table.map(|at| format!("0x{at:x}")),
+                                        entry_addr = at.map(|at| format!("0x{at:x}")),
+                                        entry_raw = %raw_text,
+                                        resolved = resolved
+                                            .map(|(what, _, _)| what)
+                                            .unwrap_or("none"),
+                                        resource = resolved
+                                            .map(|(_, id, _)| format!("0x{id:x}"))
+                                            .unwrap_or_else(|| "none".to_owned()),
+                                        dimension = resolved.map(|(_, _, entry)| entry.dimension()),
+                                        format_number = resolved.map(|(_, _, entry)| entry.format()),
+                                        kind_as_the_record_says = resolved
+                                            .map(|(_, _, entry)| if entry.is_buffer() { "buffer" } else { "texture" }),
+                                        "at-refusal: what the table would have given at the ordinal this slot was refused on"
+                                    );
+                                }
+                                static NAMED_NOTHING: AtomicU64 = AtomicU64::new(0);
+                                // Off the switch the line is the one it always was: `VICTORY_RUNTIME_FILL`
+                                // adds the ground a slot named nothing on, and nothing else.
+                                if runtime {
+                                    say_slot(element, ordinal, false, why, filled);
+                                    if NAMED_NOTHING.fetch_add(1, Ordering::Relaxed) < 8 {
+                                        tracing::warn!(
+                                            state = format!("0x{key:x}"),
+                                            ordinal,
+                                            root_srv = ?root_srv,
+                                            table = ?table,
+                                            why,
+                                            "srv-named-nothing: this sampled slot was left unwritten"
+                                        );
+                                    }
+                                } else if NAMED_NOTHING.fetch_add(1, Ordering::Relaxed) < 8 {
+                                    tracing::warn!(
+                                        state = format!("0x{key:x}"),
+                                        ordinal,
+                                        root_srv = ?root_srv,
+                                        table = ?table,
+                                        "srv-named-nothing: this sampled slot was left unwritten"
+                                    );
+                                }
+                                continue;
+                            };
+                            // No print here. Every arm below says what it did with this slot, and a
+                            // line that says "left unwritten" above the branch that writes it
+                            // describes a decision that has not been made yet: in window TX4 it
+                            // read `left unwritten` for binding 0, which was written three lines
+                            // later. The reason it used to carry is on the arm that takes it.
+                            note_resource_op(resource, "reads", self.frames);
+                            if entry.is_buffer() {
+                                say_slot(element, ordinal, true, "the-entry-is-a-buffer", filled);
+                                note_fill_why("is-buffer");
+                                static IMAGE_REAL_BUFFER: AtomicU64 = AtomicU64::new(0);
+                                if IMAGE_REAL_BUFFER.fetch_add(1, Ordering::Relaxed) < 8 {
+                                    tracing::warn!(
+                                        state = format_args!("0x{key:x}"),
+                                        binding = binding.binding,
+                                        element,
+                                        resource = format_args!("0x{resource:x}"),
+                                        reason = "the-entry-is-a-buffer",
+                                        stand_in = "none",
+                                        stand_in_source = "none",
+                                        uploaded = "no",
+                                        "image-real: this sampled slot names a buffer, so no image is bound"
+                                    );
+                                }
+                                continue;
+                            }
+                            if entry.address != 0 && self.sampled_address.is_none() {
+                                self.sampled_address = Some(entry.address);
+                                tracing::warn!(
+                                    resource = format!("0x{resource:x}"),
+                                    address = format!("0x{:x}", entry.address),
+                                    page = format!("0x{:x}", entry.address & !0xFFFFu64),
+                                    "sampled-page: the window follows the stage that paints"
+                                );
+                            }
+                            // A resource this frame has drawn into is sampled from the
+                            // port's own image; anything else keeps the upload.
+                            // `VICTORY_IMAGE_UPLOAD=1`: the title's own bytes first. It is the resource the
+                            // descriptor names, at that resource's own extent — the only thing a shader that
+                            // samples this resource can be reading — and this port's own image for a target it
+                            // drew is the fallback, not the preference.
+                            if image_upload() {
+                                match unsafe { self.texture(device, memory, entry) } {
+                                    Ok(made) => {
+                                        let (scanned, nonzero, first, last) =
+                                            scan_once(resource, read, entry.address, entry.bytes);
+                                        tracing::warn!(
+                                            state = format_args!("0x{key:x}"),
+                                            binding = binding.binding,
+                                            element,
+                                            resource = format_args!("0x{resource:x}"),
+                                            va = format_args!("0x{:x}", entry.address),
+                                            extent = format!("{}x{}", entry.width(), entry.height()),
+                                            format = entry.format(),
+                                            bytes = entry.bytes,
+                                            scanned,
+                                            nonzero_dwords = nonzero,
+                                            first_nonzero = %at_or_none(first),
+                                            last_nonzero = %at_or_none(last),
+                                            uploaded = "yes",
+                                            stand_in = "no",
+                                            stand_in_source = "none",
+                                            reason = "title-resource-at-its-own-extent",
+                                            "image-real: the title's own bytes are the image this sampled slot reads"
+                                        );
+                                        image_infos.push(
+                                            vk::DescriptorImageInfo::default()
+                                                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                                                .image_view(made.view)
+                                                .sampler(made.sampler),
+                                        );
+                                        kinds.push((
+                                            index,
+                                            binding.binding,
+                                            binding.kind.descriptor_type(),
+                                            element,
+                                        ));
+                                        sampled.push((
+                                            index as u32,
+                                            binding.binding,
+                                            resource,
+                                            binding.kind.descriptor_type(),
+                                        ));
+                                        self.remember_sample(resource, entry);
+                                        filled += 1;
+                                        images.push(made);
+                                        say_slot(element, ordinal, true, "sampled-from-the-title", filled);
+                                        continue;
+                                    }
+                                    Err(error) => {
+                                        static REFUSED: AtomicU64 = AtomicU64::new(0);
+                                        let refused = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+                                        // The refusal's own text, not a category: `extent over a limit`, `a texture
+                                        // of format N`, `memory not readable` are three different next steps, and a
+                                        // branch that swallows the error leaves the census saying only `bound=0`.
+                                        tracing::warn!(
+                                            state = format_args!("0x{key:x}"),
+                                            set = index,
+                                            binding = binding.binding,
+                                            element,
+                                            resource = format_args!("0x{resource:x}"),
+                                            va = format_args!("0x{:x}", entry.address),
+                                            extent = format!("{}x{}", entry.width(), entry.height()),
+                                            format = entry.format(),
+                                            bytes = entry.bytes,
+                                            refused,
+                                            error = %format!("{error:#}"),
+                                            "image-upload-refused: the title's resource could not be made into an image, and the error says why"
+                                        );
+                                        if refused <= 8 {
+                                            tracing::warn!(
+                                                state = format_args!("0x{key:x}"),
+                                                binding = binding.binding,
+                                                element,
+                                                resource = format_args!("0x{resource:x}"),
+                                                extent = format!("{}x{}", entry.width(), entry.height()),
+                                                format = entry.format(),
+                                                uploaded = "no",
+                                                stand_in = "yes",
+                                                stand_in_source = "ours:sampled_target-or-stand-in",
+                                                reason = %format!("upload-refused: {error:#}"),
+                                                "image-real: the title's resource could not be uploaded, so a stand-in is bound"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some((view, sampler)) =
+                                unsafe { self.sampled_target(device, resource, entry) }
                             {
-                                static FROM_TARGET: std::sync::Mutex<Vec<u64>> =
+                                static IMAGE_REAL_TARGET: AtomicU64 = AtomicU64::new(0);
+                                if IMAGE_REAL_TARGET.fetch_add(1, Ordering::Relaxed) < 8 {
+                                    tracing::warn!(
+                                        state = format_args!("0x{key:x}"),
+                                        binding = binding.binding,
+                                        element,
+                                        resource = format_args!("0x{resource:x}"),
+                                        va = format_args!("0x{:x}", entry.address),
+                                        extent = format!("{}x{}", entry.width(), entry.height()),
+                                        format = entry.format(),
+                                        bytes = entry.bytes,
+                                        uploaded = "yes",
+                                        stand_in = "yes",
+                                        stand_in_source = "ours:sampled_target",
+                                        reason = "the-resource-is-a-target-this-port-drew",
+                                        "image-real: the image this sampled slot reads is this port's own, not the title's bytes"
+                                    );
+                                }
+                                {
+                                    static FROM_TARGET: std::sync::Mutex<Vec<u64>> =
+                                        std::sync::Mutex::new(Vec::new());
+                                    let fresh = {
+                                        let mut seen = FROM_TARGET.lock().expect("the from-target lock");
+                                        if seen.contains(&resource) || seen.len() >= 64 {
+                                            false
+                                        } else {
+                                            seen.push(resource);
+                                            true
+                                        }
+                                    };
+                                    if fresh {
+                                        let head = if entry.address != 0 && entry.bytes >= 16 {
+                                            let mut bytes = [0u8; 16];
+                                            unsafe {
+                                                std::ptr::copy_nonoverlapping(
+                                                    entry.address as *const u8,
+                                                    bytes.as_mut_ptr(),
+                                                    16,
+                                                );
+                                            }
+                                            bytes
+                                                .iter()
+                                                .map(|byte| format!("{byte:02x}"))
+                                                .collect::<String>()
+                                        } else {
+                                            "short".to_owned()
+                                        };
+                                        tracing::info!(
+                                            resource = format!("0x{resource:x}"),
+                                            is_target = true,
+                                            format = entry.format(),
+                                            extent = format!("{}x{}", entry.width(), entry.height()),
+                                            bytes = entry.bytes,
+                                            head = %head,
+                                            "srv-uploaded-from-title"
+                                        );
+                                    }
+                                }
+                                image_infos.push(
+                                    vk::DescriptorImageInfo::default()
+                                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                                        .image_view(view)
+                                        .sampler(sampler),
+                                );
+                                kinds.push((index, binding.binding, binding.kind.descriptor_type(), element));
+                                sampled.push((
+                                    index as u32,
+                                    binding.binding,
+                                    resource,
+                                    binding.kind.descriptor_type(),
+                                ));
+                                self.remember_sample(resource, entry);
+                                filled += 1;
+                                say_slot(element, ordinal, true, "sampled-from-a-target", filled);
+                                continue;
+                            }
+                            // One line per sampled resource, whichever arm it took: `is_target`
+                            // alone decides whether the fault is a missing upload or a binding that
+                            // refused a target this executor already has.
+                            static UPLOADED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+                            let fresh_upload = {
+                                let mut seen = UPLOADED.lock().expect("the upload census lock");
+                                if seen.contains(&resource) || seen.len() >= 64 {
+                                    false
+                                } else {
+                                    seen.push(resource);
+                                    true
+                                }
+                            };
+                            if fresh_upload {
+                                // The memory the upload reads, as it is at this instant: if these
+                                // bytes are zero the snapshot was taken before the title wrote, and
+                                // the image is empty for the rest of the run.
+                                let head = if entry.address != 0 && entry.bytes >= 16 {
+                                    let mut bytes = [0u8; 16];
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            entry.address as *const u8,
+                                            bytes.as_mut_ptr(),
+                                            16,
+                                        );
+                                    }
+                                    bytes
+                                        .iter()
+                                        .map(|byte| format!("{byte:02x}"))
+                                        .collect::<String>()
+                                } else {
+                                    "short".to_owned()
+                                };
+                                let zero = entry.address != 0
+                                    && entry.bytes >= 16
+                                    && head.chars().all(|digit| digit == '0');
+                                tracing::info!(
+                                    resource = format!("0x{resource:x}"),
+                                    is_target = self.targets.contains_key(&resource),
+                                    format = entry.format(),
+                                    extent = format!("{}x{}", entry.width(), entry.height()),
+                                    bytes = entry.bytes,
+                                    address = format!("0x{:x}", entry.address),
+                                    head = %head,
+                                    all_zero = zero,
+                                    "srv-uploaded-from-title"
+                                );
+                            }
+                            let full = self.targets.values().any(|target| {
+                                target.extent.width == entry.width() as u32
+                                    && target.extent.height == entry.height()
+                            });
+                            static IMAGE_REAL_TITLE: AtomicU64 = AtomicU64::new(0);
+                            if IMAGE_REAL_TITLE.fetch_add(1, Ordering::Relaxed) < 8 {
+                                let (scanned, nonzero, first, last) =
+                                    scan_once(resource, read, entry.address, entry.bytes);
+                                tracing::warn!(
+                                    state = format_args!("0x{key:x}"),
+                                    binding = binding.binding,
+                                    element,
+                                    resource = format_args!("0x{resource:x}"),
+                                    va = format_args!("0x{:x}", entry.address),
+                                    extent = format!("{}x{}", entry.width(), entry.height()),
+                                    format = entry.format(),
+                                    bytes = entry.bytes,
+                                    scanned,
+                                    nonzero_dwords = nonzero,
+                                    first_nonzero = %at_or_none(first),
+                                    last_nonzero = %at_or_none(last),
+                                    uploaded = "attempted",
+                                    stand_in = "no",
+                                    stand_in_source = "none",
+                                    reason = "title-texture",
+                                    "image-real: the title's own bytes are the image this sampled slot reads"
+                                );
+                            }
+                            let made = unsafe { self.texture(device, memory, entry) };
+                            let made = match made {
+                                Ok(made) => made,
+                                Err(error) => {
+                                    // A texture this host cannot decode leaves its slot unwritten with a named
+                                    // reason; it never fails the build. A `bail!` on a decode path is a
+                                    // whole-frame hazard: one undecodable resource would take every state that
+                                    // samples it with it, and the frame would be lost for a missing texel.
+                                    say_slot(element, ordinal, true, "the-image-was-refused", filled);
+                                    tracing::warn!(
+                                        state = format_args!("0x{key:x}"),
+                                        set = index,
+                                        binding = binding.binding,
+                                        element,
+                                        resource = format_args!("0x{resource:x}"),
+                                        error = %format!("{error:#}"),
+                                        "runtime-fill: the image for this slot could not be made, so the slot stays unwritten"
+                                    );
+                                    continue;
+                                }
+                            };
+                            // `image-upload:` the first bind of each image, and whether the bytes we uploaded
+                            // held anything: a nonzero count over the guest's own prefix is the difference between a
+                            // picture the title wrote and a memory we read before the title filled it.
+                            {
+                                static UPLOADED: std::sync::Mutex<Vec<u64>> =
                                     std::sync::Mutex::new(Vec::new());
                                 let fresh = {
-                                    let mut seen = FROM_TARGET.lock().expect("the from-target lock");
-                                    if seen.contains(&resource) || seen.len() >= 64 {
-                                        false
-                                    } else {
+                                    let mut seen = UPLOADED.lock().expect("the image-upload set");
+                                    if seen.len() < 256 && !seen.contains(&resource) {
                                         seen.push(resource);
                                         true
+                                    } else {
+                                        false
                                     }
                                 };
                                 if fresh {
-                                    let head = if entry.address != 0 && entry.bytes >= 16 {
-                                        let mut bytes = [0u8; 16];
-                                        unsafe {
-                                            std::ptr::copy_nonoverlapping(
-                                                entry.address as *const u8,
-                                                bytes.as_mut_ptr(),
-                                                16,
-                                            );
+                                    let (scanned, nonzero, first, last) =
+                                        scan_once(resource, read, entry.address, entry.bytes);
+                                    // The two texels the fragment can actually read. Its sample
+                                    // coordinate is Input Location 1, which the vertex stream fills
+                                    // with `0xffffffff` — `(1,1,1,1)` — so the corner texel is the
+                                    // one the frame shows, and the centre is the control that says
+                                    // whether the texture holds a picture anywhere. Two 4-byte reads
+                                    // of a resource already being scanned, and they separate two
+                                    // walls that otherwise look like one: a black corner with a
+                                    // non-black centre is the mapping, both black is the texture.
+                                    let texel = |u: f64, v: f64| -> String {
+                                        let (width, height) =
+                                            (entry.width(), u64::from(entry.height()));
+                                        if entry.address == 0 || width == 0 || height == 0 {
+                                            return "none".to_owned();
                                         }
-                                        bytes
-                                            .iter()
-                                            .map(|byte| format!("{byte:02x}"))
-                                            .collect::<String>()
-                                    } else {
-                                        "short".to_owned()
+                                        let x = ((u * width as f64) as u64).min(width - 1);
+                                        let y = ((v * height as f64) as u64).min(height - 1);
+                                        let at = entry.address + (y * width + x) * 4;
+                                        let mut word = [0u8; 4];
+                                        if read(at, &mut word) {
+                                            format!(
+                                                "{x},{y}:{:02x}{:02x}{:02x}{:02x}",
+                                                word[0], word[1], word[2], word[3]
+                                            )
+                                        } else {
+                                            format!("{x},{y}:unreadable")
+                                        }
                                     };
-                                    tracing::info!(
-                                        resource = format!("0x{resource:x}"),
-                                        is_target = true,
+                                    tracing::warn!(
+                                        frame = self.frames,
+                                        state = format_args!("0x{key:x}"),
+                                        resource = format_args!("0x{resource:x}"),
+                                        va = format_args!("0x{:x}", entry.address),
+                                        bytes = entry.bytes,
                                         format = entry.format(),
                                         extent = format!("{}x{}", entry.width(), entry.height()),
-                                        bytes = entry.bytes,
-                                        head = %head,
-                                        "srv-uploaded-from-title"
+                                        uploaded = "yes",
+                                        scanned,
+                                        nonzero_dwords = nonzero,
+                                        first_nonzero = %at_or_none(first),
+                                        last_nonzero = %at_or_none(last),
+                                        texel_1_1 = %texel(1.0, 1.0),
+                                        texel_centre = %texel(0.5, 0.5),
+                                        texel_0_0 = %texel(0.0, 0.0),
+                                        "image-upload: the image this host made from the title's own bytes, and whether they held anything"
                                     );
                                 }
+                            }
+                            if full && resolve_prints() {
+                                self.probe_pending.push((resource, images.len()));
                             }
                             image_infos.push(
                                 vk::DescriptorImageInfo::default()
                                     .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                                    .image_view(view)
-                                    .sampler(sampler),
+                                    .image_view(made.view)
+                                    .sampler(made.sampler),
                             );
-                            kinds.push((index, binding.binding, binding.kind.descriptor_type()));
+                            kinds.push((index, binding.binding, binding.kind.descriptor_type(), element));
                             sampled.push((
                                 index as u32,
                                 binding.binding,
@@ -14169,79 +21055,20 @@ impl Executor {
                                 binding.kind.descriptor_type(),
                             ));
                             self.remember_sample(resource, entry);
-                            continue;
+                            images.push(made);
+                            filled += 1;
+                            say_slot(element, ordinal, true, "uploaded-from-the-title", filled);
                         }
-                        // One line per sampled resource, whichever arm it took: `is_target`
-                        // alone decides whether the fault is a missing upload or a binding that
-                        // refused a target this executor already has.
-                        static UPLOADED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
-                        let fresh_upload = {
-                            let mut seen = UPLOADED.lock().expect("the upload census lock");
-                            if seen.contains(&resource) || seen.len() >= 64 {
-                                false
-                            } else {
-                                seen.push(resource);
-                                true
-                            }
-                        };
-                        if fresh_upload {
-                            // The memory the upload reads, as it is at this instant: if these
-                            // bytes are zero the snapshot was taken before the title wrote, and
-                            // the image is empty for the rest of the run.
-                            let head = if entry.address != 0 && entry.bytes >= 16 {
-                                let mut bytes = [0u8; 16];
-                                unsafe {
-                                    std::ptr::copy_nonoverlapping(
-                                        entry.address as *const u8,
-                                        bytes.as_mut_ptr(),
-                                        16,
-                                    );
-                                }
-                                bytes
-                                    .iter()
-                                    .map(|byte| format!("{byte:02x}"))
-                                    .collect::<String>()
-                            } else {
-                                "short".to_owned()
-                            };
-                            let zero = entry.address != 0
-                                && entry.bytes >= 16
-                                && head.chars().all(|digit| digit == '0');
-                            tracing::info!(
-                                resource = format!("0x{resource:x}"),
-                                is_target = self.targets.contains_key(&resource),
-                                format = entry.format(),
-                                extent = format!("{}x{}", entry.width(), entry.height()),
-                                bytes = entry.bytes,
-                                address = format!("0x{:x}", entry.address),
-                                head = %head,
-                                all_zero = zero,
-                                "srv-uploaded-from-title"
+                        if runtime {
+                            tracing::warn!(
+                                state = format_args!("0x{key:x}"),
+                                set = index,
+                                binding = binding.binding,
+                                slots = elements,
+                                filled,
+                                "runtime-fill: the true total of this binding's reserved slots that were filled"
                             );
                         }
-                        let full = self.targets.values().any(|target| {
-                            target.extent.width == entry.width() as u32
-                                && target.extent.height == entry.height()
-                        });
-                        let made = unsafe { self.texture(device, memory, entry)? };
-                        if full && resolve_prints() {
-                            self.probe_pending.push((resource, images.len()));
-                        }
-                        image_infos.push(
-                            vk::DescriptorImageInfo::default()
-                                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                                .image_view(made.view)
-                                .sampler(made.sampler),
-                        );
-                        kinds.push((index, binding.binding, binding.kind.descriptor_type()));
-                        sampled.push((
-                            index as u32,
-                            binding.binding,
-                            resource,
-                            binding.kind.descriptor_type(),
-                        ));
-                        self.remember_sample(resource, entry);
-                        images.push(made);
                     }
                     super::reflect::Kind::StorageTexelBuffer
                     | super::reflect::Kind::SampledTexelBuffer => {
@@ -14432,8 +21259,108 @@ impl Executor {
                             }
                             continue;
                         }
+                        // `VICTORY_TYPELESS_VIEW=1`: a descriptor whose format is typeless (`R32_TYPELESS` and its
+                        // siblings) is bound with the concrete format the shader's own load implies, and the choice is
+                        // printed. Where the shader does not determine one, the slot is still refused and the refusal
+                        // says which of the two reasons it was — a typeless format we could not type is not the same
+                        // fact as a slot nothing names.
+                        let mut mapped_vk = mapped_vk;
+                        if typeless_view() && mapped_vk.is_none_or(typeless_format) {
+                            let chosen = fetch.and_then(|(components, kind)| texel_view_format(components, kind));
+                            static TV: AtomicU64 = AtomicU64::new(0);
+                            if TV.fetch_add(1, Ordering::Relaxed) < 16 {
+                                tracing::warn!(
+                                    state = format_args!("0x{key:x}"),
+                                    set = index,
+                                    binding = binding.binding,
+                                    declared = binding.format,
+                                    mapped = ?mapped_vk,
+                                    fetch = ?fetch,
+                                    shader_type = fetch
+                                        .map(|(components, kind)| format!("{components}x{}", if kind == 0 { "f" } else { "i" }))
+                                        .unwrap_or_else(|| "none".to_owned()),
+                                    chosen = ?chosen,
+                                    bound = if chosen.is_some() { "yes" } else { "no" },
+                                    reason = if chosen.is_some() {
+                                        "the shader's load determines the format"
+                                    } else {
+                                        "shader-type-does-not-determine"
+                                    },
+                                    "typeless-view: a typeless descriptor and the concrete format the shader implies"
+                                );
+                            }
+                            if let Some(chosen) = chosen {
+                                mapped_vk = Some(chosen);
+                            }
+                        }
                         let Some(format) = mapped_vk else {
                             say(false, 0, "no format: the descriptor, the container and the fetch all name none");
+                            // A refusal is the one case the binding is invisible everywhere else: the arm
+                            // `continue`s before `kinds.push`, so no descriptor write names it and `texel_views`
+                            // never grows. The resource the descriptor resolved to is still readable from this
+                            // host, and its bytes are what a view would have covered -- print them here, because
+                            // "no format" and "no data" are different findings and a black frame cannot tell
+                            // them apart.
+                            {
+                                static REFUSED: AtomicU64 = AtomicU64::new(0);
+                                if REFUSED.fetch_add(1, Ordering::Relaxed) < 16 {
+                                    let (resource, address, bytes, is_buffer) = match named {
+                                        Some((resource, entry)) => (
+                                            format!("0x{resource:x}"),
+                                            entry.address,
+                                            entry.bytes,
+                                            if entry.is_buffer() { "yes" } else { "no" },
+                                        ),
+                                        None => ("none".to_owned(), 0, 0, "no"),
+                                    };
+                                    let mut head = [0u8; 16];
+                                    let some = address != 0 && read(address, &mut head);
+                                    let first = if some {
+                                        (0..4)
+                                            .map(|at| {
+                                                format!(
+                                                    "0x{:08x}",
+                                                    u32::from_le_bytes([
+                                                        head[at * 4],
+                                                        head[at * 4 + 1],
+                                                        head[at * 4 + 2],
+                                                        head[at * 4 + 3],
+                                                    ])
+                                                )
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join(",")
+                                    } else {
+                                        "unreadable".to_owned()
+                                    };
+                                    tracing::warn!(
+                                        state = format_args!("0x{key:x}"),
+                                        set = index,
+                                        binding = binding.binding,
+                                        root_srv = format_args!(
+                                            "0x{}",
+                                            root_srv
+                                                .map(|address| format!("{address:x}"))
+                                                .unwrap_or_else(|| "none".to_owned())
+                                        ),
+                                        table = format_args!(
+                                            "0x{}",
+                                            table
+                                                .map(|address| format!("{address:x}"))
+                                                .unwrap_or_else(|| "none".to_owned())
+                                        ),
+                                        resource = %resource,
+                                        bytes,
+                                        is_buffer,
+                                        address = format_args!("0x{address:x}"),
+                                        readable = if some { "yes" } else { "no" },
+                                        first = %first,
+                                        reason = "no-format",
+                                        "texel-refused: the binding this arm left unwritten, the resource it resolved to, and that resource's own bytes"
+                                    );
+                                }
+                            }
+                            texel_refused.push((binding.binding, "no-format"));
                             continue;
                         };
                         let readable = named.filter(|(_, entry)| {
@@ -14441,9 +21368,16 @@ impl Executor {
                         });
                         // The view covers the resource's own range: a shader that indexes by byte
                         // offset lands tens of megabytes in, and a capped view cannot reach there.
-                        let (address, size) = match readable {
-                            Some((_, entry)) => (entry.address, entry.bytes.max(4)),
-                            None => (0, TEXEL_BYTES),
+                        // A descriptor whose address is not a resource we hold is not a licence to return zeros:
+                        // when the title named memory this host can read, those bytes are the title's own, and the
+                        // faithful bind is to them rather than to a zero page. `VICTORY_FOREIGN_VIEW=1` turns it on,
+                        // and every bind it makes prints its address, its size and where that size came from.
+                        let (address, size, foreign_source) = match readable {
+                            Some((_, entry)) => (entry.address, entry.bytes.max(4), "descriptor"),
+                            None => match root_srv.filter(|address| *address != 0 && foreign_view()) {
+                                Some(va) => (va, TEXEL_BYTES, "foreign"),
+                                None => (0, TEXEL_BYTES, "none"),
+                            },
                         };
                         if let Some((resource, _)) = readable {
                             note_resource_op(resource, "reads", self.frames);
@@ -14459,22 +21393,51 @@ impl Executor {
                         let (buffer, allocated, view) = match cached {
                             Some((buffer, allocated, view)) => (buffer, allocated, view),
                             None => {
-                                let (buffer, allocated) = unsafe {
-                                    self.texel(device, memory, address, size, address == 0)?
-                                };
-                                let view = unsafe {
-                                    device.create_buffer_view(
-                                        &vk::BufferViewCreateInfo::default()
-                                            .buffer(buffer)
-                                            .format(format)
-                                            .offset(0)
-                                            .range(size),
-                                        None,
-                                    )
+                                let mut zero = address == 0;
+                                if foreign_source == "foreign" {
+                                    let mut probe = [0u8; 4];
+                                    zero = !read(address, &mut probe);
                                 }
-                                .context("a texel buffer view")?;
-                                self.texel_cache.insert((address, size, format), (buffer, allocated, view));
-                                (buffer, allocated, view)
+                                // A view this host cannot make leaves the slot unwritten with a named reason;
+                                // it never fails the build. This arm now reaches resources whose range is
+                                // hundreds of megabytes (`texel_fetch` sees `OpImageSample*` as of this build),
+                                // and a driver's texel-element limit rejecting one view must not cost the frame.
+                                let made = unsafe { self.texel(device, memory, address, size, zero) }.and_then(
+                                    |(buffer, allocated)| {
+                                        let view = unsafe {
+                                            device.create_buffer_view(
+                                                &vk::BufferViewCreateInfo::default()
+                                                    .buffer(buffer)
+                                                    .format(format)
+                                                    .offset(0)
+                                                    .range(size),
+                                                None,
+                                            )
+                                        }
+                                        .context("a texel buffer view")?;
+                                        Ok((buffer, allocated, view))
+                                    },
+                                );
+                                match made {
+                                    Ok((buffer, allocated, view)) => {
+                                        self.texel_cache
+                                            .insert((address, size, format), (buffer, allocated, view));
+                                        (buffer, allocated, view)
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(
+                                            state = format_args!("0x{key:x}"),
+                                            set = index,
+                                            binding = binding.binding,
+                                            format = ?format,
+                                            bytes = size,
+                                            error = %format!("{error:#}"),
+                                            "texel-refused: the view for this binding could not be made, so the slot stays unwritten"
+                                        );
+                                        texel_refused.push((binding.binding, "view-refused"));
+                                        continue;
+                                    }
+                                }
                             }
                         };
                         {
@@ -14617,6 +21580,40 @@ impl Executor {
                                 );
                             }
                         }
+                        if foreign_source == "foreign" {
+                            let mut head = vec![0u8; 4096.min(size as usize)];
+                            let some = read(address, &mut head);
+                            let nonzero = if some {
+                                head.chunks_exact(4).filter(|word| word != &[0, 0, 0, 0]).count()
+                            } else {
+                                0
+                            };
+                            if some {
+                                foreign.push((address, size));
+                            }
+                            static FOREIGN: AtomicU64 = AtomicU64::new(0);
+                            if FOREIGN.fetch_add(1, Ordering::Relaxed) < 16 {
+                                tracing::warn!(
+                                    state = format_args!("0x{key:x}"),
+                                    set = index,
+                                    binding = binding.binding,
+                                    address = format_args!("0x{address:x}"),
+                                    size,
+                                    size_from = "window",
+                                    readable = if some { "yes" } else { "no" },
+                                    nonzero_dwords = if some { nonzero.to_string() } else { "unmeasured".to_owned() },
+                                    first = if some {
+                                        format!("0x{:08x}", u32::from_le_bytes([head[0], head[1], head[2], head[3]]))
+                                    } else {
+                                        "unreadable".to_owned()
+                                    },
+                                    bound = if some { "yes" } else { "no" },
+                                    reason = if some { "address-is-readable-guest-memory" } else { "address-is-not-readable" },
+                                    format = ?format,
+                                    "foreign-view: a descriptor the title wrote at memory this host does not own, bound to the title's own bytes"
+                                );
+                            }
+                        }
                         buffers.push((buffer, allocated));
                         if let Some((resource, entry)) = readable {
                             // Refreshing copies into the buffer the descriptor already names, so the
@@ -14635,7 +21632,7 @@ impl Executor {
                             texel_sampled.push(resource);
                         }
                         texel_views.push(view);
-                        kinds.push((index, binding.binding, binding.kind.descriptor_type()));
+                        kinds.push((index, binding.binding, binding.kind.descriptor_type(), 0));
                         say(
                             true,
                             size,
@@ -14677,8 +21674,20 @@ impl Executor {
                         // already hands to every combined slot: the root signature's sampler state is not parsed here,
                         // and a guessed filter set would be a wrong descriptor rather than a dead one.
                         let sampler = unsafe { self.binding_sampler(device)? };
-                        image_infos.push(vk::DescriptorImageInfo::default().sampler(sampler));
-                        kinds.push((index, binding.binding, vk::DescriptorType::SAMPLER));
+                        // `VICTORY_RUNTIME_FILL=1`: a sampler array with no declared length gets
+                        // `reflect_reserve()` slots in the layout, and an image slot whose sampler slot is
+                        // unwritten samples through an undefined sampler. The same fixed sampler this host
+                        // already arms every combined slot with fills each reserved element, one descriptor
+                        // per element, because a write that does not name its element lands them all on 0.
+                        let slots = if runtime_fill() && binding.count == 0 {
+                            binding.reserve().max(1)
+                        } else {
+                            1
+                        };
+                        for element in 0..slots {
+                            image_infos.push(vk::DescriptorImageInfo::default().sampler(sampler));
+                            kinds.push((index, binding.binding, vk::DescriptorType::SAMPLER, element));
+                        }
                         samplers.push(sampler);
                         static ARMED: AtomicU64 = AtomicU64::new(0);
                         const ARM_CAP: u64 = 8;
@@ -14688,6 +21697,7 @@ impl Executor {
                                 state = format_args!("0x{key:x}"),
                                 set = index,
                                 binding = binding.binding,
+                                slots,
                                 "sampler-arm: a bare sampler slot is now bound, where the catch-all left it unwritten"
                             );
                         } else if seen == ARM_CAP {
@@ -14703,7 +21713,7 @@ impl Executor {
             let mut buffer_at = 0;
             let mut image_at = 0;
             let mut view_at = 0;
-            for (set, binding, kind) in &kinds {
+            for (set, binding, kind, element) in &kinds {
                 if *kind == vk::DescriptorType::UNIFORM_BUFFER
                     || *kind == vk::DescriptorType::STORAGE_BUFFER
                 {
@@ -14711,6 +21721,7 @@ impl Executor {
                         vk::WriteDescriptorSet::default()
                             .dst_set(sets[*set])
                             .dst_binding(*binding)
+                            .dst_array_element(*element)
                             .descriptor_type(*kind)
                             .buffer_info(std::slice::from_ref(&buffer_infos[buffer_at])),
                     );
@@ -14722,6 +21733,7 @@ impl Executor {
                         vk::WriteDescriptorSet::default()
                             .dst_set(sets[*set])
                             .dst_binding(*binding)
+                            .dst_array_element(*element)
                             .descriptor_type(*kind)
                             .texel_buffer_view(std::slice::from_ref(&texel_views[view_at])),
                     );
@@ -14731,6 +21743,7 @@ impl Executor {
                         vk::WriteDescriptorSet::default()
                             .dst_set(sets[*set])
                             .dst_binding(*binding)
+                            .dst_array_element(*element)
                             .descriptor_type(*kind)
                             .image_info(std::slice::from_ref(&image_infos[image_at])),
                     );
@@ -14742,15 +21755,241 @@ impl Executor {
             }
         }
 
+        // `VICTORY_RUNTIME_FILL=1`: one line per image descriptor this build wrote, beside whether the
+        // set holds a sampler for the same set and array element. A `SampledImage` reads through a
+        // sampler in a binding of its own, and an image slot whose sampler slot is unwritten samples
+        // through an undefined sampler -- which a driver may answer with black. Read off the write
+        // list, not off what the arms intended; `not-required` is a combined image sampler, which
+        // carries its own. The per-slot lines are capped; the counts on the first line are not.
+        if runtime_fill() {
+            static STATES: AtomicU64 = AtomicU64::new(0);
+            static PAIRS: AtomicU64 = AtomicU64::new(0);
+            const PAIRS_CAP: u64 = 24;
+            let image_slots = kinds
+                .iter()
+                .filter(|(_, _, kind, _)| {
+                    matches!(
+                        *kind,
+                        vk::DescriptorType::SAMPLED_IMAGE
+                            | vk::DescriptorType::COMBINED_IMAGE_SAMPLER
+                    )
+                })
+                .count();
+            let sampler_slots = kinds
+                .iter()
+                .filter(|(_, _, kind, _)| *kind == vk::DescriptorType::SAMPLER)
+                .count();
+            if STATES.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(
+                    state = format_args!("0x{key:x}"),
+                    image_slots,
+                    sampler_slots,
+                    expressions = kinds.len(),
+                    "runtime-fill: the image and sampler descriptors this build wrote"
+                );
+            }
+            for (set, binding, kind, element) in kinds.iter().filter(|(_, _, kind, _)| {
+                matches!(
+                    *kind,
+                    vk::DescriptorType::SAMPLED_IMAGE
+                        | vk::DescriptorType::COMBINED_IMAGE_SAMPLER
+                )
+            }) {
+                let sampler_bound = if *kind == vk::DescriptorType::COMBINED_IMAGE_SAMPLER {
+                    "not-required"
+                } else if kinds.iter().any(|(other_set, _, other_kind, other_element)| {
+                    *other_kind == vk::DescriptorType::SAMPLER
+                        && other_set == set
+                        && other_element == element
+                }) {
+                    "yes"
+                } else {
+                    "no"
+                };
+                let seen = PAIRS.fetch_add(1, Ordering::Relaxed);
+                if seen < PAIRS_CAP {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        set = *set,
+                        binding = *binding,
+                        element = *element,
+                        kind = ?kind,
+                        sampler_bound,
+                        "runtime-fill: an image slot and the sampler beside it"
+                    );
+                } else if seen == PAIRS_CAP {
+                    tracing::warn!(cap = PAIRS_CAP, "runtime-fill: further slot lines capped");
+                }
+            }
+        }
+
+        // `VICTORY_ROOT_SRV_INDIRECT=1`, and its reconciliation line: what the module declares, what the
+        // layout holds, and what this host wrote, in one sentence, because XBOX-46 and XBOX-23 read
+        // `images_declared=1` and `layout-images=0` as a contradiction when they are three ends of one
+        // story. `retyped=yes` is the case that made them look different: a root SRV landing inside a
+        // buffer turns the module's one sampled image into a texel buffer before the layout is built.
+        if root_srv_indirect() {
+            note_root_srv(read, resources, key, root_srv, table);
+            static IMAGES: AtomicU64 = AtomicU64::new(0);
+            static TABLES: AtomicU64 = AtomicU64::new(0);
+            const TABLE_STATES: u64 = 4;
+            let layout_kinds: String = layouts
+                .sets
+                .iter()
+                .flat_map(|set| set.bindings.iter())
+                .filter(|binding| samples_image(binding.kind))
+                .map(|binding| {
+                    format!(
+                        "s{}/b{}={:?}/{}",
+                        binding.set,
+                        binding.binding,
+                        binding.kind,
+                        binding.reserve()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            {
+                // `fill-list:` the layout's bindings beside the ones this fill wrote, because "bound=0"
+                // and a module that declares one image can only both be true if the two lists disagree.
+                let declared: Vec<u32> = layouts
+                    .sets
+                    .iter()
+                    .flat_map(|set| set.bindings.iter().map(|binding| binding.binding))
+                    .collect();
+                let written: Vec<u32> = kinds
+                    .iter()
+                    .map(|(_, binding, _, _)| *binding)
+                    .collect();
+                let skipped: Vec<String> = declared
+                    .iter()
+                    .filter(|binding| !written.contains(binding))
+                    .map(|binding| format!("{binding}"))
+                    .collect();
+                tracing::warn!(
+                    state = format_args!("0x{key:x}"),
+                    layout_bindings = declared.len(),
+                    filled = written.len(),
+                    skipped = skipped.len(),
+                    skipped_bindings = %if skipped.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        skipped.join(",")
+                    },
+                    whys = %fill_whys_text(),
+                    "fill-list: the bindings the layout declares beside the ones this fill wrote, and why the rest were left"
+                );
+            }
+            let layout_images = layouts
+                .sets
+                .iter()
+                .flat_map(|set| set.bindings.iter())
+                .filter(|binding| samples_image(binding.kind))
+                .count();
+            let bound_images = kinds
+                .iter()
+                .filter(|(_, _, kind, _)| {
+                    matches!(
+                        *kind,
+                        vk::DescriptorType::SAMPLED_IMAGE
+                            | vk::DescriptorType::COMBINED_IMAGE_SAMPLER
+                            | vk::DescriptorType::UNIFORM_TEXEL_BUFFER
+                            | vk::DescriptorType::STORAGE_TEXEL_BUFFER
+                    )
+                })
+                .count();
+            if IMAGES.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(
+                    state = format_args!("0x{key:x}"),
+                    module_kinds = %if module_kinds.is_empty() { "none".to_owned() } else { module_kinds.clone() },
+                    layout_kinds = %if layout_kinds.is_empty() { "none".to_owned() } else { layout_kinds.clone() },
+                    retyped = if layout_kinds != module_kinds { "yes" } else { "no" },
+                    "images: module-declared={} layout={} bound={} (runtime={})",
+                    module_images,
+                    layout_images,
+                    bound_images,
+                    if module_runtime { "yes" } else { "no" }
+                );
+            }
+            // `table_raw=`: the title's root descriptor table as it is on the wire, sixteen bytes to a
+            // line, with no stride applied and nothing interpreted. The parsed `table_entries=` line is
+            // a hypothesis set beside it; these bytes are what settles the record sizes. Capped by
+            // state, and the cap is stated rather than implied.
+            if let Some(at) = table
+                && TABLES.fetch_add(1, Ordering::Relaxed) < TABLE_STATES
+            {
+                for line in 0..16u64 {
+                    let base = at.wrapping_add(line * 16);
+                    let mut bytes = [0u8; 16];
+                    let readable = read(base, &mut bytes);
+                    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+                    tracing::warn!(
+                        table = format_args!("0x{at:x}"),
+                        offset = format_args!("0x{:03x}", line * 16),
+                        bytes = %if readable { hex } else { "unreadable".to_owned() },
+                        "table_raw: sixteen raw bytes of the title's root descriptor table, no stride applied"
+                    );
+                }
+            }
+        }
+
+        {
+            // Every declared slot this build did not write, named and counted: an unwritten Vulkan
+            // descriptor returns zeros for every fetch, so an unresolved slot is a black input the
+            // host chose, and the count is what says how often. The slot is not filled here -- a
+            // null image view is a different behaviour -- it is labelled, so a fetch through it is
+            // a fact with a reason beside it rather than a hole in the set.
+            let declared: Vec<(u32, u32)> = layouts
+                .sets
+                .iter()
+                .enumerate()
+                .flat_map(|(index, set)| {
+                    set.bindings
+                        .iter()
+                        .map(move |binding| (index as u32, binding.binding))
+                })
+                .collect();
+            let written: Vec<(u32, u32)> = kinds
+                .iter()
+                .map(|(set, binding, _, _)| (*set as u32, *binding))
+                .collect();
+            let unresolved: Vec<(u32, u32)> = declared
+                .iter()
+                .copied()
+                .filter(|slot| !written.contains(slot))
+                .collect();
+            static UNRESOLVED: AtomicU64 = AtomicU64::new(0);
+            if UNRESOLVED.fetch_add(1, Ordering::Relaxed) < 64 {
+                for (set, binding) in &unresolved {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        set = *set,
+                        binding = *binding,
+                        written = "skipped",
+                        declared_slots = declared.len(),
+                        written_slots = written.len(),
+                        "descriptor-unresolved: a declared slot this build did not write, so a fetch through it reads whatever the driver left there"
+                    );
+                }
+                tracing::warn!(
+                    state = format_args!("0x{key:x}"),
+                    declared_slots = declared.len(),
+                    written_slots = written.len(),
+                    unresolved = unresolved.len(),
+                    "descriptor-unresolved: this state's counts, written and not"
+                );
+            }
+        }
+
         {
             // Declared beside bound, one row per slot: a declared binding with nothing bound is a defect
             // this host can see, a bound slot with no declaration is a slot-number mismatch, and the row
             // whose bound type disagrees with its declaration is the one to look at first.
             static TABLE: AtomicU64 = AtomicU64::new(0);
-            if TABLE.fetch_add(1, Ordering::Relaxed) < 3 {
+            if TABLE.fetch_add(1, Ordering::Relaxed) < 64 {
                 let bound_list: Vec<(u32, u32, String, Option<u64>)> = kinds
                     .iter()
-                    .map(|(set, binding, kind)| {
+                    .map(|(set, binding, kind, _element)| {
                         let what = match *kind {
                             vk::DescriptorType::SAMPLED_IMAGE => "image",
                             vk::DescriptorType::UNIFORM_TEXEL_BUFFER
@@ -14811,6 +22050,196 @@ impl Executor {
                             "slot-row: one declared binding beside what this host bound at it"
                         );
                     }
+                    // `slot-lookup`: the title's root descriptor table for this state, walked
+                    // entry by entry and joined against the resources this window reported. A slot
+                    // row says the binding has no resource; this says which of the reasons it is,
+                    // from the entry's own bytes, and it never compares a handle across windows.
+                    // `mapping=entry-index` because this host records the table pointer and the
+                    // declarations, not the binding-to-entry permutation inside the table.
+                    if table.is_none() {
+                        // The absence is printed, not skipped: a state whose table pointer this
+                        // host never recorded is a root table absent, and a block that only runs
+                        // when the pointer exists would report it as nothing to say.
+                        let declared_slots: usize =
+                            layouts.sets.iter().map(|set| set.bindings.len()).sum();
+                        tracing::warn!(
+                            state = format_args!("0x{key:x}"),
+                            declared_slots,
+                            root_srv = format_args!("0x{:x}", root_srv.unwrap_or(0)),
+                            root_srv_recorded = if root_srv.is_some() { "yes" } else { "no" },
+                            why = "root_table_absent",
+                            "slot-lookup: this state named no descriptor table this host recorded, so no entry can be joined"
+                        );
+                        tracing::warn!(
+                            state = format_args!("0x{key:x}"),
+                            declared_slots,
+                            walked = 0,
+                            resolved = 0,
+                            none = declared_slots,
+                            reasons = "root_table_absent",
+                            "slot-summary: how the presenting state's own table entries resolved"
+                        );
+                    }
+                    if let Some(at) = table {
+                        let declared_slots: usize = layouts.sets.iter().map(|set| set.bindings.len()).sum();
+                        let mut resolved = 0u32;
+                        let mut none = 0u32;
+                        let mut reasons: Vec<(&'static str, u32)> = Vec::new();
+                        let walked = declared_slots.clamp(1, 16) as u64;
+                        let vertex_bindings = self
+                            .pipelines
+                            .get(&key)
+                            .map(|built| built.vertex_bindings.clone())
+                            .unwrap_or_default();
+                        let declarations: Vec<super::reflect::Kind> = layouts
+                            .sets
+                            .iter()
+                            .flat_map(|set| set.bindings.iter().map(|binding| binding.kind))
+                            .collect();
+                        for ordinal in 0..walked {
+                            let pointer = record_at(read, at.wrapping_add(ordinal * heap_stride_at(at)));
+                            let mut raw = [0u8; 32];
+                            let readable = pointer != 0 && read(pointer, &mut raw);
+                            let words: Vec<u32> = raw
+                                .chunks_exact(4)
+                                .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+                                .collect();
+                            let kind = words[0];
+                            let address = u64::from(words[2]) | (u64::from(words[3]) << 32);
+                            let count = words[4];
+                            let owner = if address == 0 { None } else { by_address(resources, address) };
+                            let why = if !readable {
+                                "entry_unreadable"
+                            } else if words.iter().all(|word| *word == 0) {
+                                "entry_zero"
+                            } else if address == 0 {
+                                "address_zero"
+                            } else if owner.is_none() {
+                                "address_unowned"
+                            } else {
+                                "resolved"
+                            };
+                            // A declared buffer whose address falls inside a texture is the title
+                            // binding a texture into a slot our reflection labelled a buffer. The
+                            // title's intent is the binding and ours is only the label, so the entry
+                            // still resolves and the disagreement is counted under its own word.
+                            let declared_kind = declarations.get(ordinal as usize).copied();
+                            let declared_buffer = declared_kind
+                                .map(|kind| {
+                                    matches!(
+                                        kind,
+                                        super::reflect::Kind::StorageBuffer
+                                            | super::reflect::Kind::SampledTexelBuffer
+                                            | super::reflect::Kind::StorageTexelBuffer
+                                    )
+                                })
+                                .unwrap_or(false);
+                            let kind_mismatch = owner
+                                .map(|entry| declared_buffer == !entry.is_buffer())
+                                .unwrap_or(false);
+                            let why = if kind_mismatch { "kind_mismatch" } else { why };
+                            if why == "resolved" {
+                                resolved += 1;
+                            } else if why == "kind_mismatch" {
+                                resolved += 1;
+                            } else {
+                                none += 1;
+                            }
+                            match reasons.iter_mut().find(|(name, _)| *name == why) {
+                                Some((_, count)) => *count += 1,
+                                None => reasons.push((why, 1)),
+                            }
+                            if why == "address_zero" || why == "address_unowned" {
+                                // An address we mapped pages for is an address we can read, so this
+                                // asks the memory itself rather than the resource table: readable
+                                // bytes at the title's own address are what a bind would point at.
+                                let mut probe = [0u8; 4096];
+                                let readable = address != 0 && read(address, &mut probe);
+                                let dwords: Vec<u32> = probe
+                                    .chunks_exact(4)
+                                    .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+                                    .collect();
+                                let nonzero = dwords.iter().filter(|word| **word != 0).count();
+                                let vertex_reads = declarations.is_empty()
+                                    || vertex_bindings.iter().enumerate().any(|(at, _)| at == ordinal as usize);
+                                tracing::warn!(
+                                    state = format_args!("0x{key:x}"),
+                                    binding = "unknown",
+                                    ordinal,
+                                    address = format_args!("0x{address:x}"),
+                                    unowned = if owner.is_some() { "no" } else { "yes" },
+                                    pages = "unknown",
+                                    readable = if readable { "yes" } else { "no" },
+                                    nonzero_dwords = nonzero,
+                                    probed_dwords = dwords.len(),
+                                    first = format_args!("0x{:08x}", dwords.first().copied().unwrap_or(0)),
+                                    block = %owner
+                                        .map(|entry| format!("0x{:x}", entry.address))
+                                        .unwrap_or_else(|| "none".to_owned()),
+                                    vertex_stage_reads = if vertex_reads { "yes" } else { "no" },
+                                    vertex_bindings = %if vertex_bindings.is_empty() {
+                                        "none".to_owned()
+                                    } else {
+                                        vertex_bindings
+                                            .iter()
+                                            .map(|(set, binding)| format!("{set}:{binding}"))
+                                            .collect::<Vec<_>>()
+                                            .join(",")
+                                    },
+                                    "slot-memory: what is at the address an entry names, read from the guest memory itself"
+                                );
+                            }
+                            tracing::warn!(
+                                state = format_args!("0x{key:x}"),
+                                binding = "unknown",
+                                mapping = "entry-index",
+                                ordinal,
+                                declared_slots,
+                                table = format_args!("0x{at:x}"),
+                                entry = format_args!("0x{pointer:x}"),
+                                readable,
+                                raw0 = format_args!("0x{:08x}", words[0]),
+                                raw1 = format_args!("0x{:08x}", words[1]),
+                                raw2 = format_args!("0x{:08x}", words[2]),
+                                raw3 = format_args!("0x{:08x}", words[3]),
+                                raw4 = format_args!("0x{:08x}", words[4]),
+                                kind,
+                                count,
+                                address = format_args!("0x{address:x}"),
+                                contains = if owner.is_some() { "yes" } else { "no" },
+                                owner = %owner
+                                    .map(|entry| format!("0x{:x}", entry.address))
+                                    .unwrap_or_else(|| "none".to_owned()),
+                                owner_kind = %owner
+                                    .map(|entry| if entry.is_buffer() { "buffer" } else { "texture" })
+                                    .unwrap_or("none"),
+                                bytes = owner.map(|entry| entry.bytes).unwrap_or(0),
+                                declared_kind = ?declared_kind,
+                                kind_mismatch = if kind_mismatch { "yes" } else { "no" },
+                                resolved = why,
+                                why,
+                                "slot-lookup: one entry of the title's own table, joined against this window's resources"
+                            );
+                        }
+                        let mut text: Vec<String> = reasons
+                            .iter()
+                            .map(|(name, count)| format!("{name}:{count}"))
+                            .collect();
+                        text.sort();
+                        tracing::warn!(
+                            state = format_args!("0x{key:x}"),
+                            declared_slots,
+                            walked,
+                            resolved,
+                            none,
+                            reasons = %if text.is_empty() {
+                                "none".to_owned()
+                            } else {
+                                text.join(",")
+                            },
+                            "slot-summary: how the presenting state's own table entries resolved"
+                        );
+                    }
                     for (bound_set, bound_slot, what, resource) in bound_list.iter() {
                         let declared = set
                             .bindings
@@ -14833,9 +22262,186 @@ impl Executor {
                 }
             }
         }
+        // `VICTORY_CREATE_CENSUS=1`: remember the address this state's root SRV carries, so the frame that
+        // names it as a target's last writer can ask what that address is. The presented image's last
+        // writer changes per frame — four distinct values in one RS1 window, eleven in H2 — so a census
+        // answered for one state would describe a state that may not be writing the frame being judged.
+        // The shape ingredients are recorded whether or not the census is on: every `frame-contents` line
+        // carries `writer_shape=`, and a shape that is `unknown` because a switch was off is the same lie as
+        // a table that reads empty because it was copied too early.
+        note_writer_shape(
+            key,
+            vertex_from_bake,
+            pixel_from_bake,
+            input
+                .as_ref()
+                .and_then(|input| input.bindings.first().map(|binding| binding.stride))
+                .unwrap_or(0),
+            input.as_ref().map(|input| input.attributes.len()).unwrap_or(0),
+            pixel_words.len(),
+        );
+        if create_census() {
+            note_census_state(key, root_srv, table);
+        }
+        // `VICTORY_CREATE_CENSUS=1`: the runtime index this state's samples read, as far as one module can
+        // be read without executing it. The module declares `OpTypeRuntimeArray` — no count — so any
+        // "inside" here compares against **our** `descriptorCount` and the range says so. An index this
+        // host cannot read prints `unknown`: an unread index is not index 0, and a zero would read as
+        // inside and send the next arm at the wrong defect.
+        if create_census() {
+            static ARRAY: AtomicU64 = AtomicU64::new(0);
+            if ARRAY.fetch_add(1, Ordering::Relaxed) < 8 {
+                let samples = super::interface::sample_indices(&pixel_words);
+                for sample in samples.iter().take(4) {
+                    let inside = match sample.constant {
+                        Some(index) if index < reflect_reserve() => "yes",
+                        Some(_) => "no",
+                        None => "unknown",
+                    };
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        image_var = sample.image,
+                        image_binding = ?sample.image_binding,
+                        index_formed = %sample.formed,
+                        index = ?sample.constant,
+                        index_source = %sample.source,
+                        index_inside = inside,
+                        range = %format!(
+                            "0..{} (exclusive; host-declared; module declares runtime)",
+                            reflect_reserve().max(1)
+                        ),
+                        sampler_var = sample.sampler,
+                        sampler_binding = ?sample.sampler_binding,
+                        sampler_index = %sample.formed,
+                        sampler_inside = inside,
+                        samples = samples.len(),
+                        "array-index: the runtime index this sample reads, as one module can be read without executing it"
+                    );
+                }
+            }
+        }
         let no_storage = !reads_console_memory(&pixel_words);
         self.state_no_storage.insert(key, no_storage);
         let no_sets = sets.is_empty();
+        // The correspondence the position chain turns on: every descriptor the vertex module says it will index,
+        // beside whether the layout we built contains it and whether anything was written there. `declared_in_layout`
+        // is the mismatch question, and it is answered from the module's own `DescriptorSet`/`Binding` decorations
+        // rather than from anything this host assumes.
+        {
+            static FETCH: AtomicU64 = AtomicU64::new(0);
+            if FETCH.fetch_add(1, Ordering::Relaxed) < 32 {
+                let declared: Vec<(u32, u32, u32)> = super::interface::descriptors(&vertex_words);
+                if declared.is_empty() {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        verdict = "refused",
+                        reason = "the vertex module declares no descriptor variable at all",
+                        "fetch-binding: this state's vertex stage indexes nothing by set and binding"
+                    );
+                }
+                for (set_index, binding_index, storage) in declared {
+                    let in_layout = layouts
+                        .set(set_index as usize)
+                        .iter()
+                        .any(|binding| binding.binding == binding_index);
+                    let stored = storage_slots
+                        .iter()
+                        .any(|(set, binding)| *set == set_index as usize && *binding == binding_index);
+                    let sampled_at = sampled
+                        .iter()
+                        .find(|(set, binding, _, _)| *set == set_index && *binding == binding_index)
+                        .map(|(_, _, resource, kind)| (*resource, *kind));
+                    let written = stored || sampled_at.is_some();
+                    let storage_name = match storage {
+                        2 => "Uniform",
+                        12 => "StorageBuffer",
+                        9 => "PushConstant",
+                        _ => "unknown",
+                    };
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        set = set_index,
+                        binding = binding_index,
+                        storage = storage_name,
+                        class_word = storage,
+                        declared_in_layout = if in_layout { "yes" } else { "no" },
+                        "fetch-binding: a descriptor the vertex module declares, and whether our layout has it"
+                    );
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        set = set_index,
+                        binding = binding_index,
+                        written = if written { "yes" } else { "no" },
+                        value = sampled_at
+                            .map(|(resource, _)| format!("0x{resource:x}"))
+                            .unwrap_or_else(|| "none".to_owned()),
+                        address = "unknown",
+                        owner = sampled_at
+                            .map(|(resource, _)| format!("0x{resource:x}"))
+                            .unwrap_or_else(|| "none".to_owned()),
+                        reason = if !in_layout {
+                            "our layout does not declare this set and binding"
+                        } else if written {
+                            "declared and written"
+                        } else {
+                            "declared by the layout and left unwritten by this build"
+                        },
+                        "fetch-descriptor: what this host put at the descriptor the vertex module indexes"
+                    );
+                    if let Some((resource, _)) = sampled_at {
+                        let mut bytes = [0u8; 16];
+                        let read_ok = resource != 0 && read(resource, &mut bytes);
+                        let floats = (0..4)
+                            .map(|index| {
+                                f32::from_bits(u32::from_le_bytes([
+                                    bytes[index * 4],
+                                    bytes[index * 4 + 1],
+                                    bytes[index * 4 + 2],
+                                    bytes[index * 4 + 3],
+                                ]))
+                            })
+                            .collect::<Vec<_>>();
+                        tracing::warn!(
+                            state = format_args!("0x{key:x}"),
+                            set = set_index,
+                            binding = binding_index,
+                            index = 0,
+                            fetch_bytes = if read_ok {
+                                bytes.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(" ")
+                            } else {
+                                "unreadable".to_owned()
+                            },
+                            as_f32 = %format!("({},{},{},{})", floats[0], floats[1], floats[2], floats[3]),
+                            verdict = if !read_ok {
+                                "refused"
+                            } else if bytes.iter().all(|byte| *byte == 0) {
+                                "zeros"
+                            } else {
+                                "data"
+                            },
+                            reason = if read_ok { "read at the descriptor's own address, index 0, not VertexIndex" } else { "the address this descriptor names is not readable from this host" },
+                            "fetch-sample: the bytes the vertex stage would fetch at index 0 through this descriptor"
+                        );
+                    } else {
+                        tracing::warn!(
+                            state = format_args!("0x{key:x}"),
+                            set = set_index,
+                            binding = binding_index,
+                            index = 0,
+                            verdict = "refused",
+                            reason = if !in_layout {
+                                "our layout does not declare this set and binding, so nothing was written to read"
+                            } else if stored {
+                                "the storage fill reached this binding and does not record its address here, so this line has no bytes to show"
+                            } else {
+                                "declared by the layout and not reached by the fill, so there is no address to read"
+                            },
+                            "fetch-sample: the bytes the vertex stage would fetch at index 0 through this descriptor"
+                        );
+                    }
+                }
+            }
+        }
         let built = Built {
             input_map,
             pipeline,
@@ -14849,6 +22455,12 @@ impl Executor {
             buffers,
             texel_views,
             texel_sampled,
+            texel_refused,
+            filled: kinds
+                .iter()
+                .map(|(_, binding, kind, element)| (*binding, *kind, *element))
+                .collect(),
+            foreign,
             images,
             samplers,
             formats,
@@ -14926,7 +22538,433 @@ impl Executor {
                     .collect::<Vec<_>>()
                     .join(",")
             ),
+            declared_inputs: super::interface::inputs_typed(&vertex_words)
+                .iter()
+                .map(|(location, name)| format!("loc{location}:{name}"))
+                .collect::<Vec<_>>()
+                .join(","),
             module_source: format!("{vertex_road}/{pixel_road}"),
+            module_hash: format!("fnv:0x{:016x} words:{}", block_hash(&pixel_words), pixel_words.len()),
+            vertex_builtins: super::interface::builtins(&vertex_words),
+            vertex_hash: format!("fnv:0x{:016x} words:{}", block_hash(&vertex_words), vertex_words.len()),
+            position: {
+                let report = super::interface::position_report(&vertex_words);
+                let report_block_bytes = layouts.push_constants;
+                // The four lines that decide whether the position is in the title's buffer at all: what the state
+                // declares, the whole stride's bytes at the bind, the values at the offset we would read, and a
+                // verdict. `offset_source=title` only when the declaration was parsed; our own inference prints as
+                // `none`, because presenting it as the title's statement is how a night gets spent reading a lie.
+                // Which dwords the module's own access chains index, the page's words at those offsets, and the page
+                // around them. The block was made alive in PB12 and the frame stayed black, so the question is no
+                // longer where the block comes from but whether the dwords the shader reads are the ones that arrived.
+                {
+                    static PC: AtomicU64 = AtomicU64::new(0);
+                    if PC.fetch_add(1, Ordering::Relaxed) < 32 {
+                        let made_push_bytes = report_block_bytes;
+                        let (offsets, runtime, chains) = super::interface::pc_indices(&vertex_words);
+                        let page = window_data_page();
+                        tracing::warn!(
+                            state = format_args!("0x{key:x}"),
+                            chains,
+                            expected = report.access_chains,
+                            found = if chains == report.access_chains { "yes" } else { "no" },
+                            // `runtime=0` read as "the value is zero" when it meant "no value was looked for":
+                            // the scan counts the runtime values it resolved, and a count of none is not a zero.
+                            runtime = %if runtime == 0 { "unqueried".to_owned() } else { runtime.to_string() },
+                            offsets = offsets.len(),
+                            page = format_args!("0x{page:x}"),
+                            "pc-indices: the chains this scan resolved to the push-constant block, against the number the vertex-table line counts"
+                        );
+                        for offset in offsets.iter() {
+                            let mut word = [0u8; 4];
+                            let got = page != 0 && read(page + u64::from(*offset) * 4, &mut word);
+                            let value = u32::from_le_bytes(word);
+                            // Two readings, because `element_bytes=16` is our own reading of the chain's stride and a
+                            // table of 16-byte elements is the same number as a table of dwords four apart.
+                            let mut element = [0u8; 4];
+                            let element_at = page != 0 && read(page + u64::from(*offset) * 16, &mut element);
+                            tracing::warn!(
+                                state = format_args!("0x{key:x}"),
+                                dword = *offset,
+                                offset_as_dwords = *offset,
+                                offset_as_elements = format_args!("dword {}", offset * 4),
+                                value = if got { format!("0x{value:08x}") } else { "unreadable".to_owned() },
+                                nonzero = if got && value != 0 { "yes" } else { "no" },
+                                value_as_element = if element_at {
+                                    format!("0x{:08x}", u32::from_le_bytes(element))
+                                } else {
+                                    "unreadable".to_owned()
+                                },
+                                page = format_args!("0x{page:x}"),
+                                "pc-read: the page's word at an offset the vertex module's chains index"
+                            );
+                        }
+                        if runtime != 0 {
+                            tracing::warn!(
+                                state = format_args!("0x{key:x}"),
+                                index_operand = "runtime",
+                                chains = runtime,
+                                "pc-index: chains whose index this host cannot name, counted rather than guessed"
+                            );
+                        }
+                        for starting_at in [0u64, 32, 64] {
+                            let mut words16 = [0u8; 64];
+                            let ok = page != 0 && read(page + starting_at * 4, &mut words16);
+                            tracing::warn!(
+                                state = format_args!("0x{key:x}"),
+                                page = format_args!("0x{page:x}"),
+                                starting_at,
+                                dwords = if ok {
+                                    words16
+                                        .chunks_exact(4)
+                                        .map(|word| format!("0x{:08x}", u32::from_le_bytes([word[0], word[1], word[2], word[3]])))
+                                        .collect::<Vec<_>>()
+                                        .join(",")
+                                } else {
+                                    "unreadable".to_owned()
+                                },
+                                "pc-page-dump: the page's own words around the offsets the module indexes"
+                            );
+                        }
+                        // The page's first two words read as a pointer and a length: an address and 112 bytes. If that
+                        // is what they are, the table the chains index is behind the pointer and not at the page's
+                        // front. This is the measurement that separates the two, and it says which it found.
+                        {
+                            let mut head = [0u8; 8];
+                            let pair_ok = page != 0 && read(page, &mut head);
+                            let address = u64::from_le_bytes([
+                                head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7],
+                            ]);
+                            let length = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as u64;
+                            let mut pointee = [0u8; 32];
+                            let got = pair_ok && address > 0x10000 && read(address, &mut pointee);
+                            let words: Vec<u32> = pointee
+                                .chunks_exact(4)
+                                .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+                                .collect();
+                            let floats = words
+                                .iter()
+                                .map(|word| format!("{:.4}", f32::from_bits(*word)))
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            let float_shaped = words
+                                .iter()
+                                .filter(|word| {
+                                    let value = f32::from_bits(**word);
+                                    value.is_finite() && value.abs() > 1e-6 && value.abs() < 1e7
+                                })
+                                .count();
+                            let nonzero = words.iter().filter(|word| **word != 0).count();
+                            tracing::warn!(
+                                state = format_args!("0x{key:x}"),
+                                address = format_args!("0x{address:x}"),
+                                bytes = length,
+                                readable = if got { "yes" } else { "no" },
+                                dwords = %words
+                                    .iter()
+                                    .map(|word| format!("0x{word:08x}"))
+                                    .collect::<Vec<_>>()
+                                    .join(","),
+                                floats = %floats,
+                                nonzero,
+                                float_shaped,
+                                looks_like_table = if float_shaped >= 4 || nonzero >= 6 { "yes" } else { "no" },
+                                why = if !pair_ok {
+                                    "the page's first words are unreadable"
+                                } else if address <= 0x10000 {
+                                    "the page's first word is not an address"
+                                } else if !got {
+                                    "the address the page names is not readable"
+                                } else if float_shaped >= 4 {
+                                    "a run of plausible floats"
+                                } else if nonzero >= 6 {
+                                    "a run of nonzero words"
+                                } else {
+                                    "mostly zeros, which is not a table"
+                                },
+                                block_bytes = made_push_bytes,
+                                "pc-pointee: the address and length the page's first two words name, and what is there"
+                            );
+                        }
+                        // The page in rows, because a header of any width shows up as a row of zeros or a row of
+                        // pointers and the row that holds the constants shows up as neither.
+                        for row in 0..10u64 {
+                            let mut sixteen = [0u8; 64];
+                            let ok = page != 0 && read(page + row * 64, &mut sixteen);
+                            let words: Vec<u32> = sixteen
+                                .chunks_exact(4)
+                                .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+                                .collect();
+                            let nonzero = words.iter().filter(|word| **word != 0).count();
+                            let float_shaped = words
+                                .iter()
+                                .filter(|word| {
+                                    let value = f32::from_bits(**word);
+                                    value.is_finite() && value.abs() > 1e-6 && value.abs() < 1e7
+                                })
+                                .count();
+                            tracing::warn!(
+                                state = format_args!("0x{key:x}"),
+                                page = format_args!("0x{page:x}"),
+                                row,
+                                from_dword = row * 16,
+                                readable = if ok { "yes" } else { "no" },
+                                nonzero,
+                                float_shaped,
+                                words = %words
+                                    .iter()
+                                    .map(|word| format!("0x{word:08x}"))
+                                    .collect::<Vec<_>>()
+                                    .join(","),
+                                "pc-row: sixteen dwords of the page, and how many of them carry a value"
+                            );
+                        }
+                        tracing::warn!(
+                            state = format_args!("0x{key:x}"),
+                            from = "module",
+                            verdict = "refused",
+                            reason = "this host does not evaluate the module's arithmetic, so it cannot state a position it did not compute",
+                            "pc-positions: the three computed vertex positions"
+                        );
+                    }
+                }
+                static DECL: AtomicU64 = AtomicU64::new(0);
+                if DECL.fetch_add(1, Ordering::Relaxed) < 32 {
+                    let stride = vertex_views.first().map(|(_, _, _, stride)| *stride).unwrap_or(0);
+                    let address = vertex_views.first().map(|(_, address, _, _)| *address).unwrap_or(0);
+                    let declared = !elements.is_empty();
+                    // The report's location is a word from the module as text: a module with no Location on its
+                    // position variable is a different fact from location 0, and both have to print as themselves.
+                    let location_index = report.location.trim().parse::<usize>().ok();
+                    let position_at = if declared
+                        && report.storage.eq_ignore_ascii_case("input")
+                        && location_index.is_some_and(|location| location < elements.len())
+                    {
+                        Some(elements[location_index.unwrap()])
+                    } else {
+                        None
+                    };
+                    for (index, (format, slot, offset, class)) in elements.iter().enumerate() {
+                        let feeds =
+                            report.storage.eq_ignore_ascii_case("input") && location_index == Some(index);
+                        tracing::warn!(
+                            state = format_args!("0x{key:x}"),
+                            location = index,
+                            semantic_kind = "Input",
+                            format,
+                            slot,
+                            offset_bytes = offset,
+                            class,
+                            offset_source = if declared { "title" } else { "none" },
+                            stride,
+                            feeds_position = if feeds { "yes" } else { "no" },
+                            "input-decl: an input the state declares, and whether the position chain reads it"
+                        );
+                    }
+                    let mut whole = vec![0u8; (stride as usize).min(96)];
+                    let read_whole = address != 0 && stride > 0 && read(address, &mut whole);
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        address = format_args!("0x{address:x}"),
+                        stride,
+                        elements = elements.len(),
+                        bytes = if read_whole {
+                            whole.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(" ")
+                        } else {
+                            "unreadable".to_owned()
+                        },
+                        "vertex-element: the whole stride at the bind, so a field nobody printed cannot decide the night"
+                    );
+                    if let Some((_, _, offset, _)) = position_at {
+                        let mut raw = [0u8; 16];
+                        let at = address.wrapping_add(u64::from(offset));
+                        let got = read(at, &mut raw);
+                        let word = |index: usize| {
+                            u32::from_le_bytes([raw[index], raw[index + 1], raw[index + 2], raw[index + 3]])
+                        };
+                        let floats = (0..4).map(|index| f32::from_bits(word(index))).collect::<Vec<_>>();
+                        let seconds = (0..4).map(|index| format!("0x{:08x}", word(index))).collect::<Vec<_>>();
+                        let mut points = Vec::new();
+                        let mut all_zero = true;
+                        let mut finite = true;
+                        for vertex in 0..3u64 {
+                            let mut each = [0u8; 16];
+                            if !read(at.wrapping_add(vertex * u64::from(stride)), &mut each) {
+                                all_zero = false;
+                                finite = false;
+                                continue;
+                            }
+                            let value = |index: usize| {
+                                f32::from_le_bytes([each[index], each[index + 1], each[index + 2], each[index + 3]])
+                            };
+                            let point = (value(0), value(4), value(8), value(12));
+                            all_zero = all_zero && point.0 == 0.0 && point.1 == 0.0 && point.2 == 0.0;
+                            finite = finite && point.3.is_finite();
+                            points.push(point);
+                        }
+                        let in_clip = !points.is_empty()
+                            && points.iter().all(|point| {
+                                point.3 > 0.0 && point.0.abs() <= point.3 && point.1.abs() <= point.3
+                            });
+                        let verdict = if !declared {
+                            "undeclared"
+                        } else if position_at.is_none() {
+                            "position-not-from-buffer"
+                        } else if all_zero {
+                            "degenerate-by-title"
+                        } else if in_clip {
+                            "title-buffer"
+                        } else {
+                            "outside-clip"
+                        };
+                        tracing::warn!(
+                            state = format_args!("0x{key:x}"),
+                            offset = offset,
+                            readable = if got { "yes" } else { "no" },
+                            f32 = %format!("({},{},{},{})", floats[0], floats[1], floats[2], floats[3]),
+                            u32 = %format!("{}, {}, {}", seconds[0], seconds[1], seconds[2]),
+                            vertices = %points
+                                .iter()
+                                .map(|point| format!("({:.4},{:.4},{:.4},{:.4})", point.0, point.1, point.2, point.3))
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                            "vertex-values: the values at the offset the position chain would read"
+                        );
+                        tracing::warn!(
+                            state = format_args!("0x{key:x}"),
+                            chain = "output-position",
+                            storage = %report.storage,
+                            input_location = report.location,
+                            offset = offset,
+                            from = if report.storage.eq_ignore_ascii_case("input") {
+                                "Input"
+                            } else if report.reads_vertex_index {
+                                "VertexIndex"
+                            } else {
+                                "PushConstant"
+                            },
+                            analytic = if report.analytic { "yes" } else { "no" },
+                            reads_vertex_index = if report.reads_vertex_index { "yes" } else { "no" },
+                            finite = if finite { "yes" } else { "no" },
+                            verdict,
+                            "position-source: where the vertex stage's position comes from, and whether this buffer can supply it"
+                        );
+                    } else {
+                        tracing::warn!(
+                            state = format_args!("0x{key:x}"),
+                            chain = "output-position",
+                            storage = %report.storage,
+                            input_location = report.location,
+                            declared = elements.len(),
+                            from = if report.reads_vertex_index { "VertexIndex" } else { "PushConstant" },
+                            verdict = if declared { "position-not-from-buffer" } else { "undeclared" },
+                            "position-source: where the vertex stage's position comes from, and whether this buffer can supply it"
+                        );
+                    }
+                }
+                tracing::warn!(
+                    state = format_args!("0x{key:x}"),
+                    module = format_args!("fnv:0x{:016x}", block_hash(&vertex_words)),
+                    access_chains = report.access_chains,
+                    index_range = format_args!("{}..{}", report.index_range.0, report.index_range.1),
+                    element_bytes = 16,
+                    expect = "4xfloat4",
+                    "vertex-table: the table this vertex stage reads out of the push-constant range"
+                );
+                (
+                    report.storage.to_owned(),
+                    report.location,
+                    report.loads,
+                    report.stores,
+                    report.analytic,
+                    report.reads_vertex_index,
+                )
+            },
+            vertex_bytes: vertex_words.len() * 4,
+            vertex_container: {
+                let mut head = [0u8; 4];
+                if read(vertex_at, &mut head) && &head == b"DXBC" {
+                    "DXBC".to_owned()
+                } else {
+                    "unknown".to_owned()
+                }
+            },
+            vertex_path: {
+                // The module on disk, not just its hash: two arms from here we will need to read that
+                // blob by hand, and a hash is not a file. Written once per hash, into the app's own
+                // files directory, and the outcome printed either way.
+                let name = format!(
+                    "modules/vertex-{}.vert.spv",
+                    format!("fnv:0x{:016x}", block_hash(&vertex_words)).replace(':', "-")
+                );
+                let root = std::env::var("VICTORY_BLOB_DIR")
+                    .unwrap_or_else(|_| "/data/user/0/com.victory.android/files".to_owned());
+                let path = format!("{root}/{name}");
+                static WRITTEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+                let mut seen = WRITTEN.lock().unwrap_or_else(|error| error.into_inner());
+                if !seen.contains(&path) {
+                    seen.push(path.clone());
+                    let bytes: Vec<u8> = vertex_words
+                        .iter()
+                        .flat_map(|word| word.to_le_bytes())
+                        .collect();
+                    let outcome = std::fs::create_dir_all(format!("{root}/modules"))
+                        .and_then(|_| std::fs::write(&path, &bytes));
+                    tracing::warn!(
+                        path = %path,
+                        bytes = bytes.len(),
+                        wrote = if outcome.is_ok() { "yes" } else { "no" },
+                        why = %outcome
+                            .err()
+                            .map(|error| error.to_string())
+                            .unwrap_or_else(|| "written".to_owned()),
+                        "vertex-blob: the vertex module's bytes on disk"
+                    );
+                }
+                path
+            },
+            vertex_bindings: super::reflect::module(&vertex_words)
+                .map(|module| {
+                    module
+                        .bindings
+                        .iter()
+                        .map(|binding| (binding.set, binding.binding))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
+            frag_path: {
+                // The fragment module on disk, the same way the vertex one is written: the offline read needs a file
+                // with a hash in its name, and the hash is what a later window can be joined on.
+                let name = format!("modules/fragment-fnv-0x{:016x}.frag.spv", block_hash(&pixel_words));
+                let root = std::env::var("VICTORY_BLOB_DIR")
+                    .unwrap_or_else(|_| "/data/user/0/com.victory.android/files".to_owned());
+                let path = format!("{root}/{name}");
+                let bytes: Vec<u8> = pixel_words.iter().flat_map(|word| word.to_le_bytes()).collect();
+                let outcome = std::fs::create_dir_all(format!("{root}/modules"))
+                    .and_then(|_| std::fs::write(&path, &bytes));
+                tracing::warn!(
+                    state = format_args!("0x{key:x}"),
+                    module = format_args!("fnv:0x{:016x}", block_hash(&pixel_words)),
+                    words = pixel_words.len(),
+                    sha = format_args!("fnv:0x{:016x}", block_hash(&pixel_words)),
+                    path = %path,
+                    bytes = bytes.len(),
+                    wrote = if outcome.is_ok() { "yes" } else { "no" },
+                    "frag-export: the fragment module this state runs, as a file the offline read can open"
+                );
+                path
+            },
+            declared_images: super::reflect::module(&pixel_words)
+                .map(|module| {
+                    module
+                        .bindings
+                        .iter()
+                        .filter(|binding| matches!(binding.kind, super::reflect::Kind::SampledImage))
+                        .count() as u32
+                })
+                .unwrap_or(0),
+            table,
+            root_srv,
             depth_clip: pipeline_state.raster.depth_clip,
             input: input.is_some(),
             inputs: attributes
@@ -15404,6 +23442,21 @@ impl Executor {
         }
         let bytes = width as usize * height as usize * 4;
         let pixels = unsafe { std::slice::from_raw_parts(entry.address as *const u8, bytes) };
+        // Format 87 is B8G8R8A8_UNORM: the same four bytes per texel in the other order. Uploaded as
+        // RGBA8 it swaps red and blue, which is a picture that looks wrong rather than black -- the
+        // kind of defect that reads as a shader fault for a day. The swap is done on a copy, so the
+        // title's own memory is never written.
+        let swapped;
+        let pixels = if entry.format() == 87 {
+            let mut copy = pixels.to_vec();
+            for texel in copy.chunks_exact_mut(4) {
+                texel.swap(0, 2);
+            }
+            swapped = copy;
+            swapped.as_slice()
+        } else {
+            pixels
+        };
         let copy = unsafe { super::image::Copy::new(device, self.family)? };
         let image =
             unsafe { Image::upload(device, memory, &copy, self.queue, pixels, width, height)? };
@@ -15905,6 +23958,45 @@ struct Probe {
     framebuffer: Option<((u64, vk::Format), vk::Framebuffer)>,
 }
 
+/// The host's own pass and pipeline for the magenta control triangle: the two stages come from
+/// `compute::control_triangle`, the pass clears what it draws into, and nothing of the title's is
+/// involved -- no container, no push block, no descriptor set, no vertex buffer.
+struct Control {
+    pass: vk::RenderPass,
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    format: vk::Format,
+    framebuffer: Option<((u64, vk::Format), vk::Framebuffer)>,
+    vertex_words: usize,
+    fragment_words: usize,
+    vertex_entry: String,
+    fragment_entry: String,
+}
+
+/// What the control's own draw left behind, in the terms the arm is read in: which target it went
+/// into and why that one, the viewport it ran under, the clear it made, and the same image judged
+/// both immediately before and immediately after the pass. Nothing here is inferred from the
+/// pipeline: both images are copied back from the GPU.
+pub struct ControlPaint {
+    pub target: u64,
+    /// `presented`, `current` or `auto`: which of the three the target was picked by.
+    pub source: &'static str,
+    pub extent: (u32, u32),
+    /// The viewport the draw ran under: x, y, width, height.
+    pub viewport: [f32; 4],
+    pub clear: [f32; 4],
+    pub half: bool,
+    pub vertex_words: usize,
+    pub fragment_words: usize,
+    pub vertex_entry: String,
+    pub fragment_entry: String,
+    /// The target's contents just before the control's pass, so "it is magenta now" is a
+    /// statement about this draw and not about what was already there.
+    pub before: Option<Summary>,
+    /// And immediately after it.
+    pub after: Option<Summary>,
+}
+
 fn target_image(targets: &HashMap<u64, Target>, resource: u64) -> vk::Image {
     targets
         .get(&resource)
@@ -15975,6 +24067,11 @@ pub struct Summary {
     /// The four most frequent colours, RGBA and count, largest first. One uniform colour is either a clear or a shader
     /// writing a constant, and only a histogram tells those apart.
     pub top: Vec<([u8; 4], u64)>,
+    /// How many distinct colours share the largest count, and how many distinct colours the frame holds. `top` alone
+    /// cannot say this: a frame split exactly in half by two colours reports one of them as "the" colour, and a
+    /// truncated list of four cannot count a tie it cannot see.
+    pub ties: u64,
+    pub distinct: u64,
     /// The bottom-right eighth of the frame on its own: the corner the menu's two labels sit in. A dark, opaque
     /// menu and a transparent clear are the same brightness, so the discriminators are this corner's non-black
     /// count, the distinct colours in it, and how many of its pixels carry a non-zero alpha.
@@ -16301,6 +24398,23 @@ static WRITER_PAGES: [WriterPageSlot; WRITER_PAGE_SLOTS] =
 static WRITER_PAGES_SAMPLED: AtomicU64 = AtomicU64::new(0);
 static WRITER_PAGES_OVERFLOW: AtomicU64 = AtomicU64::new(0);
 
+/// The destination page the title's own writers aimed at most often, for `VICTORY_WINDOW_FROM_WRITERS`. Zero when no
+/// write has been sampled yet, which the caller reads as "nothing to try" rather than as a page.
+pub fn top_writer_page() -> Option<u64> {
+    let mut best: Option<(u64, u64)> = None;
+    for slot in WRITER_PAGES.iter() {
+        let page = slot.page.load(Ordering::Relaxed);
+        let count = slot.count.load(Ordering::Relaxed);
+        if page == 0 || count == 0 {
+            continue;
+        }
+        if best.is_none_or(|(_, most)| count > most) {
+            best = Some((page, count));
+        }
+    }
+    best.map(|(page, _)| page)
+}
+
 /// One sampled write's destination page. Linear probing from the page's own low bits, bounded by the table's size.
 fn record_writer_page(page: u64) {
     if page == 0 {
@@ -16498,7 +24612,8 @@ pub struct DescriptorHeap {
     pub handle: u64,
     pub base: u64,
     pub descriptors: u64,
-    pub flags: u32,
+    /// `D3D12_DESCRIPTOR_HEAP_TYPE`: 0 CBV/SRV/UAV, 1 sampler, 2 RTV, 3 DSV. The entry width is the type's.
+    pub kind: u32,
 }
 
 static DESCRIPTOR_HEAPS: std::sync::OnceLock<std::sync::Mutex<Vec<DescriptorHeap>>> =
@@ -16508,7 +24623,7 @@ fn descriptor_heap_table() -> &'static std::sync::Mutex<Vec<DescriptorHeap>> {
     DESCRIPTOR_HEAPS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
-pub fn note_descriptor_heap(handle: u64, base: u64, descriptors: u64, flags: u32) {
+pub fn note_descriptor_heap(handle: u64, base: u64, descriptors: u64, kind: u32) {
     let Ok(mut table) = descriptor_heap_table().lock() else {
         return;
     };
@@ -16522,26 +24637,104 @@ pub fn note_descriptor_heap(handle: u64, base: u64, descriptors: u64, flags: u32
         handle,
         base,
         descriptors,
-        flags,
+        kind,
     });
     tracing::info!(
         heap = format_args!("0x{handle:x}"),
         base = format_args!("0x{base:x}"),
-        end = format_args!("0x{:x}", base + descriptors * 32),
+        end = format_args!("0x{:x}", base + descriptors * heap_slot_bytes(kind)),
         descriptors,
-        flags,
+        kind,
         "descriptor-heap: a shader-visible heap, reported by the loader"
     );
 }
 
 /// The heap a guest address falls in, with the descriptor offset inside it: `(heap, offset, descriptor index)`.
+/// The spans the title mapped itself (`XMemMapPhysicalPages` and the scatter families). They are not
+/// resources — no description, no bytes the loader recorded — but they are guest memory this process owns,
+/// so a descriptor naming a VA inside one is a descriptor we can resolve, and a resolver that knows only
+/// created resources calls half of every state's bindings invisible.
+fn mapped_spans() -> &'static std::sync::Mutex<Vec<(u64, u64)>> {
+    static SPANS: std::sync::OnceLock<std::sync::Mutex<Vec<(u64, u64)>>> =
+        std::sync::OnceLock::new();
+    SPANS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Notes one span the title mapped. Called from the mapping handler itself, so the span exists for every
+/// reader that runs after it; bounded, because a title maps page by page as its data arrives.
+pub fn note_mapped_span(base: u64, bytes: u64) {
+    if base == 0 || bytes == 0 {
+        return;
+    }
+    if let Ok(mut held) = mapped_spans().lock() {
+        if held.len() < 4096 && !held.iter().any(|(at, size)| *at == base && *size == bytes) {
+            held.push((base, bytes));
+        }
+    }
+}
+
+/// The span a mapped address lands in, when it is one the title established.
+pub fn mapped_span_containing(address: u64) -> Option<(u64, u64)> {
+    mapped_spans()
+        .lock()
+        .ok()
+        .and_then(|held| {
+            held
+                .iter()
+                .find(|(at, size)| address >= *at && address < at.saturating_add(*size))
+                .copied()
+        })
+}
+
+/// Every descriptor heap the loader reported, in first-appearance order: the heap, its base and how many
+/// descriptors its own create call declared. Public so the frame printer can dump the words at a base the log
+/// has already named.
+pub fn descriptor_heaps() -> Vec<DescriptorHeap> {
+    descriptor_heap_table()
+        .lock()
+        .map(|table| table.clone())
+        .unwrap_or_default()
+}
+
+/// The bytes one entry of a heap takes: eight for the views a shader reads, thirty-two for the views a pass
+/// renders into. The title steps by whichever its heap's type answers, so the span and the index do too.
+fn heap_slot_bytes(kind: u32) -> u64 {
+    let _ = kind;
+    32
+}
+
+/// The entry width of the heap an address falls in, and thirty-two when it falls in none.
+fn heap_stride_at(address: u64) -> u64 {
+    heap_containing(address)
+        .map(|(heap, _, _)| heap_slot_bytes(heap.kind))
+        .unwrap_or(32)
+}
+
 pub fn heap_containing(address: u64) -> Option<(DescriptorHeap, u64, u64)> {
     let table = descriptor_heap_table().lock().ok()?;
     table.iter().find_map(|heap| {
-        let end = heap.base.saturating_add(heap.descriptors.saturating_mul(32));
+        let stride = heap_slot_bytes(heap.kind);
+        let end = heap.base.saturating_add(heap.descriptors.saturating_mul(stride));
         (address >= heap.base && address < end)
-            .then(|| (*heap, address - heap.base, (address - heap.base) / 32))
+            .then(|| (*heap, address - heap.base, (address - heap.base) / stride))
     })
+}
+
+/// The record a heap entry names: an entry holds the address of a thirty-two-byte descriptor record in title
+/// memory. An address outside every heap is already a record, so it is returned unchanged and the paths that
+/// read a view directly keep working. Zero means the entry names nothing.
+fn record_at(read: Reader<'_>, at: u64) -> u64 {
+    let _ = read;
+    at
+}
+
+/// One field of the record a heap entry names, at `field` bytes into it.
+fn record_u64(read: Reader<'_>, at: u64, field: u64) -> Option<u64> {
+    let record = record_at(read, at);
+    if record == 0 {
+        return None;
+    }
+    read_u64(read, record.wrapping_add(field))
 }
 
 static WRITER_EVENTS: AtomicU64 = AtomicU64::new(0);
@@ -16648,7 +24841,7 @@ pub fn note_uav_draw(key: u64, table: Option<u64>, root_uav: Option<u64>, read: 
         } else {
             let mut answer = Some(false);
             for index in 0..CAP {
-                match read_u32(read, at.wrapping_add(index * 32)) {
+                match read_u32(read, record_at(read, at.wrapping_add(index * heap_stride_at(at)))) {
                     Some(3) => {
                         answer = Some(true);
                         break;
@@ -16970,21 +25163,119 @@ fn table_texture<'a>(
     table: u64,
     ordinal: usize,
 ) -> Option<(u64, &'a Resource)> {
+    // Which pointer this is, before anything is read from it: `heap-entry` at `heap_source=heap` means the
+    // address the list named sits inside a descriptor heap the loader reported, and `descriptor=` is its own
+    // ordinal in that heap — a measured number, not a derived one. `surface-struct(refused)` means the address
+    // is the title's surface description (`3840.0f`, `2160.0f`, …), which has been mislabelled a descriptor
+    // table for hours, and nothing is read from it as entries.
+    static HEAP_LINES: AtomicU64 = AtomicU64::new(0);
+    let say_heap = HEAP_LINES.fetch_add(1, Ordering::Relaxed) < 16;
+    match heap_containing(table) {
+        Some((heap, offset, descriptor)) => {
+            if say_heap {
+                tracing::warn!(
+                    heap_source = "heap",
+                    heap = format_args!("0x{:x}", heap.handle),
+                    base = format_args!("0x{:x}", heap.base),
+                    descriptors = heap.descriptors,
+                    offset = format_args!("0x{:x}", offset),
+                    index = descriptor,
+                    table = format_args!("0x{table:x}"),
+                    ordinal,
+                    "heap-entry: the pointer this lookup was given sits inside a descriptor heap"
+                );
+            }
+        }
+        None => {
+            let mut raw = [0u8; 32];
+            let readable = read(table, &mut raw);
+            let words = raw
+                .chunks_exact(4)
+                .map(|word| format!("{:08x}", u32::from_le_bytes([word[0], word[1], word[2], word[3]])))
+                .collect::<Vec<_>>()
+                .join(",");
+            if say_heap {
+                tracing::warn!(
+                    heap_source = "surface-struct(refused)",
+                    heap_index = "unknown",
+                    reason = "the-address-the-list-named-is-inside-no-descriptor-heap",
+                    table = format_args!("0x{table:x}"),
+                    readable,
+                    raw = %words,
+                    ordinal,
+                    "heap-entry: this pointer is not in a descriptor heap, so nothing is read from it as entries"
+                );
+            }
+            return None;
+        }
+    }
+
+    // `table-texture:` every lookup this resolver makes, with the entry it read and what it did with it: the
+    // three sampling arms all come through here, so one print covers all three and `ordinal=` is the only
+    // thing that differs. `resolved=none` with entries present is the answer "the table we hold is not the
+    // table the entries live in"; `resolved=none` with buffers skipped says which field this resolver reads.
+    static LOOKUP_LINES: AtomicU64 = AtomicU64::new(0);
+    static LOOKUPS: AtomicU64 = AtomicU64::new(0);
+    let lookups = LOOKUPS.fetch_add(1, Ordering::Relaxed) + 1;
+    let say = LOOKUP_LINES.fetch_add(1, Ordering::Relaxed) < 24;
+    let mut trace: Vec<String> = Vec::new();
     let mut seen = 0usize;
     for at in 0..8u64 {
-        let Some(handle) = read_u64(read, table.wrapping_add(at * 32).wrapping_add(8)) else {
+        let Some(handle) = record_u64(read, table.wrapping_add(at * heap_stride_at(table)), 8) else {
+            if say {
+                trace.push(format!("{at}:unreadable"));
+            }
             break;
         };
-        let Some(entry) = resources.get(&handle) else {
+        let entry = resources.get(&handle);
+        if say {
+            trace.push(format!(
+                "{at}:0x{handle:x}:{}",
+                match entry {
+                    Some(entry) => if entry.is_buffer() { "buffer" } else { "image" },
+                    None => "unresolved",
+                }
+            ));
+        }
+        let Some(entry) = entry else {
             continue;
         };
         if entry.is_buffer() {
             continue;
         }
         if seen == ordinal {
+            if say {
+                tracing::warn!(
+                    table = format_args!("0x{table:x}"),
+                    ordinal,
+                    // The index in the table this lookup returned. The resolver returns the N-th
+                    // non-buffer entry, not the N-th entry, so `ordinal` and `slot` are different
+                    // objects and the log has to carry both.
+                    slot = at,
+                    lookups,
+                    resolved = "handle",
+                    handle = format_args!("0x{handle:x}"),
+                    address = format_args!("0x{:x}", entry.address),
+                    dimension = entry.dimension(),
+                    format_number = entry.format(),
+                    entries = %trace.join(","),
+                    "table-texture: the entry this lookup returned"
+                );
+            }
             return Some((handle, entry));
         }
         seen += 1;
+    }
+    if say {
+        tracing::warn!(
+            table = format_args!("0x{table:x}"),
+            ordinal,
+            lookups,
+            resolved = "none",
+            images = seen,
+            entries = %trace.join(","),
+            "table-texture: this lookup found no image at its ordinal, and every entry it read"
+        );
     }
     None
 }
@@ -17019,6 +25310,7 @@ fn window_srv_switch() -> bool {
     *ON.get_or_init(|| {
         std::env::var_os("VICTORY_WINDOW_SRV").is_some()
             || std::env::var_os("VICTORY_SRV_CONSTANTS").is_some()
+            || std::env::var_os("VICTORY_ADDR_FROM_SRV").is_some()
     })
 }
 
@@ -17029,6 +25321,56 @@ fn window_srv_switch() -> bool {
 fn srv_constants_switch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SRV_CONSTANTS").is_some())
+}
+
+/// `VICTORY_ADDR_FROM_SRV=1`: the block's bias and both of the module's lookup addresses are taken
+/// from the root SRV the title itself set, and the window holds the bytes that SRV names.
+fn addr_from_srv_switch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_ADDR_FROM_SRV").map(|value| value != "off").unwrap_or(true))
+}
+
+/// `VICTORY_SEED_FROM_SRV=1`: the frame-boundary seed fill takes its page from the root SRV the
+/// title itself set, the way `run_into`'s SRV arm does, instead of from the constant buffer's page.
+/// The address the module forms its index from is that same SRV, so the page and the address agree;
+/// with the constant buffer's page they did not, and the module's index landed outside the window.
+fn seed_from_srv_switch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SEED_FROM_SRV").is_some())
+}
+
+/// Whether the root-SRV fill may write the window with `page`: it may when the window holds no page,
+/// or when the page it holds is the one this path put there last. A page another path chose is left
+/// alone, so the fragment's sampled page and the resolver's page are not overridden by a root SRV that
+/// happens to be in the same list.
+///
+/// The window is one buffer and the SRV advances `0x20000` a frame, so this path has to refill on a
+/// change; a fill that ran once and stopped would leave every later frame reading the first frame's page.
+fn window_page_is_ours_or_empty(window_page: u64, page: u64) -> bool {
+    static OURS: AtomicU64 = AtomicU64::new(0);
+    let ours = OURS.load(Ordering::Relaxed);
+    if window_page == 0 || window_page == ours {
+        OURS.store(page, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+/// `VICTORY_SRV_DUMP=1`: print the 256 bytes the root SRV sits inside, as dwords labelled by their
+/// offset from the page base, for the first three records a draw names. Print-only, and the only
+/// instrument this project has had that looks at the record's own field layout instead of the four
+/// dwords the module happened to read.
+fn srv_dump_switch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SRV_DUMP").is_some())
+}
+
+/// The last root SRV a window-only pass named, whatever switches are on: the record itself, for the
+/// dump. [`window_srv_page`] is the same record behind the switches that act on it, and this one must
+/// answer with no switch set beyond the dump's own.
+pub fn window_srv_record() -> Option<(u64, u64, u64, u64)> {
+    WINDOW_SRV.lock().ok().and_then(|held| *held)
 }
 
 /// The window-only pass's root SRV page, when the switch asks for it and a pass has named one.
@@ -17170,6 +25512,59 @@ static WINDOW_STATES: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::ne
 static ROOT_WRITES: std::sync::Mutex<Vec<(u64, u32, u32, u32)>> = std::sync::Mutex::new(Vec::new());
 static ROOT_WRITE_COUNT: AtomicU64 = AtomicU64::new(0);
 
+/// The states a draw named that this host never built a pipeline for, and how many draws named each. The shape of
+/// this list is the finding: one address carrying thousands of draws is a build that failed, while thousands of
+/// addresses carrying one draw each is a key that cannot be hit by any build.
+static REFUSED_STATES: std::sync::Mutex<Vec<(u64, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// Every resource a draw has ever written, so a sampled resource can be asked the reverse question: does anything
+/// draw into it? Module scope rather than a `static` inside the painter block, because the closure that formats a
+/// sampled resource's line is built before the block's own items are in scope.
+static DRAWN_TARGETS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+fn note_refused_state(key: u64) {
+    if let Ok(mut held) = REFUSED_STATES.lock() {
+        match held.iter_mut().find(|(state, _)| *state == key) {
+            Some((_, count)) => *count += 1,
+            None => {
+                if held.len() < 4096 {
+                    held.push((key, 1));
+                }
+            }
+        }
+    }
+}
+
+/// One line for the shape, then the worst twenty with the true total beside them: a capped print is never a count.
+pub fn report_refused_states() {
+    let held = REFUSED_STATES.lock().map(|held| held.clone()).unwrap_or_default();
+    // XBOX-79: this returned early when the map was empty, so its silence was indistinguishable from
+    // never having been called -- and a reader looking for the word "refused" found nothing here and
+    // read it as "nothing was refused", while `stand-in census` beside it printed
+    // `stand_in_states=1 stand_in_draws=6682` in every window of the night. The two measure different
+    // things: this one is states a draw named that the host never built, and that zero was correct.
+    // A measured zero prints; only an unqueried one stays silent.
+    let distinct = held.len();
+    let total: u64 = held.iter().map(|(_, count)| u64::from(*count)).sum();
+    let most = held.iter().map(|(_, count)| *count).max().unwrap_or(0);
+    let mut rows = held;
+    rows.sort_by(|left, right| right.1.cmp(&left.1));
+    let top = rows
+        .iter()
+        .take(20)
+        .map(|(state, count)| format!("0x{state:x}:{count}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    tracing::warn!(
+        distinct,
+        total,
+        most,
+        shown = rows.len().min(20),
+        top = %top,
+        "refused-states: the states a draw named that this host never built, by how many draws named each"
+    );
+}
+
 /// Records one root-constant write against the list's own pipeline state, bounded.
 fn note_root_write(state: Option<u64>, slot: u32, dest: u32, value: u32) {
     ROOT_WRITE_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -17251,6 +25646,324 @@ fn containing_id(resources: &HashMap<u64, Resource>, address: u64) -> Option<(u6
                 && address < entry.address.saturating_add(entry.bytes.max(1))
         })
         .map(|(id, entry)| (*id, entry))
+}
+
+/// The four words of a root SRV's descriptor that decide what it names: the kind at `+0`, the subtype
+/// at `+4`, the handle-shaped u64 at `+8` and the guest address at `+16`. Named once so the offsets
+/// live in one place and the fixture below asserts the same numbers the resolver reads.
+fn root_srv_shapes(bytes: &[u8; 24]) -> (u32, u32, u64, u64) {
+    (
+        u32::from_le_bytes(bytes[0..4].try_into().expect("four bytes")),
+        u32::from_le_bytes(bytes[4..8].try_into().expect("four bytes")),
+        u64::from_le_bytes(bytes[8..16].try_into().expect("eight bytes")),
+        u64::from_le_bytes(bytes[16..24].try_into().expect("eight bytes")),
+    )
+}
+
+/// `VICTORY_CREATE_CENSUS=1`: the resource census and the `va-covers:` verdict, with nothing bound and
+/// nothing changed. Off, none of these lines is printed and no path is taken.
+pub fn create_census() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var_os("VICTORY_CREATE_CENSUS").is_some())
+}
+
+/// A state's census row: `(root_srv, table)`. One table for the writer and the reader: these used to be a
+/// `static` inside each function, which is one cell per function and not one cell per table, so the writer
+/// filled a map the reader never saw and every state answered `unknown`.
+fn census_table() -> &'static std::sync::Mutex<HashMap<u64, (Option<u64>, Option<u64>)>> {
+    static CENSUS: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, (Option<u64>, Option<u64>)>>> =
+        std::sync::OnceLock::new();
+    CENSUS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// A state's shape ingredients: `(vertex_from_bake, pixel_from_bake, stride, elements, pixel_words)`.
+type ShapeRow = (bool, bool, u32, usize, usize);
+
+fn shape_table() -> &'static std::sync::Mutex<HashMap<u64, ShapeRow>> {
+    static SHAPES: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, ShapeRow>>> =
+        std::sync::OnceLock::new();
+    SHAPES.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// The root SRV a built state carries, for `VICTORY_CREATE_CENSUS`: state → `(root_srv, table)`. Read by
+/// the frame printer, which knows each frame's own last writer and not the other way round.
+pub fn note_census_state(state: u64, root_srv: Option<u64>, table: Option<u64>) {
+    if let Ok(mut held) = census_table().lock() {
+        if held.len() < 4096 || held.contains_key(&state) {
+            held.insert(state, (root_srv, table));
+        }
+    }
+}
+
+/// The shape ingredients of a built state, for `VICTORY_CREATE_CENSUS`: whether each stage came from the
+/// bake, the input declaration the pipeline was built with, and the pixel stage's word count. Recorded at
+/// build time because the frame printer knows a writer's handle and nothing about how it was made.
+pub fn note_writer_shape(
+    state: u64,
+    vertex_from_bake: bool,
+    pixel_from_bake: bool,
+    stride: u32,
+    elements: usize,
+    pixel_words: usize,
+) {
+    if let Ok(mut held) = shape_table().lock() {
+        if held.len() < 4096 || held.contains_key(&state) {
+            held.insert(state, (vertex_from_bake, pixel_from_bake, stride, elements, pixel_words));
+        }
+    }
+}
+
+/// Whether this host built `state` at all: a writer it never built is an address a caller cannot read,
+/// and naming it as a writer at all would be a mis-decode dressed as a measurement.
+pub fn writer_built(state: u64) -> bool {
+    shape_table()
+        .lock()
+        .ok()
+        .is_some_and(|held| held.contains_key(&state))
+}
+
+/// The pixel stage's word count, for a state this host built.
+pub fn writer_words(state: u64) -> Option<usize> {
+    shape_table()
+        .lock()
+        .ok()
+        .and_then(|held| held.get(&state).map(|row| row.4))
+}
+
+/// A writer's shape, from the pixel stage's word count first and the bake second: `C` is a pass with no
+/// vertex input (a full-screen fill, black by design if it has nothing to read); `4654` is the compositor,
+/// which samples, so `A`; `4672` runs the console's own module with no sampling instruction, so `A`/`B`
+/// by whether both stages came from the bake. A state this host never built is `unknown`, never a guess.
+pub fn writer_shape(state: u64) -> &'static str {
+    let held = shape_table()
+        .lock()
+        .ok()
+        .and_then(|held| held.get(&state).copied());
+    match held {
+        None => "unknown",
+        Some((_, _, stride, elements, _)) if stride == 0 || elements == 0 => "C",
+        Some((_, _, _, _, words)) if words == 4654 => "A",
+        Some((vertex_bake, pixel_bake, _, _, words)) if words == 4672 => {
+            if vertex_bake && pixel_bake {
+                "A"
+            } else {
+                "B"
+            }
+        }
+        Some((vertex_bake, pixel_bake, _, _, _)) if vertex_bake && pixel_bake => "A",
+        Some(_) => "B",
+    }
+}
+
+/// The depth-stencil format a state's record declares: subobject 16, one `u32` payload, the DXGI number the
+/// title wrote. `None` is "the record declared nothing", which is a different answer from "we did not look".
+pub fn declared_depth_format(stream: &[u8]) -> Option<u32> {
+    let mut at = 0usize;
+    while at + 8 <= stream.len() {
+        let Some((tag, payload, next)) = step(stream, at) else { return None };
+        if tag == 16 && payload + 4 <= stream.len() {
+            return Some(u32::from_le_bytes(
+                stream[payload..payload + 4].try_into().expect("four bytes"),
+            ));
+        }
+        if next <= at {
+            return None;
+        }
+        at = next;
+    }
+    None
+}
+
+/// What each built state's record declared for depth, so the list arm can say whether a skip is about a
+/// state that carries a depth format or one that carries none.
+fn depth_formats() -> &'static std::sync::Mutex<HashMap<u64, Option<u32>>> {
+    static DECLARED: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, Option<u32>>>> =
+        std::sync::OnceLock::new();
+    DECLARED.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+pub fn note_declared_depth(state: u64, format: Option<u32>) {
+    if let Ok(mut held) = depth_formats().lock() {
+        if held.len() < 4096 || held.contains_key(&state) {
+            held.insert(state, format);
+        }
+    }
+}
+
+/// Whether the built state declared a depth-stencil format, and which one.
+/// A module's identity across windows: the fnv digest of its own words. An address is a local label — the
+/// same number was a status array in one window and a pipeline state in another — so a counter that joins two
+/// windows must join on this.
+pub fn module_identity(words: &[u32]) -> String {
+    format!("fnv:{:016x}", block_hash(words))
+}
+
+pub fn declared_depth(state: u64) -> Option<u32> {
+    depth_formats()
+        .lock()
+        .ok()
+        .and_then(|held| held.get(&state).copied())
+        .flatten()
+}
+
+/// The Vulkan format for the DXGI depth number the record declared. Only the ones this host can honour are
+/// mapped: an unmapped number is printed and refused, never replaced by a guess.
+fn depth_vulkan_format(dxgi: u32) -> Option<vk::Format> {
+    match dxgi {
+        45 => Some(vk::Format::D32_SFLOAT),
+        _ => None,
+    }
+}
+
+fn storage_table() -> &'static std::sync::Mutex<HashMap<u64, u64>> {
+    static DECLARED: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, u64>>> =
+        std::sync::OnceLock::new();
+    DECLARED.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// The number of `StorageBuffer` bindings a built state declares: `0` is a pass that reads no buffer at
+/// all, and a judged frame whose writer declares none has no storage buffer to show, not an empty one.
+pub fn note_storage_declared(state: u64, bindings: u64) {
+    if let Ok(mut held) = storage_table().lock() {
+        if held.len() < 4096 || held.contains_key(&state) {
+            held.insert(state, bindings);
+        }
+    }
+}
+
+/// Which storage bindings a built state declares, if this host built it.
+pub fn storage_declared(state: u64) -> Option<u64> {
+    storage_table()
+        .lock()
+        .ok()
+        .and_then(|held| held.get(&state).copied())
+}
+
+/// What `note_census_state` recorded for `state`, if anything.
+pub fn census_state(state: u64) -> Option<(Option<u64>, Option<u64>)> {    census_table()
+        .lock()
+        .ok()
+        .and_then(|held| held.get(&state).copied())
+}
+
+/// `VICTORY_ROOT_SRV_INDIRECT=1`: **telemetry only** — what the address a root SRV carries actually is,
+/// with no effect on what the fill binds. The question is whether that address is a resource VA (in which
+/// case there is no descriptor at all) or a descriptor (in which case these bytes are one), and the answer
+/// has to come from the bytes: `root-srv-raw:` prints all twenty-four of them, and the interpreted line
+/// beside it says `looks_like_a_descriptor=unknown` because there is no check here that could defend a
+/// yes. `direct=contained-in=…` names the allocation the address lands in and never the word `resolved`,
+/// which is what the first version of this line got wrong: containment is not a parse.
+fn note_root_srv(
+    read: Reader<'_>,
+    resources: &HashMap<u64, Resource>,
+    key: u64,
+    root_srv: Option<u64>,
+    table: Option<u64>,
+) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    static NAMED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+    let Some(address) = root_srv.filter(|address| *address != 0) else {
+        return;
+    };
+    let fresh = {
+        let mut seen = NAMED.lock().unwrap_or_else(|error| error.into_inner());
+        if seen.contains(&address) || seen.len() >= 8 {
+            false
+        } else {
+            seen.push(address);
+            true
+        }
+    };
+    if !fresh || SAID.fetch_add(1, Ordering::Relaxed) >= 16 {
+        return;
+    }
+    let mut bytes = [0u8; 80];
+    let read_at_least = if read(address, &mut bytes) { 80u32 } else { 0 };
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    // XBOX-79: twenty-four bytes showed a sixteen-byte header of small integers and two floats at
+    // `+16` that read -1.0 and +1.0, so the transform begins past the header. Eighty bytes is a
+    // sixteen-byte header plus a 4x4 of f32, which is what decides whether the offset is constant.
+    let floats: String = bytes
+        .chunks_exact(4)
+        .map(|word| format!("{}", f32::from_le_bytes([word[0], word[1], word[2], word[3]])))
+        .collect::<Vec<_>>()
+        .join(",");
+    tracing::warn!(
+        state = format_args!("0x{key:x}"),
+        address = format_args!("0x{address:x}"),
+        bytes = %hex,
+        floats = %floats,
+        read_at_least,
+        "root-srv-raw: the eighty bytes at the address the root SRV carries, as hex and as twenty f32"
+    );
+    let shapes = if read_at_least == 80 {
+        Some(root_srv_shapes(
+            bytes[..24].try_into().expect("twenty-four bytes"),
+        ))
+    } else {
+        None
+    };
+    let contained = containing_id(resources, address);
+    let direct = match contained {
+        Some((id, entry)) => format!("contained-in=0x{id:x} size={}", entry.bytes),
+        None => "none".to_owned(),
+    };
+    let is_buffer = contained
+        .map(|(_, entry)| if entry.is_buffer() { "yes" } else { "no" })
+        .unwrap_or("unknown");
+    tracing::warn!(
+        state = format_args!("0x{key:x}"),
+        address = format_args!("0x{address:x}"),
+        direct = %direct,
+        looks_like_a_descriptor = "unknown",
+        kind = ?shapes.map(|shapes| shapes.0),
+        subtype = ?shapes.map(|shapes| shapes.1),
+        handle = ?shapes.map(|shapes| format!("0x{:x}", shapes.2)),
+        address16 = ?shapes.map(|shapes| format!("0x{:x}", shapes.3)),
+        read_at_least,
+        hop = "none",
+        resolved = "not-used",
+        is_buffer,
+        "root-srv: what the root SRV's address is, and nothing it is used for"
+    );
+    if let Some(at) = table {
+        let mut table_bytes = [0u8; 0x40];
+        let table_read = if read(at, &mut table_bytes) { 0x40u32 } else { 0 };
+        let table_hex: String = table_bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        tracing::warn!(
+            state = format_args!("0x{key:x}"),
+            table = format_args!("0x{at:x}"),
+            bytes = %table_hex,
+            read_at_least = table_read,
+            "table-bytes: the first sixty-four bytes at the address this host calls the root table"
+        );
+        let delta = address.wrapping_sub(at);
+        let index = if delta % 32 == 0 {
+            format!("{}", delta / 32)
+        } else {
+            "unknown".to_owned()
+        };
+        tracing::warn!(
+            state = format_args!("0x{key:x}"),
+            table = format_args!("0x{at:x}"),
+            address = format_args!("0x{address:x}"),
+            delta = format_args!("0x{delta:x}"),
+            delta_mod32 = delta % 32,
+            index = %index,
+            source = "record-slot44-args[2]",
+            "root-srv-from: the table beside the root SRV, the delta between them, and where the address came from"
+        );
+    } else {
+        tracing::warn!(
+            state = format_args!("0x{key:x}"),
+            table = "none",
+            address = format_args!("0x{address:x}"),
+            delta = "unknown",
+            index = "unknown",
+            source = "record-slot44-args[2]",
+            "root-srv-from: the table beside the root SRV, the delta between them, and where the address came from"
+        );
+    }
 }
 
 /// Ids found by the address a bind names, so a view that names a resource by its
@@ -18210,3 +26923,50 @@ mod draw_cover_mapping {
     }
 }
 
+/// The bytes a root SRV points at, in the two shapes the log carried: a small kind at `+0`, a subtype
+/// at `+4`, and then either a handle-shaped u64 at `+8` (`d1`'s shape) or a guest address at `+16`
+/// (`d0`'s). A known-answer test with no device, on the bytes the title itself supplied.
+#[cfg(test)]
+mod root_srv_shapes {
+    use super::root_srv_shapes;
+
+    #[test]
+    fn d0s_bytes_read_as_kind_two_and_its_address_at_sixteen() {
+        let mut bytes = [0u8; 24];
+        bytes[0..4].copy_from_slice(&2u32.to_le_bytes());
+        bytes[16..24].copy_from_slice(&0x0000_0068_cbf9_de20u64.to_le_bytes());
+        assert_eq!(root_srv_shapes(&bytes), (2, 0, 0, 0x0000_0068_cbf9_de20));
+    }
+
+    #[test]
+    fn d1s_bytes_read_as_a_handle_at_eight() {
+        let mut bytes = [0u8; 24];
+        bytes[0..4].copy_from_slice(&2u32.to_le_bytes());
+        bytes[8..16].copy_from_slice(&0x0000_0067_1a1b_d000u64.to_le_bytes());
+        assert_eq!(root_srv_shapes(&bytes), (2, 0, 0x0000_0067_1a1b_d000, 0));
+    }
+}
+
+/// The shape a built state answers for, from the pixel stage's word count: this is the join the frame
+/// printer makes, and it used to answer `unknown` for every state because the writer and the reader each
+/// held their own `static`.
+#[cfg(test)]
+mod writer_shapes {
+    use super::{note_writer_shape, writer_built, writer_shape, writer_words};
+
+    #[test]
+    fn the_compositors_words_are_shape_a_and_the_console_modules_split_by_bake() {
+        note_writer_shape(0x1000, true, true, 32, 3, 4654);
+        note_writer_shape(0x2000, true, false, 32, 3, 4672);
+        note_writer_shape(0x3000, true, true, 32, 0, 4672);
+        note_writer_shape(0x4000, false, true, 0, 0, 4672);
+        assert_eq!(writer_shape(0x1000), "A");
+        assert_eq!(writer_shape(0x2000), "B");
+        assert_eq!(writer_shape(0x3000), "C");
+        assert_eq!(writer_shape(0x4000), "C");
+        assert_eq!(writer_words(0x1000), Some(4654));
+        assert!(writer_built(0x1000));
+        assert_eq!(writer_shape(0x5000), "unknown");
+        assert!(!writer_built(0x5000));
+    }
+}
