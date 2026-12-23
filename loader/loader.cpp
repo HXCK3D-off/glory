@@ -27280,6 +27280,29 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
       *result = 0;
       return true;
     }
+    // `IGameInput::GetCurrentReading(kind, device, out)`. The title polls this in a loop -- 1,477,186
+    // calls in one measured launch -- and E_NOTIMPL is not an answer it can act on. VODKA answers a
+    // missing reading with `READING_NOT_FOUND` (0x838A0003) and a null in the out slot, which is "no
+    // input" and lets the caller run on; E_NOTIMPL is "not ready", and a title waiting for a start
+    // press waits forever on it. The device argument is ours, so the reading is ours to say there is
+    // none of.
+    if (import.Module == "GameInput" && slot == 4) {
+      const uint64_t out = Arg(State, 3);
+      if (out != 0) {
+        Put64(out, 0);
+      }
+      static std::atomic<uint64_t> said {0};
+      const uint64_t n = said.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n <= 3 || n % 200000 == 0) {
+        printf("input-reading: GetCurrentReading kind=0x%llx device=0x%llx out=0x%llx -> READING_NOT_FOUND n=%llu\n",
+               static_cast<unsigned long long>(Arg(State, 1)),
+               static_cast<unsigned long long>(Arg(State, 2)),
+               static_cast<unsigned long long>(out), static_cast<unsigned long long>(n));
+        fflush(stdout);
+      }
+      *result = 0x838A0003u; // READING_NOT_FOUND: no reading, and the out slot is null
+      return true;
+    }
     // An unimplemented method reports that it is unimplemented. S_OK from a
     // method nobody wrote is a promise about an out-parameter that stays null,
     // and the caller finds out by dereferencing it.
