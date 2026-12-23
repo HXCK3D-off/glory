@@ -105,6 +105,7 @@ int64_t GLastCall {};
 // assigning one std::string at once free each other's buffer.
 thread_local std::string GInHle;
 uint64_t GCommandLineA {};
+uint64_t GCommandLineW {};
 
 // The name the title believes it is running under: its own file name, taken from
 // the path it was loaded from. Which title this is belongs to that title's
@@ -123,6 +124,15 @@ std::string ImageBaseName() {
     return path.empty() ? std::string("game.exe") : path;
   }();
   return name;
+}
+
+// The title addresses its own data as `G:/...`, and the content layer strips the
+// drive before it reaches the server. A path the host hands the title has to be
+// in that same filesystem: the title takes the directory of this answer and asks
+// for a sibling file in it, so the answer is the drive plus the image name, not
+// the bare name.
+std::string ImagePathInTitleDrive() {
+  return "G:\\" + ImageBaseName();
 }
 
 // `game.exe` and `game` are the same module.
@@ -9142,15 +9152,20 @@ uint64_t ArgvArray {};
 uint64_t WArgvArray {};
 
 void BuildArgv(const char* image_path) {
-  const size_t length = strlen(image_path);
+  // The argument the title sees is the same path GetModuleFileNameW answers:
+  // the image in the title's own virtual filesystem, not the host path it was
+  // streamed from, so a directory derived from argv[0] resolves through the
+  // same file layer as everything else the title asks for.
+  const std::string title_path = ImagePathInTitleDrive();
+  const size_t length = title_path.size();
   const uint64_t narrow = reinterpret_cast<uint64_t>(
       mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-  memcpy(reinterpret_cast<void*>(narrow), image_path, length + 1);
+  memcpy(reinterpret_cast<void*>(narrow), title_path.c_str(), length + 1);
 
   const uint64_t wide = narrow + 0x400;
   auto* wide_at = reinterpret_cast<uint16_t*>(wide);
   for (size_t i = 0; i <= length; ++i) {
-    wide_at[i] = static_cast<uint16_t>(image_path[i]);
+    wide_at[i] = static_cast<uint16_t>(static_cast<unsigned char>(title_path[i]));
   }
 
   ArgvArray = narrow + 0x800;
@@ -9161,7 +9176,8 @@ void BuildArgv(const char* image_path) {
   Put64(WArgvArray + 0, wide);
   Put64(WArgvArray + 8, 0);
 
-  printf("loader: argv[0] \"%s\" at 0x%llx\n", image_path, static_cast<unsigned long long>(narrow));
+  printf("loader: argv[0] \"%s\" at 0x%llx (host image %s)\n", title_path.c_str(),
+         static_cast<unsigned long long>(narrow), image_path);
 }
 
 
@@ -25650,7 +25666,7 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
   if (name == "_get_narrow_winmain_command_line") {
     if (GCommandLineA == 0) {
       auto* page = static_cast<uint8_t*>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-      const std::string text = ImageBaseName();
+      const std::string text = ImagePathInTitleDrive();
       memcpy(page, text.c_str(), text.size() + 1);
       GCommandLineA = reinterpret_cast<uint64_t>(page);
     }
@@ -25792,10 +25808,12 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
     return true;
   }
   if (name == "GetModuleFileNameW" || name == "GetModuleFileNameA" || name == "GetModuleFileNameExW") {
-    // The title derives its data directory from where it believes it runs. The
-    // image was streamed, not opened from a path, so the answer is the same
-    // name the command line carries.
-    const std::string narrow = ImageBaseName();
+    // The title derives its data directory from where it believes it runs: it
+    // takes the directory of this answer and looks for a sibling file in it, so
+    // the answer is the full path in the title's own virtual filesystem. The
+    // image was streamed, not opened from a path, so the path is the drive the
+    // title already addresses its content on plus the image name.
+    const std::string narrow = ImagePathInTitleDrive();
     std::vector<uint16_t> wide;
     wide.reserve(narrow.size() + 1);
     for (const char ch : narrow) {
@@ -25820,6 +25838,8 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
       *reinterpret_cast<uint8_t*>(buffer + copied) = 0;
     }
     *result = copied;
+    printf("      hle: %s -> \"%s\"\n", name.c_str(), narrow.c_str());
+    fflush(stdout);
     return true;
   }
   if (name == "GetModuleHandleW" || name == "GetModuleHandleA" || name == "GetModuleHandleExW") {
@@ -26904,14 +26924,27 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
     return true;
   }
   if (name == "GetCommandLineA" || name == "GetCommandLineW") {
-    // The guest dereferences this immediately, so it has to be a real string.
-    if (GCommandLineA == 0) {
-      auto* page = static_cast<uint8_t*>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-      const std::string text = ImageBaseName();
-      memcpy(page, text.c_str(), text.size() + 1);
-      GCommandLineA = reinterpret_cast<uint64_t>(page);
+    // The guest dereferences this immediately, so it has to be a real string:
+    // the full path in the title's own virtual filesystem, the same answer
+    // GetModuleFileNameW gives, so a directory derived from either agrees.
+    const std::string text = ImagePathInTitleDrive();
+    if (name == "GetCommandLineA") {
+      if (GCommandLineA == 0) {
+        auto* page = static_cast<uint8_t*>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        memcpy(page, text.c_str(), text.size() + 1);
+        GCommandLineA = reinterpret_cast<uint64_t>(page);
+      }
+      *result = GCommandLineA;
+    } else {
+      if (GCommandLineW == 0) {
+        auto* page = static_cast<uint16_t*>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        for (size_t i = 0; i <= text.size(); ++i) {
+          page[i] = static_cast<uint16_t>(static_cast<unsigned char>(text[i]));
+        }
+        GCommandLineW = reinterpret_cast<uint64_t>(page);
+      }
+      *result = GCommandLineW;
     }
-    *result = GCommandLineA;
     return true;
   }
   if (name == "GetCurrentProcessId" || name == "GetProcessId") {
@@ -37214,6 +37247,7 @@ int main(int argc, char** argv) {
          static_cast<unsigned long long>(ArgsPage));
   GImageBase = pe.ImageBase;
   GImageEnd = pe.ImageBase + pe.SizeOfImage;
+  GImagePath = argv[1];
   BuildArgv(argv[1]);
   PdataRva = pe.ExceptionDirectory[0];
   TlsDirectoryRva = pe.TlsDirectory[0];
@@ -37230,7 +37264,6 @@ int main(int argc, char** argv) {
   WriteThreadExitStub();
   InstallGuestProbes();
   InstallGuestTraces();
-  GImagePath = argv[1];
   LoadHostMappings();
 
   struct sigaction action {};
