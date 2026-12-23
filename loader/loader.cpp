@@ -20451,9 +20451,15 @@ void RipSamplerStart();
       // The planes are described and, for now, not read.
       const uint64_t count = Arg(State, 1) & 0xFFFF;
       const uint64_t planes = Arg(State, 2);
-      // The slot the title actually presents through. `GDK_CALLCOUNT=8` puts slot 32 at ~2 000 calls a
-      // second and slot 8 at zero, so the pacing written for `Present` never ran; it runs here.
-      PacePresent(count);
+      // The title presents three times per frame: slot 35 twice (0x24821dd and the helper 0x2482660)
+      // and slot 32 once (0x24824c1), and the render thread is woken right after the slot 32 present
+      // (Fence!#12 follows it in the trace, and the present thread releases the render semaphore
+      // there). The title's own pacing request is per frame (Device!#78 33333 us, Device!#81 once
+      // per frame), so the sleep belongs on the slot 32 present only: pacing every present made the
+      // three presents take 3 x 33.3 ms = 100 ms and the frame loop 10 Hz.
+      if (slot == 32) {
+        PacePresent(count);
+      }
       // `GDK_QUEUE_EXECUTE=1`: a submission offers the lists it names. The port's replay entry point is
       // `OfferPresent` (loader.cpp:9166): it walks every list with unoffered commands and hands the deltas
       // to the host through `OfferFrame`. This arm does the same for exactly the lists this call names, which
@@ -26934,6 +26940,16 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
     printf("      hle: WS2_32 ordinal %s -> 0 (not implemented)\n", name.c_str() + 1);
     fflush(stdout);
     *result = 0;
+    return true;
+  }
+  if (import.Module == "WS2_32.dll" && name == "getaddrinfo") {
+    // The title's network stack asks for a name once its connectivity hint reads LocalAccess.
+    // There is no resolver and no network: the honest answer is the error a real stack returns
+    // offline (WSAHOST_NOT_FOUND, 11001), not the generic fallback's zero, which getaddrinfo
+    // defines as success. The result pointer is left untouched, as it is on a failed lookup.
+    printf("      hle: WS2_32 getaddrinfo -> 11001 (WSAHOST_NOT_FOUND, no resolver)\n");
+    fflush(stdout);
+    *result = 11001;
     return true;
   }
   if (name == "DStorageGetFactory") {
