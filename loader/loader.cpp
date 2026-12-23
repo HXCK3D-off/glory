@@ -28211,31 +28211,31 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
         fflush(stdout);
       }
       {
-        // Part 130: is the object the title passed as arg0 its own input manager? Its lock would sit at
-        // +0x5d0 (the work at rva 0x2211da0 takes it) beside lists at +0x28 and +0x2a8. Read, bounded.
+        // Part 133: the callback at 0x2211cc0 takes the context in rdx and its work at 0x2211da0 locks
+        // context+0x5d0 (0x4b40 acquire, 0x4d9dab0 release), so the object that must own the lock is the
+        // context the title passed as arg5 -- its global at rva 0x9AB3020, vtable 0x6187bb0, constructed
+        // by the static initialiser at 0x5978850 -- not the GameInput object in arg0. Read both, bounded.
+        const uint64_t context = Arg(State, 5);
         const uint64_t holder = Arg(State, 0);
-        uint32_t lock_word = 0;
-        uint64_t list_a = 0, list_b = 0;
-        bool read_ok = holder != 0;
-        if (read_ok) {
-          read_ok = GuestRead(holder + 0x5d0, &lock_word, sizeof(lock_word));
+        uint64_t context_vtable = 0, list_a = 0, list_b = 0;
+        uint32_t context_lock = 0, holder_lock = 0;
+        bool context_ok = context != 0 && GuestRead(context, &context_vtable, sizeof(context_vtable)) &&
+                          GuestRead(context + 0x5d0, &context_lock, sizeof(context_lock));
+        if (context_ok) {
+          context_ok = GuestRead(context + 0x28, &list_a, sizeof(list_a)) &&
+                       GuestRead(context + 0x2a8, &list_b, sizeof(list_b));
         }
-        if (read_ok) {
-          read_ok = GuestRead(holder + 0x28, &list_a, sizeof(list_a)) &&
-                    GuestRead(holder + 0x2a8, &list_b, sizeof(list_b));
-        }
+        const bool holder_ok = holder != 0 && GuestRead(holder + 0x5d0, &holder_lock, sizeof(holder_lock));
         static std::atomic<int> peek_said {0};
         if (peek_said.fetch_add(1, std::memory_order_relaxed) < 5) {
-          if (read_ok) {
-            printf("input-registration: arg0 object 0x%llx: +0x5d0 dword 0x%x  +0x28 0x%llx  +0x2a8 0x%llx "
-                   "(a lock there means it is the title's own input manager)\n",
-                   static_cast<unsigned long long>(holder), lock_word,
-                   static_cast<unsigned long long>(list_a), static_cast<unsigned long long>(list_b));
-          } else {
-            printf("input-registration: arg0 object 0x%llx: NOT READABLE at +0x5d0/+0x28/+0x2a8, so it is not "
-                   "an object this process owns\n",
-                   static_cast<unsigned long long>(holder));
-          }
+          printf("input-registration: context 0x%llx (arg5, the object the callback locks at +0x5d0): "
+                 "vtable 0x%llx +0x5d0 dword 0x%x +0x28 0x%llx +0x2a8 0x%llx readable=%d | "
+                 "arg0 0x%llx +0x5d0 dword 0x%x readable=%d\n",
+                 static_cast<unsigned long long>(context),
+                 static_cast<unsigned long long>(context_vtable), context_lock,
+                 static_cast<unsigned long long>(list_a), static_cast<unsigned long long>(list_b),
+                 context_ok ? 1 : 0, static_cast<unsigned long long>(holder), holder_lock,
+                 holder_ok ? 1 : 0);
           fflush(stdout);
         }
       }
