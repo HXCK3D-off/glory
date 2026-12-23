@@ -21541,13 +21541,21 @@ fn note_storage_contents(
                                 // and a driver's texel-element limit rejecting one view must not cost the frame.
                                 let made = unsafe { self.texel(device, memory, address, size, zero) }.and_then(
                                     |(buffer, allocated)| {
+                                        // `VICTORY_TEXEL_OFFSET=<hex>`: start the view at this byte
+                                        // offset, so a buffer whose data begins past a header can be
+                                        // read from where the data is.
+                                        let offset = std::env::var("VICTORY_TEXEL_OFFSET")
+                                            .ok()
+                                            .and_then(|text| u64::from_str_radix(text.trim_start_matches("0x"), 16).ok())
+                                            .filter(|offset| *offset < size)
+                                            .unwrap_or(0);
                                         let view = unsafe {
                                             device.create_buffer_view(
                                                 &vk::BufferViewCreateInfo::default()
                                                     .buffer(buffer)
                                                     .format(format)
-                                                    .offset(0)
-                                                    .range(size),
+                                                    .offset(offset)
+                                                    .range(size - offset),
                                                 None,
                                             )
                                         }
@@ -21646,6 +21654,21 @@ fn note_storage_contents(
                                         break;
                                     }
                                     page += 1;
+                                }
+                                // 384 bytes spanning the 128 KiB boundary: the header's tail and
+                                // the first data dwords, so the structure is read rather than guessed.
+                                {
+                                    let mut span = [0u8; 384];
+                                    if read(address + 0x1ff00, &mut span) {
+                                        for (row, part) in span.chunks(48).enumerate() {
+                                            tracing::warn!(
+                                                state = format_args!("0x{key:x}"),
+                                                at = format_args!("0x{:x}", 0x1ff00 + row * 48),
+                                                hex = %part.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+                                                "texel-boundary: the bytes around the 128 KiB boundary"
+                                            );
+                                        }
+                                    }
                                 }
                                 tracing::warn!(
                                     state = format_args!("0x{key:x}"),
