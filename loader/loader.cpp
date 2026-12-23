@@ -7565,9 +7565,22 @@ uint64_t TitleTextCount() {
 // then go quiet, so the spin is otherwise invisible. Inert unless the variable
 // names an interval, and it prints on a call boundary rather than from a thread
 // of its own, so it cannot change what the title is waiting on.
+// One entry point's calls in the interval: how many, the last value it returned, and a histogram
+// of the values it returned (eight distinct values kept, the rest counted as other). The count is
+// the delta since the last print, so dividing by the interval gives the call rate.
+struct CallCountEntry {
+  uint64_t Count = 0;
+  uint64_t Last = 0;
+  static constexpr size_t Values = 8;
+  uint64_t Value[Values] {};
+  uint64_t ValueCount[Values] {};
+  size_t Distinct = 0;
+  uint64_t Other = 0;
+};
+
 void NoteCallCount(const std::string& key, uint64_t value) {
   static std::mutex lock;
-  static std::unordered_map<std::string, std::pair<uint64_t, uint64_t>> counts;
+  static std::unordered_map<std::string, CallCountEntry> counts;
   static std::atomic<uint64_t> ticks {0};
   static const int seconds = [] {
     const char* every = getenv("GDK_CALLCOUNT");
@@ -7578,9 +7591,25 @@ void NoteCallCount(const std::string& key, uint64_t value) {
   }
   {
     std::lock_guard<std::mutex> hold(lock);
-    auto& entry = counts[key];
-    ++entry.first;
-    entry.second = value;
+    CallCountEntry& entry = counts[key];
+    ++entry.Count;
+    entry.Last = value;
+    size_t at = 0;
+    for (; at < entry.Distinct; ++at) {
+      if (entry.Value[at] == value) {
+        ++entry.ValueCount[at];
+        break;
+      }
+    }
+    if (at == entry.Distinct) {
+      if (entry.Distinct < CallCountEntry::Values) {
+        entry.Value[entry.Distinct] = value;
+        entry.ValueCount[entry.Distinct] = 1;
+        ++entry.Distinct;
+      } else {
+        ++entry.Other;
+      }
+    }
   }
   if ((ticks.fetch_add(1) + 1) % 4096 != 0) {
     return;
@@ -7596,17 +7625,25 @@ void NoteCallCount(const std::string& key, uint64_t value) {
     std::lock_guard<std::mutex> hold(lock);
     top.reserve(counts.size());
     for (const auto& entry : counts) {
-      char line[288];
-      snprintf(line, sizeof(line), "%-56s -> 0x%llx", entry.first.c_str(),
-               static_cast<unsigned long long>(entry.second.second));
-      top.emplace_back(entry.second.first, line);
+      char line[512];
+      size_t at = static_cast<size_t>(snprintf(line, sizeof(line), "%-52s last=0x%llx values:", entry.first.c_str(),
+                                               static_cast<unsigned long long>(entry.second.Last)));
+      for (size_t i = 0; i < entry.second.Distinct && at + 40 < sizeof(line); ++i) {
+        at += static_cast<size_t>(snprintf(line + at, sizeof(line) - at, " 0x%llx x%llu",
+                                           static_cast<unsigned long long>(entry.second.Value[i]),
+                                           static_cast<unsigned long long>(entry.second.ValueCount[i])));
+      }
+      if (entry.second.Other != 0 && at + 24 < sizeof(line)) {
+        snprintf(line + at, sizeof(line) - at, " +%llu other", static_cast<unsigned long long>(entry.second.Other));
+      }
+      top.emplace_back(entry.second.Count, line);
     }
     counts.clear();
   }
   std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-  printf("loader: %zu distinct calls in the last %d s, most frequent first:\n",
+  printf("loader: %zu distinct calls in the last %d s, most frequent first (count, last value, value histogram):\n",
          top.size(), seconds);
-  for (size_t at = 0; at < top.size() && at < 16; ++at) {
+  for (size_t at = 0; at < top.size() && at < 24; ++at) {
     printf("  %9llu  %s\n", static_cast<unsigned long long>(top[at].first), top[at].second.c_str());
   }
   fflush(stdout);
