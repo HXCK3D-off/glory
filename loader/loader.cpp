@@ -27644,6 +27644,12 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
       // so the arms were unreachable and the title hit the gate instead: slot 4 705 times, slot 33 95
       // times, slot 9 93 times in the logs on disk. The class ids below are the ones that gate printed.
       const std::string owner = ClassOfObject(Arg(State, 0));
+      // GDK_PROVIDER_ARMS=0 turns the five arms off, so a window can say whether an arm
+      // changed the frame. Default on: nothing changes for a normal run.
+      static const bool arms_on = [] {
+        const char* value = getenv("GDK_PROVIDER_ARMS");
+        return value == nullptr || strcmp(value, "0") != 0;
+      }();
       // The class each provider's methods belong to, as the title asks for it. A slot
       // number is only a name together with its class, so an arm fires only when the
       // object's class is the one that provider was asked for -- not when the slot
@@ -27660,7 +27666,7 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
       const uint64_t a2 = Arg(State, 2);
       const uint64_t a3 = Arg(State, 3);
       const uint64_t a4 = Arg(State, 4);
-      if (slot == 33 && owner == XUserClass) {
+      if (arms_on && slot == 33 && owner == XUserClass) {
         // xuser register: the user change event. VODKA hands back a token and never delivers an event;
         // the title needs the call to succeed, not a notification.
         if (a4 != 0) {
@@ -27671,7 +27677,7 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
         *result = 0;
         return true;
       }
-      if (slot == 9 && owner == XStorageClass) {
+      if (arms_on && slot == 9 && owner == XStorageClass) {
         // storage path: the folder the title's storage lives in, as a string.
         const char* folder = "D:\\";
         const size_t len = strlen(folder);
@@ -27692,7 +27698,7 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
         *result = buffer != 0 && size > len ? 0 : 0x80004005u;
         return true;
       }
-      if (slot == 4 && (owner == XDisplayClass || owner == XDisplayClassAlt)) {
+      if (arms_on && slot == 4 && (owner == XDisplayClass || owner == XDisplayClassAlt)) {
         // display try_enable_hdr: 2 is disabled (SDR). VODKA answers 1 only when the host display is
         // in HDR, and this port presents SDR.
         printf("      hle: display try_enable_hdr preference=%llu -> 2 (SDR)\n",
