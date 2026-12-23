@@ -21673,6 +21673,7 @@ struct AudioState {
   std::unordered_map<uint64_t, uint64_t> Allocations;
   std::unordered_map<uint64_t, uint64_t> SpatialBuffers;
   std::unordered_map<uint64_t, uint64_t> SpatialEvents;
+  std::unordered_map<uint64_t, uint32_t> SpatialRefs;
   uint64_t FramesRendered {};
 };
 
@@ -21682,14 +21683,15 @@ AudioState& Audio() {
 }
 
 // The spatial stream's event: the title's spatial init creates it (CreateEventA at 0x1e7faf8)
-// and passes it in the activation params at +0x18 to ActivateSpatialAudioStream. The params
-// struct is SpatialAudioObjectRenderStreamActivationParams as the title builds it at
-// 0x1e7fb35..0x1e7fb72: Format +0x00, StaticObjectTypeMask +0x08, MinDynamicObjectCount +0x0c,
-// MaxDynamicObjectCount +0x10, Category +0x14, EventHandle +0x18, NotifyObject +0x20. The
-// title's pump (0x43ade50) waits on that event with a 100 ms timeout and resets and rebuilds
-// the whole chain when it times out; its render thread (0x43ae310) waits on the same event and
-// fills the buffer when it is signalled. Nothing else signals it, so the loader does, every
-// 10 ms (480 frames at 48 kHz).
+// and passes it in the activation params at +0x18 to ActivateSpatialAudioStream. The first
+// argument of that call is a PROPVARIANT, as the title builds it at 0x1e7fada..0x1e7fb72:
+// vt 0x41 (VT_BLOB) at +0x00, cbSize 0x28 at +0x08, pBlobData at +0x10 pointing at the
+// SpatialAudioObjectRenderStreamActivationParams struct (Format +0x00, StaticObjectTypeMask
+// +0x08, MinDynamicObjectCount +0x0c, MaxDynamicObjectCount +0x10, Category +0x14, EventHandle
+// +0x18, NotifyObject +0x20). The title's pump (0x43ade50) waits on that event with a 100 ms
+// timeout and resets and rebuilds the whole chain when it times out; its render thread
+// (0x43ae310) waits on the same event and fills the buffer when it is signalled. Nothing else
+// signals it, so the loader does, every 10 ms (480 frames at 48 kHz).
 void SpatialStreamPumpRun() {
   for (;;) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -22066,27 +22068,41 @@ bool DispatchAudio(const std::string& kind, uint32_t slot, FEXCore::Core::CPUSta
     case 9: // IsSpatialAudioStreamAvailable(streamUuid, auxiliaryInfo): available
       *result = 0;
       return true;
-    case 10: { // ActivateSpatialAudioStream(params, riid, out)
+    case 10: { // ActivateSpatialAudioStream(activationParams, riid, out)
       const uint64_t params = Arg(State, 1);
       const uint64_t out = Arg(State, 3);
       const uint64_t stream = HleObjectNewUnique("mmdevice.SpatialStream", 32);
       uint64_t event = 0;
+      uint16_t vt = 0;
+      uint64_t blob = 0;
       if (params != 0) {
-        GuestRead(params + 0x18, &event, sizeof(event));
+        GuestRead(params, &vt, sizeof(vt));
+        if (vt == 0x41) { // VT_BLOB: the params struct is behind pBlobData at +0x10
+          GuestRead(params + 0x10, &blob, sizeof(blob));
+          if (blob != 0) {
+            GuestRead(blob + 0x18, &event, sizeof(event));
+          }
+        }
       }
       if (out != 0) {
         Put64(out, stream);
       }
-      if (stream != 0 && event != 0) {
+      if (stream != 0) {
         {
           std::lock_guard Lock(Audio().Lock);
-          Audio().SpatialEvents[stream] = event;
+          Audio().SpatialRefs[stream] = 1;
+          if (event != 0) {
+            Audio().SpatialEvents[stream] = event;
+          }
         }
-        static std::once_flag pump_once;
-        std::call_once(pump_once, [] { std::thread(SpatialStreamPumpRun).detach(); });
+        if (event != 0) {
+          static std::once_flag pump_once;
+          std::call_once(pump_once, [] { std::thread(SpatialStreamPumpRun).detach(); });
+        }
       }
-      printf("      hle: spatial audio stream activated -> 0x%llx for %s event 0x%llx (params 0x%llx)\n",
+      printf("      hle: spatial audio stream activated -> 0x%llx for %s vt 0x%x blob 0x%llx event 0x%llx (params 0x%llx)\n",
              static_cast<unsigned long long>(stream), GuestGuidText(Arg(State, 2)).c_str(),
+             static_cast<unsigned>(vt), static_cast<unsigned long long>(blob),
              static_cast<unsigned long long>(event), static_cast<unsigned long long>(params));
       fflush(stdout);
       *result = stream != 0 ? 0 : 0x8007000Eu;
@@ -22133,10 +22149,26 @@ bool DispatchAudio(const std::string& kind, uint32_t slot, FEXCore::Core::CPUSta
   }
   if (kind == "mmdevice.SpatialStream") {
     switch (slot) {
-    case 2: { // Release: the event goes with the stream
+    case 1: { // AddRef
       std::lock_guard Lock(Audio().Lock);
+      uint32_t& count = Audio().SpatialRefs[self];
+      if (count == 0) {
+        count = 1;
+      }
+      *result = ++count;
+      return true;
+    }
+    case 2: { // Release: the event goes when the last reference does
+      std::lock_guard Lock(Audio().Lock);
+      const auto found = Audio().SpatialRefs.find(self);
+      if (found != Audio().SpatialRefs.end() && found->second > 1) {
+        *result = --found->second;
+        return true;
+      }
+      Audio().SpatialRefs.erase(self);
       Audio().SpatialEvents.erase(self);
-      return false;
+      *result = 0;
+      return true;
     }
     case 3: // GetAvailableDynamicObjectCount(out)
       if (Arg(State, 1) != 0) {
@@ -30772,13 +30804,13 @@ static const TrapExpect kTrapExpect[] = {
     {0x4DA42A7, 5, {0x48, 0x8b, 0x44, 0x18, 0x08}},
     {0x4E5358B, 7, {0x48, 0x8b, 0x8e, 0x80, 0x08, 0x00, 0x00}},
     {0x4E53760, 7, {0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56}},
-    {0x4E53880, 6, {0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20}},
+    {0x4E53880, 7, {0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20}},
     {0x1903010, 6, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55}},
     {0x4E53EF0, 8, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54}},
     {0x3F470, 7, {0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20}},
     {0x3F890, 8, {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53}},
     {0x148D10, 8, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54}},
-    {0x56A8010, 7, {0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x90}},
+    {0x56A8010, 10, {0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x90, 0x00, 0x00, 0x00}},
     {0x146DE0, 8, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54}},
     {0x3F599A0, 8, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54}},
     {0x4E53610, 9, {0x41, 0x80, 0xbc, 0x24, 0xf4, 0x00, 0x00, 0x00, 0x00}},
@@ -30989,13 +31021,13 @@ static const EntryTrap kEntryTraps[] = {
     {0x141810, 9, "frame update 0x141810"},
     {0x5985820, 6, "frame pump 0x5985820"},
     {0x4E53760, 7, "waiter notify 0x4E53760", 5},
-    {0x4E53880, 6, "waiter dec 0x4E53880", 5},
+    {0x4E53880, 7, "waiter dec 0x4E53880", 5},
     {0x1903010, 6, "bucket append 0x1903010", 5},
     {0x4E53EF0, 8, "dispatcher 0x4E53EF0", 5},
     {0x3F470, 7, "mgr mark 0x3F470", 5},
     {0x3F890, 8, "mgr unmark 0x3F890", 5},
     {0x148D10, 8, "f4-zero 0x148D10", 5},
-    {0x56A8010, 7, "container factory 0x56A8010", 5},
+    {0x56A8010, 10, "container factory 0x56A8010", 5},
     {0x146DE0, 8, "f4-two 0x146DE0", 5},
     {0x3F599A0, 8, "f4-two 0x3F599A0", 5},
     {0x27CEC90, 6, "movie class init 0x27CEC90"},
