@@ -91,7 +91,7 @@ if ($Transport -ne 'reverse') {
             Write-Warning "USB tethering is up at $address but ${address}:${Port} does not answer; falling back to adb reverse."
         }
     } elseif ($Transport -eq 'tether') {
-        throw 'USB tethering is not up: enable it with `adb shell svc usb setFunctions tethering` or the USB tethering toggle.'
+        throw 'USB tethering is not up: enable it with `adb shell svc usb setFunctions rndis` or the USB tethering toggle.'
     }
 }
 

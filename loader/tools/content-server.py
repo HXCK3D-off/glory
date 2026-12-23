@@ -43,7 +43,7 @@ BIND = os.environ.get("CONTENT_BIND", "0.0.0.0")
 # against this root before a byte of it is sent. Without that, `GET
 # /../../../Users/<user>/secret.txt` is a file this process can read and would
 # stream.
-ROOT = os.path.realpath(DATA)
+ROOT = os.path.realpath(DATA).rstrip(os.sep)
 
 
 def resolve(path):
