@@ -5187,6 +5187,7 @@ fn publish_compile_progress() {
                 tracing::debug!(present = suboptimal_present, acquire = suboptimal, "suboptimal");
             }
             presented.map_err(|e| anyhow!("presenting: {e}"))?;
+            crate::bridge::frame_shown();
             if let Some(path) = std::env::var_os("VICTORY_SURFACE_DUMP")
                 && self.frames == 120
             {

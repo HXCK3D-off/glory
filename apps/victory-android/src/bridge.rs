@@ -142,6 +142,10 @@ unsafe extern "C" {
     /// What the handoff has done: how many lists the title closed with work in
     /// them, how many the host has taken and run, and how many are waiting now.
     fn victory_loader_frame_counts(offered: *mut u64, taken: *mut u64, waiting: *mut u64);
+    /// GDK_FRAME_SHOWN=1: a frame reached the screen. The loader releases the
+    /// semaphore the title's submit loop polls; it ignores the call unless the
+    /// flag is set.
+    fn victory_loader_frame_shown();
     /// Reads the guest's memory from the process that owns it. A bad address is
     /// a miss: taking a signal here would land in the loader's fault handler,
     /// which is written for the guest and retries the same instruction.
@@ -677,4 +681,11 @@ pub extern "system" fn Java_com_victory_android_Native_presentHeight(
     _class: *mut c_void,
 ) -> i64 {
     PRESENT_HEIGHT.load(Ordering::Relaxed) as i64
+}
+
+/// GDK_FRAME_SHOWN=1: a frame reached the screen. The loader releases the semaphore
+/// the title's submit loop polls; it ignores the call unless the flag is set. Called
+/// once per present, after `queue_present` returns `Ok`.
+pub fn frame_shown() {
+    unsafe { victory_loader_frame_shown() }
 }
