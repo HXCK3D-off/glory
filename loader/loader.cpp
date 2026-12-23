@@ -36106,6 +36106,18 @@ static size_t EmitSubmitCave(uint8_t* cave, uint8_t kind) {
     arm(&GArmPinned, &GArmPinnedFirst, &GArmPinnedPin, &GArmPinnedLast);
   } else if (kind == 9) {
     arm(&GArmLate, &GArmLateFirst, &GArmLatePin, &GArmLateLast);
+  } else if (kind == 12) {
+    // The constructor's object: rcx is the object being built. The displaced vmovups is copied
+    // after the cave (BuildSubmitTraps replays it for this kind), so the object is built intact.
+    count(&GConstructorHits);
+    slot(&GConstructorObject);
+    e({0x48, 0x89, 0x0E});                        // mov [rsi],rcx
+    slot(&GConstructorFirst);
+    e({0x48, 0x83, 0x3E, 0x00});
+    const size_t skip = n;
+    e({0x75, 0x00});
+    e({0x48, 0x89, 0x0E});
+    close_skip(skip);
   } else if (kind == 13) {
     count(&GRenderPhases);
   } else {
@@ -36162,7 +36174,7 @@ static bool BuildSubmitTraps(uint8_t* image, const Pe& pe) {
       NotePlant(trap.Name, "no-fit");
       continue;
     }
-    if (trap.Kind < 10) {
+    if (trap.Kind < 10 || trap.Kind == 12) {
       memcpy(cave + n, at, trap.Displaced);
       n += trap.Displaced;
     }
