@@ -17592,7 +17592,7 @@ std::atomic<bool> GDeviceCallbackFired {false};
 // there after making room instead of pushing it.
 const uint8_t GCallbackThunk[] = {
     0x48, 0x89, 0xcb,              // mov rbx, rcx
-    0x48, 0x83, 0xec, 0x28,        // sub rsp, 0x28
+    0x48, 0x83, 0xec, 0x38,        // sub rsp, 0x38
     0x48, 0x8b, 0x0b,              // mov rcx, [rbx]
     0x48, 0x8b, 0x53, 0x08,        // mov rdx, [rbx+8]
     0x4c, 0x8b, 0x43, 0x10,        // mov r8, [rbx+16]
@@ -17600,8 +17600,10 @@ const uint8_t GCallbackThunk[] = {
     0x48, 0x8b, 0x43, 0x20,        // mov rax, [rbx+32]
     0x48, 0x89, 0x44, 0x24, 0x20,  // mov [rsp+0x20], rax
     0x48, 0x8b, 0x43, 0x28,        // mov rax, [rbx+40]
+    0x48, 0x89, 0x44, 0x24, 0x28,  // mov [rsp+0x28], rax
+    0x48, 0x8b, 0x43, 0x30,        // mov rax, [rbx+48]
     0xff, 0xd0,                    // call rax
-    0x48, 0x83, 0xc4, 0x28,        // add rsp, 0x28
+    0x48, 0x83, 0xc4, 0x38,        // add rsp, 0x38
     0xc3,                          // ret
 };
 
@@ -17763,18 +17765,26 @@ void MaybeFireDeviceCallback() {
   GInputWrapper = wrapper;
   const uint64_t flag = 1; // bit 0 = added
   GInputFlag = flag;
-  words[0] = GInputOutStruct;
-  words[1] = device;
-  words[2] = wrapper;
-  words[3] = 0;
-  words[4] = flag;
-  words[5] = GDeviceCallbacks[0].Callback;
-  printf("input-delivery: arguments rcx=0x%llx (ignored by the callback) rdx=0x%llx (device) "
-         "r8=0x%llx (second object, AddRef through vtable+8) r9=0x0 flag=%llu (bit 0 = added, read by the "
-         "callback at [entry+0x28]) callback=0x%llx\n",
-         static_cast<unsigned long long>(GInputOutStruct), static_cast<unsigned long long>(device),
+  // The callback's own signature, read off VODKA's `register_device`: `(token, context, device,
+  // timestamp, current, previous)`. The title's context is the pointer it handed `register_device`,
+  // and it is the object the callback locks at `+0x5d0` -- the loader used to put the out struct in
+  // the token slot and the device in the context slot, so the title locked `device+0x5d0`, which is
+  // zero, and its wait path then took a semaphore slot from the title's own pool. That is why
+  // delivery parked the boot in 15 of 15 boots. The status is `STATUS_CONNECTED` (3), not 0x40000.
+  const uint64_t context = GDeviceCallbacks[0].Context;
+  words[0] = 0;                 // token: the title does not read it
+  words[1] = context;           // context: the title's own input manager
+  words[2] = device;            // device: a COM object, vtable+8 is AddRef
+  words[3] = 0;                 // timestamp
+  words[4] = 3;                 // current: STATUS_CONNECTED
+  words[5] = 0;                 // previous
+  words[6] = GDeviceCallbacks[0].Callback;
+  printf("input-delivery: arguments token=0 context=0x%llx device=0x%llx timestamp=0 current=3 "
+         "(STATUS_CONNECTED) previous=0 callback=0x%llx wrapper=0x%llx flag=%llu out=0x%llx\n",
+         static_cast<unsigned long long>(context), static_cast<unsigned long long>(device),
+         static_cast<unsigned long long>(GDeviceCallbacks[0].Callback),
          static_cast<unsigned long long>(wrapper), static_cast<unsigned long long>(flag),
-         static_cast<unsigned long long>(GDeviceCallbacks[0].Callback));
+         static_cast<unsigned long long>(GInputOutStruct));
   fflush(stdout);
   const uint64_t handle = StartGuestThread(reinterpret_cast<uint64_t>(page),
                                            reinterpret_cast<uint64_t>(words), 0x10000, 0, 0);
