@@ -3350,6 +3350,20 @@ fn dump_stages(key: u64, description: &[u8], read: Reader<'_>, stages: [(&str, u
         if wanted != "all" && wanted != keyed && wanted != stage {
             continue;
         }
+        // Double indirection for the vertex and pixel slots too: a pair that holds a pointer
+        // to a pointer reads as an address, not a magic.
+        {
+            let mut word = [0u8; 8];
+            if read(at, &mut word) {
+                let inner = u64::from_le_bytes(word);
+                let mut head = [0u8; 16];
+                let ok = inner != 0 && read(inner, &mut head);
+                tracing::info!(stage, at = format_args!("0x{at:x}"), len,
+                               inner = format_args!("0x{inner:x}"), read_ok = ok,
+                               head = %head.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+                               "GDK_DUMP_STAGE dereferenced a stage pair once");
+            }
+        }
         let declared = (len as usize).min(64 << 10);
         let mut body = vec![0u8; declared];
         if declared > 0 && read(at, &mut body) {
@@ -3391,6 +3405,20 @@ fn dump_stages(key: u64, description: &[u8], read: Reader<'_>, stages: [(&str, u
             );
             if at == 0 || len == 0 {
                 continue;
+            }
+            // Double indirection: if the pair holds a pointer to a pointer, the bytes at the
+            // pointer are an address, not a magic. Read the first word and the head it names.
+            {
+                let mut word = [0u8; 8];
+                if read(at, &mut word) {
+                    let inner = u64::from_le_bytes(word);
+                    let mut head = [0u8; 16];
+                    let ok = inner != 0 && read(inner, &mut head);
+                    tracing::info!(index, at = format_args!("0x{at:x}"), len,
+                                   inner = format_args!("0x{inner:x}"), read_ok = ok,
+                                   head = %head.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+                                   "GDK_DUMP_STAGE dereferenced an extra pair once");
+                }
             }
             let declared = (len as usize).min(64 << 10);
             let mut body = vec![0u8; declared];
