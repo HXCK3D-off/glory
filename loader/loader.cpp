@@ -7656,6 +7656,78 @@ void NoteCallCount(const std::string& key, uint64_t value) {
   PrintThreadActivity();
 }
 
+// GDK_CALL_TRACE=<path>: one line per import call to a file, so two boots can be
+// diffed call by call: monotonic microseconds since the first traced call, the
+// host thread id, the entry point, the first four arguments and the result. The
+// hottest CRT entries are skipped by default (GDK_CALL_TRACE_ALL keeps them,
+// GDK_CALL_TRACE_SKIP=a,b adds more); GDK_CALL_TRACE_LIMIT caps the lines.
+void NoteCallTrace(const std::string& module, const std::string& name, const uint64_t* args,
+                   uint64_t result, bool answered) {
+  static const std::string path = [] {
+    const char* p = getenv("GDK_CALL_TRACE");
+    return p == nullptr ? std::string() : std::string(p);
+  }();
+  if (path.empty()) {
+    return;
+  }
+  static const bool keep_all = getenv("GDK_CALL_TRACE_ALL") != nullptr;
+  static const uint64_t limit = [] {
+    const char* p = getenv("GDK_CALL_TRACE_LIMIT");
+    return p == nullptr ? uint64_t {0} : strtoull(p, nullptr, 0);
+  }();
+  static const std::vector<std::string> skip = [] {
+    std::vector<std::string> out;
+    if (!keep_all) {
+      out = {"VCRUNTIME140.dll!memset", "VCRUNTIME140.dll!memcpy", "VCRUNTIME140.dll!memmove",
+             "api-ms-win-core-profile-l1-1-0.dll!QueryPerformanceCounter",
+             "api-ms-win-crt-math-l1-1-0.dll!exp2f", "api-ms-win-crt-math-l1-1-0.dll!log10f",
+             "api-ms-win-crt-string-l1-1-0.dll!strcmp", "api-ms-win-crt-string-l1-1-0.dll!strlen",
+             "api-ms-win-crt-string-l1-1-0.dll!_strnicmp", "api-ms-win-crt-utility-l1-1-0.dll!qsort",
+             "api-ms-win-crt-stdio-l1-1-0.dll!__stdio_common_vsprintf"};
+    }
+    if (const char* extra = getenv("GDK_CALL_TRACE_SKIP")) {
+      std::string copy(extra);
+      for (char* token = strtok(copy.data(), ","); token != nullptr; token = strtok(nullptr, ",")) {
+        out.emplace_back(token);
+      }
+    }
+    return out;
+  }();
+  const std::string key = module + "!" + name;
+  for (const auto& entry : skip) {
+    if (entry == key) {
+      return;
+    }
+  }
+  static std::mutex lock;
+  static FILE* sink = nullptr;
+  static uint64_t lines = 0;
+  static const auto start = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> hold(lock);
+  if (sink == nullptr) {
+    sink = fopen(path.c_str(), "w");
+    if (sink == nullptr) {
+      return;
+    }
+    static char buffer[1 << 20];
+    setvbuf(sink, buffer, _IOFBF, sizeof(buffer));
+  }
+  if (limit != 0 && lines >= limit) {
+    return;
+  }
+  const uint64_t us = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
+  fprintf(sink, "%llu %llu %s 0x%llx 0x%llx 0x%llx 0x%llx -> 0x%llx%s\n",
+          static_cast<unsigned long long>(us), static_cast<unsigned long long>(gettid()), key.c_str(),
+          static_cast<unsigned long long>(args[0]), static_cast<unsigned long long>(args[1]),
+          static_cast<unsigned long long>(args[2]), static_cast<unsigned long long>(args[3]),
+          static_cast<unsigned long long>(result), answered ? "" : " (native)");
+  ++lines;
+  if ((lines & 0xFFF) == 0) {
+    fflush(sink);
+  }
+}
+
 std::recursive_mutex& TableLock() {
   static std::recursive_mutex lock;
   return lock;
@@ -33655,6 +33727,10 @@ public:
     NoteDispatch(&import, DispatchCaller(State));
     const auto call_started = std::chrono::steady_clock::now();
     const bool answered = Dispatch(import, State, &result);
+    {
+      const uint64_t trace_args[4] = {Arg(State, 0), Arg(State, 1), Arg(State, 2), Arg(State, 3)};
+      NoteCallTrace(import.Module, import.Name, trace_args, result, answered);
+    }
     for (int arg = 0; arg < 4; ++arg) {
       NotePlatformArg(import.Module, import.Name, DispatchCaller(State), Arg(State, arg), arg);
     }
