@@ -3433,6 +3433,36 @@ fn dump_stages(key: u64, description: &[u8], read: Reader<'_>, stages: [(&str, u
                 }
             }
         }
+        // The second (pointer, length) table at +0x160: six pairs whose sizes look like real
+        // programs (one is 3904 bytes). Dumped whole, with the head, so the bytes say what
+        // they are rather than the offset we assumed.
+        for index in 0..6usize {
+            let at = u64::from_le_bytes(
+                description[0x168 + index * 16..0x170 + index * 16]
+                    .try_into()
+                    .expect("eight bytes"),
+            );
+            let len = u64::from_le_bytes(
+                description[0x170 + index * 16..0x178 + index * 16]
+                    .try_into()
+                    .expect("eight bytes"),
+            );
+            if at == 0 || len == 0 || len > (64 << 20) {
+                continue;
+            }
+            let declared = (len as usize).min(64 << 10);
+            let mut body = vec![0u8; declared];
+            if read(at, &mut body) {
+                let path = dir.join(format!("state-0x{key:x}-second{index}.bin"));
+                match std::fs::write(&path, &body) {
+                    Ok(()) => tracing::info!(index, at = format_args!("0x{at:x}"), len, path = %path.display(),
+                                             head = %body.iter().take(16).map(|byte| format!("{byte:02x}")).collect::<String>(),
+                                             "GDK_DUMP_STAGE wrote a second-table pair"),
+                    Err(error) => tracing::warn!(error = %error, index, path = %path.display(),
+                                                 "GDK_DUMP_STAGE could not write a second-table pair"),
+                }
+            }
+        }
         // The same window starting 64 bytes before the pointer: a magic a few bytes either
         // side of it says the pointer is off by a small offset or one indirection shallow.
         if at >= 64 {
@@ -13385,6 +13415,24 @@ fn note_storage_contents(
             // stand-in (the state's own program could not be translated, so the host draws a
             // flat-colour fullscreen triangle) is not issued, so the frame shows what is
             // underneath it.
+            // `VICTORY_SKIP_BACKDROP=1`: a diagnostic, not a fix. The backdrop is the state
+            // whose own module draws a fullscreen triangle with no vertex input; it is drawn
+            // last and covers the frame, so skipping it shows what the title's draws produced.
+            if !made.input
+                && made.kind == "own"
+                && std::env::var("VICTORY_SKIP_BACKDROP").ok().as_deref() == Some("1")
+            {
+                static SKIPPED_BACKDROP: AtomicU64 = AtomicU64::new(0);
+                if SKIPPED_BACKDROP.fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        index = this_draw,
+                        target = format_args!("0x{resource:x}"),
+                        "backdrop-skip: this backdrop draw was not issued, by switch"
+                    );
+                }
+                continue;
+            }
             if made.stand_in && std::env::var("VICTORY_SKIP_STANDIN").ok().as_deref() == Some("1") {
                 static SKIPPED_STANDIN: AtomicU64 = AtomicU64::new(0);
                 if SKIPPED_STANDIN.fetch_add(1, Ordering::Relaxed) < 8 {
