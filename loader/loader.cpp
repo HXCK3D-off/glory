@@ -21672,12 +21672,40 @@ struct AudioState {
   std::unordered_map<uint64_t, AudioClientState> Clients;
   std::unordered_map<uint64_t, uint64_t> Allocations;
   std::unordered_map<uint64_t, uint64_t> SpatialBuffers;
+  std::unordered_map<uint64_t, uint64_t> SpatialEvents;
   uint64_t FramesRendered {};
 };
 
 AudioState& Audio() {
   static AudioState state;
   return state;
+}
+
+// The spatial stream's event: the title's spatial init creates it (CreateEventA at 0x1e7faf8)
+// and passes it in the activation params at +0x18 to ActivateSpatialAudioStream. The params
+// struct is SpatialAudioObjectRenderStreamActivationParams as the title builds it at
+// 0x1e7fb35..0x1e7fb72: Format +0x00, StaticObjectTypeMask +0x08, MinDynamicObjectCount +0x0c,
+// MaxDynamicObjectCount +0x10, Category +0x14, EventHandle +0x18, NotifyObject +0x20. The
+// title's pump (0x43ade50) waits on that event with a 100 ms timeout and resets and rebuilds
+// the whole chain when it times out; its render thread (0x43ae310) waits on the same event and
+// fills the buffer when it is signalled. Nothing else signals it, so the loader does, every
+// 10 ms (480 frames at 48 kHz).
+void SpatialStreamPumpRun() {
+  for (;;) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    std::vector<uint64_t> events;
+    {
+      std::lock_guard Lock(Audio().Lock);
+      for (const auto& entry : Audio().SpatialEvents) {
+        if (entry.second != 0) {
+          events.push_back(entry.second);
+        }
+      }
+    }
+    for (const uint64_t event : events) {
+      SignalEvent(static_cast<int>(event));
+    }
+  }
 }
 
 // A GUID as the title passes it: sixteen bytes in the guest's memory, compared
@@ -22039,13 +22067,27 @@ bool DispatchAudio(const std::string& kind, uint32_t slot, FEXCore::Core::CPUSta
       *result = 0;
       return true;
     case 10: { // ActivateSpatialAudioStream(params, riid, out)
+      const uint64_t params = Arg(State, 1);
       const uint64_t out = Arg(State, 3);
       const uint64_t stream = HleObjectNewUnique("mmdevice.SpatialStream", 32);
+      uint64_t event = 0;
+      if (params != 0) {
+        GuestRead(params + 0x18, &event, sizeof(event));
+      }
       if (out != 0) {
         Put64(out, stream);
       }
-      printf("      hle: spatial audio stream activated -> 0x%llx for %s\n",
-             static_cast<unsigned long long>(stream), GuestGuidText(Arg(State, 2)).c_str());
+      if (stream != 0 && event != 0) {
+        {
+          std::lock_guard Lock(Audio().Lock);
+          Audio().SpatialEvents[stream] = event;
+        }
+        static std::once_flag pump_once;
+        std::call_once(pump_once, [] { std::thread(SpatialStreamPumpRun).detach(); });
+      }
+      printf("      hle: spatial audio stream activated -> 0x%llx for %s event 0x%llx (params 0x%llx)\n",
+             static_cast<unsigned long long>(stream), GuestGuidText(Arg(State, 2)).c_str(),
+             static_cast<unsigned long long>(event), static_cast<unsigned long long>(params));
       fflush(stdout);
       *result = stream != 0 ? 0 : 0x8007000Eu;
       return true;
@@ -22091,6 +22133,11 @@ bool DispatchAudio(const std::string& kind, uint32_t slot, FEXCore::Core::CPUSta
   }
   if (kind == "mmdevice.SpatialStream") {
     switch (slot) {
+    case 2: { // Release: the event goes with the stream
+      std::lock_guard Lock(Audio().Lock);
+      Audio().SpatialEvents.erase(self);
+      return false;
+    }
     case 3: // GetAvailableDynamicObjectCount(out)
       if (Arg(State, 1) != 0) {
         Put32(Arg(State, 1), 32);
@@ -27074,8 +27121,9 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
         return true;
       case 15: { // XNetworkingGetConnectivityHint(XNetworkingConnectivityHint* hint)
         // Three uint32 fields and four bools, sixteen bytes. Default: the offline
-        // console of the native path -- level None (1), cost Unknown (0), stack
-        // initialized. GDK_NET_HINT names the other answers for a measurement and is
+        // console of the native path -- level LocalAccess (2), cost Unknown (0), stack
+        // initialized: the stack is up, the local network is reachable, the internet is
+        // not. GDK_NET_HINT names the other answers for a measurement and is
         // inert when unset: `uninitialized` (level Unknown, not initialized),
         // `internet` (InternetAccess, unrestricted, IEEE80211) and `off`, which
         // returns E_NOTIMPL as this loader did before the class was served.
@@ -27091,7 +27139,7 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
           *result = ENotImpl;
           return true;
         }
-        uint32_t level = 1;       // None: the stack is up, nothing is reachable
+        uint32_t level = 2;       // LocalAccess: the stack is up, the local network is reachable, the internet is not
         uint32_t cost = 0;        // Unknown
         uint32_t iana = 0;
         uint32_t initialized = 1;
