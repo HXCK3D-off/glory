@@ -36534,9 +36534,11 @@ void OnSignal(int sig, siginfo_t* info, void* context) {
   // GThread names, and that is only the main thread unless this says otherwise.
   {
     const long host_thread = static_cast<long>(syscall(SYS_gettid));
+    bool named = false;
     for (const auto& other : GuestThreads()) {
       if (other && other->State != nullptr && other->HostTid == static_cast<uint64_t>(host_thread)) {
         GThread = other->State;
+        named = true;
         printf("loader: thread %u%s%s faulted\n", other->Id, other->Name.empty() ? "" : " \"",
                other->Name.empty() ? "" : other->Name.c_str());
         if (GContext != nullptr && GThread != nullptr && GThread->CurrentFrame != nullptr) {
@@ -36547,6 +36549,15 @@ void OnSignal(int sig, siginfo_t* info, void* context) {
         }
         break;
       }
+    }
+    // The initial thread is not in GuestThreads(): GThread is its state, so a fault on it can
+    // still be mapped back to the guest instruction that faulted.
+    if (!named && GMainHostTid.load(std::memory_order_relaxed) == host_thread && GContext != nullptr &&
+        GThread != nullptr && GThread->CurrentFrame != nullptr) {
+      const uint64_t guest = GContext->RestoreRIPFromHostPC(GThread, pc);
+      printf("loader: fault guest: main thread pc 0x%llx -> guest 0x%llx (rva 0x%llx)\n",
+             static_cast<unsigned long long>(pc), static_cast<unsigned long long>(guest),
+             static_cast<unsigned long long>(guest >= GImageBase ? guest - GImageBase : guest));
     }
   }
   // The read census's pages first: they are armed on purpose, and a fault on one of them is the
