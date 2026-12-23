@@ -161,6 +161,9 @@ pub fn screen_transform(words: &[u32], extent: (u32, u32)) -> Result<Vec<u32>, S
     if stores.is_empty() {
         return Err(ScreenEditError::NoStore);
     }
+    if stores.len() == 4 {
+        return screen_transform_scalars(header, bound, list, float_type, &rooted, &stores, extent);
+    }
     if stores.len() > 1 {
         return Err(ScreenEditError::SeveralStores(stores.len()));
     }
@@ -245,6 +248,91 @@ pub fn screen_transform(words: &[u32], extent: (u32, u32)) -> Result<Vec<u32>, S
 
     let _ = (variables, c_zero);
     Ok(assemble(&header, bound, &list))
+}
+
+/// The four-scalar-store form of the same transform: the translator emits one store per component into the
+/// position variable (`SV_Position[0..3]`), so the transform is inserted on the x and y stores alone and z and
+/// w are left as they are. The arithmetic is the vec4 form's: `x' = x*2/W - 1`, `y' = 1 - y*2/H`.
+fn screen_transform_scalars(
+    header: Vec<u32>,
+    bound: u32,
+    mut list: Vec<(u16, Vec<u32>)>,
+    float_type: u32,
+    rooted: &[u32],
+    stores: &[usize],
+    extent: (u32, u32),
+) -> Result<Vec<u32>, ScreenEditError> {
+    let mut constants: Vec<(u32, u32)> = Vec::new();
+    for (opcode, operands) in &list {
+        if *opcode == OP_CONSTANT && operands.len() >= 3 {
+            constants.push((operands[1], operands[2]));
+        }
+    }
+    let mut component: [Option<(usize, u32)>; 4] = [None; 4];
+    for &store in stores {
+        let pointer = list[store].1[0];
+        let value = *list[store].1.get(1).ok_or(ScreenEditError::NoStore)?;
+        let chain = list.iter().find(|(opcode, operands)| {
+            (*opcode == OP_ACCESS_CHAIN || *opcode == OP_IN_BOUNDS_ACCESS_CHAIN)
+                && operands.len() >= 4
+                && operands[1] == pointer
+                && rooted.contains(&operands[2])
+        });
+        let Some((_, operands)) = chain else { continue };
+        let Some(&(_, index)) = constants.iter().find(|(id, _)| *id == operands[3]) else { continue };
+        if index < 4 {
+            component[index as usize] = Some((store, value));
+        }
+    }
+    let (sx, x_value) = component[0].ok_or(ScreenEditError::NoStore)?;
+    let (sy, y_value) = component[1].ok_or(ScreenEditError::NoStore)?;
+    let value_type = |id: u32| -> Option<u32> {
+        list.iter()
+            .find(|(opcode, operands)| produces_value(*opcode) && operands.len() >= 2 && operands[1] == id)
+            .map(|(_, operands)| operands[0])
+    };
+    let (x_type, y_type) = (value_type(x_value), value_type(y_value));
+    if x_type != Some(float_type) || y_type != Some(float_type) {
+        return Err(ScreenEditError::NotFloat(String::from("the stored components are not f32")));
+    }
+    let ids: Vec<u32> = (bound..bound + 7).collect();
+    let (c_scale_x, c_scale_y, c_one, t_x, v_x, t_y, v_y) =
+        (ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6]);
+    let scale_x = (2.0f32 / extent.0 as f32).to_bits();
+    let scale_y = (2.0f32 / extent.1 as f32).to_bits();
+    let one = 1.0f32.to_bits();
+    let insert_at = list
+        .iter()
+        .position(|(opcode, _)| *opcode == OP_FUNCTION)
+        .ok_or(ScreenEditError::NoFunction)?;
+    let constants_list = vec![
+        (OP_CONSTANT, vec![float_type, c_scale_x, scale_x]),
+        (OP_CONSTANT, vec![float_type, c_scale_y, scale_y]),
+        (OP_CONSTANT, vec![float_type, c_one, one]),
+    ];
+    for (offset, entry) in constants_list.into_iter().enumerate() {
+        list.insert(insert_at + offset, entry);
+    }
+    let (sx, sy) = (sx + 3, sy + 3);
+    list[sx].1[1] = v_x;
+    list[sy].1[1] = v_y;
+    let x_body = vec![
+        (OP_F_MUL, vec![float_type, t_x, x_value, c_scale_x]),
+        (OP_F_SUB, vec![float_type, v_x, t_x, c_one]),
+    ];
+    let y_body = vec![
+        (OP_F_MUL, vec![float_type, t_y, y_value, c_scale_y]),
+        (OP_F_SUB, vec![float_type, v_y, c_one, t_y]),
+    ];
+    // The later store's instructions go in first so the earlier store's index stays valid.
+    let (first, second) = if sx < sy { ((sx, x_body), (sy, y_body)) } else { ((sy, y_body), (sx, x_body)) };
+    for (offset, entry) in second.1.into_iter().enumerate() {
+        list.insert(second.0 + offset, entry);
+    }
+    for (offset, entry) in first.1.into_iter().enumerate() {
+        list.insert(first.0 + offset, entry);
+    }
+    Ok(assemble(&header, bound + 7, &list))
 }
 
 /// Remove the initialiser from every `Function`-storage variable, and change nothing else.
@@ -1688,8 +1776,12 @@ fn produces_value(opcode: u16) -> bool {
             | OP_F_REM
             | OP_F_NEGATE
             | OP_SELECT
+            | 95
             | 113
+            | 128
             | 130
+            | 132
+            | 194
             | 151
             | 166
             | 167
@@ -1715,7 +1807,7 @@ fn carries_no_result(opcode: u16) -> bool {
     matches!(
         opcode,
         5 | 6 | 7 | 10 | 11 | 12 | 14 | 15 | 16 | 17 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30
-            | 31 | 32 | 33 | 54 | 56 | 59 | 62 | 71 | 72 | 194 | 246 | 247 | 248 | 249 | 250 | 251 | 252 | 253
+            | 31 | 32 | 33 | 54 | 56 | 59 | 62 | 71 | 72 | 246 | 247 | 248 | 249 | 250 | 251 | 252 | 253
             | 254
     )
 }
@@ -2212,6 +2304,45 @@ mod tests {
         list.push((OP_STORE, vec![5, 7]));
         let words = assemble(&[0x0723_0203, 0x0001_0000, 0, 16, 0], 16, &list);
         assert_eq!(position_source(&words), PositionSource::Attribute);
+    }
+
+    /// The four-scalar-store form the translator emits for the title's own vertex stages: one store per
+    /// component into `SV_Position[0..3]`. The transform must land on the x and y stores, leave z and w
+    /// alone, and the module must still walk to its position source.
+    #[test]
+    fn the_scalar_store_form_is_transformed() {
+        let root = std::env::var("XBOX51_MODULES").unwrap_or_else(|_| "C:/Users/felix/.capy/work/xbox30".to_owned());
+        let mut checked = 0;
+        for (name, expected) in [
+            ("own-vs.spv", PositionSource::Descriptor),
+            ("blit-vs.spv", PositionSource::Attribute),
+        ] {
+            let Some(words) = read(&format!("{root}/{name}")) else { continue };
+            assert_eq!(position_source(&words), expected, "{name}: the position source");
+            let edited = screen_transform(&words, (3840, 2160)).expect("the scalar form was refused");
+            assert_eq!(edited[3], words[3] + 7, "{name}: the bound does not cover the seven new ids");
+            let before = instructions(&words);
+            let after = instructions(&edited);
+            assert_eq!(after.len(), before.len() + 7, "{name}: the edit did not add seven instructions");
+            let stores = |list: &[(u16, Vec<u32>)]| {
+                list.iter()
+                    .filter(|(opcode, operands)| *opcode == OP_STORE && operands.len() >= 2)
+                    .map(|(_, operands)| (operands[0], operands[1]))
+                    .collect::<Vec<_>>()
+            };
+            let (was, now) = (stores(&before), stores(&after));
+            assert_eq!(was.len(), now.len(), "{name}: the edit changed the number of stores");
+            let changed: Vec<usize> = was
+                .iter()
+                .zip(now.iter())
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .map(|(index, _)| index)
+                .collect();
+            assert_eq!(changed.len(), 2, "{name}: the edit must change exactly the x and y stores");
+            checked += 1;
+        }
+        assert!(checked > 0, "no scalar-store module was available to check");
     }
 
     #[test]

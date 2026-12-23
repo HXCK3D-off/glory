@@ -552,6 +552,7 @@ pub fn stand_in_pixel_vertex(
     width: f32,
     height: f32,
     vertex_inputs: &[(u32, u32)],
+    vertex_outputs: &[(u32, u32)],
     pixel_inputs: &[(u32, u32)],
 ) -> Result<(Vec<u32>, String), String> {
     let ty = |components: u32| match components {
@@ -565,7 +566,10 @@ pub fn stand_in_pixel_vertex(
         .map(|(_, components)| *components)
         .unwrap_or(4);
     let mut parameters = String::new();
-    for (location, components) in vertex_inputs.iter().filter(|(location, _)| *location != 0) {
+    // The varyings the fragment reads are the parameters this stage forwards, whatever the vertex module
+    // takes as attributes: a vertex stage that fetches its data from a texel buffer declares no input
+    // attribute at all and still writes the varying the fragment stage reads.
+    for (location, components) in pixel_inputs.iter().filter(|(location, _)| *location != 0) {
         parameters.push_str(&format!(
             ",\n  @location({location}) a{location}: {}",
             ty(*components)
@@ -597,15 +601,24 @@ pub fn stand_in_pixel_vertex(
             decoded(*components)
         } else if *location == 0 {
             format!("vec4<f32>(p0.xyz, 1.0)")
-        } else if vertex_inputs.iter().any(|(at, _)| at == location) {
+        } else if vertex_inputs.iter().any(|(at, _)| at == location)
+            || vertex_outputs.iter().any(|(at, _)| at == location)
+        {
             format!("a{location}")
         } else {
             // A varying the fragment stage reads and this control cannot supply is refused by name rather than filled
             // with zero: a zero varying and a fragment stage that writes nothing look identical in the image, and a
-            // control that starves the stage it is meant to test proves nothing about it.
+            // control that starves the stage it is meant to test proves nothing about it. The vertex module's
+            // outputs are checked beside its inputs: a stage that fetches its data from a texel buffer declares no
+            // input attribute and still writes the varying the fragment reads.
             return Err(format!(
-                "varying=missing location={location} (fragment declares {location}:{components}, the state's vertex module declares {})",
+                "varying=missing location={location} (fragment declares {location}:{components}, the state's vertex module declares inputs {} outputs {})",
                 vertex_inputs
+                    .iter()
+                    .map(|(at, count)| format!("{at}:{count}"))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                vertex_outputs
                     .iter()
                     .map(|(at, count)| format!("{at}:{count}"))
                     .collect::<Vec<_>>()
@@ -1309,6 +1322,19 @@ mod tests {
         let (words, _) = stand_in_pixel([0.4, 0.5, 0.6], &[]).expect("a stand-in");
         assert!(inputs(&words).is_empty());
         assert_eq!(outputs(&words), vec![(0, 4)]);
+    }
+
+    #[test]
+    fn the_pixel_vertex_control_reads_the_vertex_modules_outputs() {
+        // The own state's vertex module declares no input attribute and writes TEXCOORD at location 1; the
+        // fragment reads location 1. The control must build for that interface, not refuse it as missing.
+        let (words, entry) = stand_in_pixel_vertex(3840.0, 2160.0, &[], &[(1, 4)], &[(1, 4)])
+            .expect("the control refused a varying the vertex module writes");
+        assert_eq!(entry, "vs_main");
+        assert_eq!(inputs(&words), vec![(0, 4), (1, 4)]);
+        assert_eq!(outputs(&words), vec![(1, 4)]);
+        let refused = stand_in_pixel_vertex(3840.0, 2160.0, &[], &[], &[(1, 4)]);
+        assert!(refused.is_err(), "a varying neither declared nor written must still be refused");
     }
 }
 

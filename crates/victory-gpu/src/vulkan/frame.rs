@@ -9575,6 +9575,7 @@ fn note_storage_contents(
                                 read,
                                 sites,
                                 true,
+                                extent,
                             )
                         } {
                             Ok(made) => {
@@ -9619,6 +9620,7 @@ fn note_storage_contents(
                                             read,
                                             sites,
                                             false,
+                                            extent,
                                         )
                                     }
                                 {
@@ -16407,6 +16409,7 @@ fn note_storage_contents(
         read: Reader<'_>,
         sites: Sites<'_>,
         record_programs: bool,
+        extent: vk::Extent2D,
     ) -> Result<Built> {
         // Uploads recorded by this build belong to this build: a state that fails and
         // is rebuilt with stand-ins must not hand its images to the next state's key.
@@ -18618,6 +18621,7 @@ fn note_storage_contents(
                 })
                 .unwrap_or((3840.0, 2160.0));
             let declared = super::interface::inputs(&vertex_words);
+            let declared_outputs = super::interface::outputs(&vertex_words);
             // `VICTORY_VS_PIXEL=attr`: the vertex stage PB20 painted with, unchanged except for how the position is
             // computed - no varyings at all, exactly as the arm that painted wrote none, and the attribute stream
             // transformed instead of a constant full-screen triangle. The interface is therefore byte-identical to a
@@ -18628,7 +18632,7 @@ fn note_storage_contents(
             } else {
                 super::interface::inputs(&pixel_words)
             };
-            match super::interface::stand_in_pixel_vertex(width, height, &declared, &written) {
+            match super::interface::stand_in_pixel_vertex(width, height, &declared, &declared_outputs, &written) {
                 Ok((words, entry)) => {
                     static PIXEL_VS: AtomicU64 = AtomicU64::new(0);
                     if PIXEL_VS.fetch_add(1, Ordering::Relaxed) < 24 {
@@ -18701,7 +18705,54 @@ fn note_storage_contents(
                 }
             }
         } else {
-            (vertex_words, vertex_entry)
+            // The title's vertex stages export the position unchanged with `w = 1.0`: the console's wrapper did
+            // the pixel-to-clip transform and our translation replaced it. Any vertex stage of the title's whose
+            // position comes from the title's own vertex data (the attribute stream, a texel buffer, the vertex
+            // index) is therefore in pixel coordinates, and gets the console's transform inserted before the
+            // store into `BuiltIn Position` — no flag. A stage whose position is a constant (this host's own
+            // full-screen triangle) or that the walk cannot classify is left alone.
+            let source = super::screen::position_source(&vertex_words);
+            let ours = vertex_stood_in
+                || vs_standin()
+                || std::env::var("VICTORY_FORCE_STANDIN_VERTEX").ok().as_deref() == Some("1");
+            if ours
+                || matches!(
+                    source,
+                    super::screen::PositionSource::Constant | super::screen::PositionSource::Unknown
+                )
+            {
+                (vertex_words, vertex_entry)
+            } else {
+                let before = block_hash(&vertex_words);
+                match super::screen::screen_transform(&vertex_words, (extent.width, extent.height)) {
+                    Ok(edited) => {
+                        tracing::warn!(
+                            state = format_args!("0x{key:x}"),
+                            applied = "yes",
+                            source = source.name(),
+                            extent = format_args!("{}x{}", extent.width, extent.height),
+                            module_words = vertex_words.len(),
+                            edited_words = edited.len(),
+                            before = format_args!("fnv:0x{before:016x}"),
+                            edited = format_args!("fnv:0x{:016x}", block_hash(&edited)),
+                            transform = "x*2/W-1, 1-y*2/H, z, w",
+                            "vs-auto: the title's own vertex stage with the console's screen transform inserted"
+                        );
+                        (edited, vertex_entry)
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            state = format_args!("0x{key:x}"),
+                            applied = "no",
+                            source = source.name(),
+                            module = format_args!("fnv:0x{before:016x}"),
+                            reason = ?error,
+                            "vs-auto: the transform refused, and this state's draw runs on the untransformed stage"
+                        );
+                        (vertex_words, vertex_entry)
+                    }
+                }
+            }
         };
         // after `SV_Position`, so a state whose vertex module writes Locations 1 and 2 paired
         // with a stand-in pixel shader reading Location 0 is an interface no driver builds --
