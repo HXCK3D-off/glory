@@ -462,6 +462,8 @@ static void FactoryCallCensus(long long at);
 // the enqueue arm that a second thread reads, so it is a function rather than an inline print.
 void PrintQueueCensus(long long at);
 
+static void ReportLastCalls(FILE* out);
+static void DescribeAllThreads(long long at);
 static void PrintSetCensus(long long at) {
   {
     std::lock_guard<std::mutex> hold(GSetCensusLock);
@@ -481,6 +483,10 @@ static void PrintSetCensus(long long at) {
   printf("platform-census: at=%llds args_seen=%llu printed=%llu\n", at,
          static_cast<unsigned long long>(GPlatformArgs.load(std::memory_order_relaxed)),
          static_cast<unsigned long long>(GPlatformSaid.load(std::memory_order_relaxed)));
+  // `GDK_LAST=1` also dumps the ring to stdout, because the report file it was written for is an
+  // argument the app never passes: a switch that prints nothing is not a measurement.
+  ReportLastCalls(stdout);
+  DescribeAllThreads(at);
   printf("platform-serve: at=%llds armed=%s asks=%llu bytes=%llu\n", at,
          PlatformServeArmed() ? "yes" : "no",
          static_cast<unsigned long long>(GServedAsks.load(std::memory_order_relaxed)),
@@ -6180,6 +6186,33 @@ static void ReportQueueSlots() {
 }
 
 // The summary, at every 30 s census: ranked by the time spent waiting, with the stalled ones named.
+// One line per thread that has made a call, at the moment the census runs: what it is waiting on, the
+// handle, the origin, whether it was released, and how long it has been there. The poll loop is one
+// thread; the state change it waits for is produced by another, or it is not produced at all.
+static void DescribeAllThreads(long long at) {
+  printf("thread-table: at=%llds one line per thread that has made a call\n", at);
+  long seen[128] {};
+  size_t count = 0;
+  for (auto& slot : GActivity) {
+    const long tid = slot.HostTid.load(std::memory_order_relaxed);
+    if (tid == 0) {
+      continue;
+    }
+    bool known = false;
+    for (size_t i = 0; i < count; ++i) {
+      if (seen[i] == tid) {
+        known = true;
+        break;
+      }
+    }
+    if (known || count >= 128) {
+      continue;
+    }
+    seen[count++] = tid;
+    DescribeGuestThread("thread", tid, at);
+  }
+}
+
 static void WaitLedgerSummary(long long at) {
   ReportRecordCensus(0);
   printf("list-path-census: closes=%llu offers=%llu draws_offered=%llu executes=%llu deepest=%llu takes=%llu "
@@ -27569,6 +27602,75 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
       }
       *result = 0x838A0003u; // READING_NOT_FOUND: no reading, and the out slot is null
       return true;
+    }
+    // Five provider calls the log names as unimplemented, answered as VODKA answers them. Each is a
+    // "nothing to wait for" answer: the title needs the call to succeed, not to be notified.
+    if (import.Module == "xgameruntime.QueryApiImpl") {
+      const uint64_t a1 = Arg(State, 1);
+      const uint64_t a2 = Arg(State, 2);
+      const uint64_t a3 = Arg(State, 3);
+      const uint64_t a4 = Arg(State, 4);
+      if (slot == 33) {
+        // xuser register: the user change event. VODKA hands back a token and never delivers an event;
+        // the title needs the call to succeed, not a notification.
+        if (a4 != 0) {
+          Put64(a4, 1);
+        }
+        printf("      hle: xuser register -> token 1, no change event is ever delivered\n");
+        fflush(stdout);
+        *result = 0;
+        return true;
+      }
+      if (slot == 39) {
+        // xpackage enumerate: titles enumerate content packages (kind 1); there are none.
+        printf("      hle: xpackage enumerate kind=%llu -> S_OK, none installed\n",
+               static_cast<unsigned long long>(a1));
+        fflush(stdout);
+        *result = 0;
+        return true;
+      }
+      if (slot == 9) {
+        // storage path: the folder the title's storage lives in, as a string.
+        const char* folder = "D:\\";
+        const size_t len = strlen(folder);
+        const uint64_t size = a1;
+        const uint64_t buffer = a2;
+        const uint64_t used = a3;
+        if (buffer != 0 && size > len) {
+          for (size_t at = 0; at < len; ++at) {
+            Put8(buffer + at, static_cast<uint8_t>(folder[at]));
+          }
+          Put8(buffer + len, 0);
+        }
+        if (used != 0) {
+          Put64(used, len + 1);
+        }
+        printf("      hle: storage path -> \"%s\"\n", folder);
+        fflush(stdout);
+        *result = buffer != 0 && size > len ? 0 : 0x80004005u;
+        return true;
+      }
+      if (slot == 15) {
+        // speech create: a synthesizer object. Nothing is spoken offline, so the object answers
+        // nothing and every call on it succeeds.
+        const uint64_t object = HleObjectNew("XSpeechSynthesizer", 32);
+        if (a1 != 0) {
+          Put64(a1, object);
+        }
+        printf("      hle: speech create -> 0x%llx\n", static_cast<unsigned long long>(object));
+        fflush(stdout);
+        *result = object ? 0 : 0x80004005u;
+        return true;
+      }
+      if (slot == 4) {
+        // display try_enable_hdr: 2 is disabled (SDR). VODKA answers 1 only when the host display is
+        // in HDR, and this port presents SDR.
+        printf("      hle: display try_enable_hdr preference=%llu -> 2 (SDR)\n",
+               static_cast<unsigned long long>(a1));
+        fflush(stdout);
+        *result = 2;
+        return true;
+      }
     }
     // An unimplemented method reports that it is unimplemented. S_OK from a
     // method nobody wrote is a promise about an out-parameter that stays null,
