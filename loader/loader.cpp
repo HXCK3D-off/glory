@@ -4529,6 +4529,7 @@ void Put32(uint64_t at, uint32_t value);
 // `0x10000000068`, five times in one evening.
 bool StoreGuestGuarded(uint64_t at, const void* bytes, size_t length);
 void Put16(uint64_t at, uint16_t value);
+void Put8(uint64_t at, uint8_t value);
 // The file census, printed from the thread GDK_IO_CENSUS starts, which is created
 // before the census itself is defined.
 void PrintFileCensus(FILE* out, long long at);
@@ -8951,6 +8952,7 @@ struct SystemTime {
 void Put64(uint64_t at, uint64_t value);
 void Put32(uint64_t at, uint32_t value);
 void Put16(uint64_t at, uint16_t value);
+void Put8(uint64_t at, uint8_t value);
 
 uint64_t ScratchNext {};
 
@@ -17620,6 +17622,11 @@ static std::atomic<int> GInputSignals {0};
 // Part 129: the device object the callback AddRefs before it does anything else. If this answers
 // zero a checking callback bails out, which is the shape the last window showed: no slot-3 call.
 static std::atomic<uint64_t> GInputRefCount {1};
+// The synthetic press. A reading is an object with a 25-slot vtable, and the title reaches it
+// through `GetCurrentReading`; the press is one poll with the A bit set, not a held button.
+static uint64_t GInputReading {};
+static std::atomic<uint64_t> GInputReadingSequence {0};
+static std::atomic<uint32_t> GInputReadingButtons {0};
 static std::atomic<uint64_t> GInputRefSaid {0};
 // Part 130: the callback stores its third argument at frame+0x20 and AddRefs it through vtable+8
 // before it does anything else (rva 0x2211d16 `mov rax,[rdx]`), so that argument is an object.
@@ -26380,6 +26387,191 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
       *result = handle != 0 ? 0 : 0x80004005u; // E_FAIL
       return true;
     }
+    // VODKA's `xuser.rs`, ported: one offline local user, signed in, never a guest, every privilege.
+    // The provider ids are the ones its headers carry and the answers are its answers. The async pair
+    // (`AddUser` begin and result) is the one part that is not a translation: this loader has no XAsync
+    // state machine, so it reports E_NOTIMPL rather than completing a block it cannot complete.
+    if (import.Module == "xgameruntime.QueryApiImpl" && slot == 29) {
+      const uint64_t id = Arg(State, 1);
+      const uint64_t out = Arg(State, 2);
+      static const uint8_t kUserProvider[16] = {0x77,0xd1,0xac,0x01,0xf9,0x91,0x63,0x47,0xa3,0x8e,0xcc,0xbb,0x55,0xce,0x32,0xe0};
+      static const uint8_t kUserIid[16] = {0x48,0xf9,0x9b,0xeb,0xdc,0x18,0x82,0x4d,0xbb,0xcc,0x40,0xe0,0xa8,0x09,0xc4,0xc0};
+      static const uint8_t kGamertagIid[16] = {0xc0,0xfa,0xf4,0xce,0x76,0x76,0x94,0x4a,0xa1,0x19,0x4c,0x43,0xf9,0xeb,0x5b,0x74};
+      static const uint8_t kDeviceProvider[16] = {0x97,0x49,0x82,0x7d,0xdc,0x10,0xab,0x45,0x86,0xb7,0x27,0x37,0x76,0x7c,0x0b,0xf1};
+      static const uint8_t kDeviceIid[16] = {0x56,0xa9,0xc6,0x0c,0xe1,0xe7,0xdf,0x4f,0x93,0x41,0x9d,0x5d,0xa6,0x49,0xeb,0xc8};
+      uint8_t asked[16] {};
+      const bool read = id != 0 && GuestRead(id, asked, sizeof(asked));
+      const auto same = [&](const uint8_t* want) {
+        return read && memcmp(asked, want, sizeof(asked)) == 0;
+      };
+      const char* user_kind = nullptr;
+      if (same(kUserProvider) || same(kUserIid)) {
+        user_kind = "XUser";
+      } else if (same(kGamertagIid)) {
+        user_kind = "XUserGamertag";
+      } else if (same(kDeviceProvider) || same(kDeviceIid)) {
+        user_kind = "XUserDevices";
+      }
+      if (user_kind != nullptr) {
+        const uint64_t object = HleObjectNew(user_kind, 64);
+        if (out) {
+          Put64(out, object);
+        }
+        printf("      hle: QueryApiImpl slot 29 asked for %s id=%s -> 0x%llx (the user provider)\n",
+               user_kind, GuidText(id).c_str(), static_cast<unsigned long long>(object));
+        fflush(stdout);
+        *result = object ? 0 : 0x80004005u;
+        return true;
+      }
+    }
+    // The user object's own slots, in VODKA's vtable order.
+    if (import.Module == "XUser" || import.Module == "XUserGamertag" || import.Module == "XUserDevices") {
+      const uint64_t user = 0x1ull; // the one user; its handle is its own address
+      const uint64_t a1 = Arg(State, 1);
+      const uint64_t a2 = Arg(State, 2);
+      const uint64_t a3 = Arg(State, 3);
+      const uint64_t a4 = Arg(State, 4);
+      const uint64_t a5 = Arg(State, 5);
+      const auto put_name = [&](const char* name, uint64_t size, uint64_t buffer, uint64_t used) {
+        const size_t len = strlen(name);
+        if (buffer != 0 && size > 1) {
+          const size_t copy = len < size - 1 ? len : size - 1;
+          for (size_t at = 0; at < copy; ++at) {
+            Put8(buffer + at, static_cast<uint8_t>(name[at]));
+          }
+          Put8(buffer + copy, 0);
+        }
+        if (used != 0) {
+          Put64(used, len + 1);
+        }
+      };
+      if (import.Module == "XUserGamertag") {
+        if (slot == 3) {
+          put_name("Player", a2, a3, a4);
+          *result = 0;
+          return true;
+        }
+        *result = 0x80004001u;
+        return true;
+      }
+      if (import.Module == "XUserDevices") {
+        if (slot == 3) {
+          *result = 0x89245104u; // USER_NOT_FOUND: no input device belongs to a user
+          return true;
+        }
+        if (slot == 4) {
+          if (a1 != 0) {
+            Put64(a1, 1);
+          }
+          *result = 0;
+          return true;
+        }
+        if (slot == 5) {
+          *result = 1;
+          return true;
+        }
+        *result = 0x80004001u;
+        return true;
+      }
+      switch (slot) {
+        case 3: // duplicate(handle, out)
+          if (a2 != 0) {
+            Put64(a2, user);
+          }
+          *result = 0;
+          return true;
+        case 4: // close(handle)
+          *result = 0;
+          return true;
+        case 5: // compare(a, b)
+          *result = a1 != a2 ? 1 : 0;
+          return true;
+        case 7:  // add_async(options, block)
+        case 8:  // add_result(block, out)
+        case 21: // resolve_privilege_async
+        case 22: // resolve_privilege_result
+        case 23: // token_async
+        case 24: // token_size
+        case 25: // token_result
+        {
+          static std::atomic<uint64_t> said {0};
+          const uint64_t n = said.fetch_add(1, std::memory_order_relaxed) + 1;
+          if (n <= 6) {
+            printf("      hle: XUser slot %u needs an XAsync block this loader cannot complete\n", slot);
+            fflush(stdout);
+          }
+          *result = 0x80004001u; // E_NOTIMPL
+          return true;
+        }
+        case 9: // get_local_id(handle, out)
+          if (a2 != 0) {
+            Put64(a2, 1);
+          }
+          *result = 0;
+          return true;
+        case 10: // find_by_local_id(id, out)
+          if (a2 != 0) {
+            Put64(a2, a1 == 1 ? user : 0);
+          }
+          *result = a1 == 1 ? 0 : 0x89245104u;
+          return true;
+        case 11: // get_id(handle, out)
+          if (a2 != 0) {
+            Put64(a2, 0x0009000000000001ull);
+          }
+          *result = 0;
+          return true;
+        case 12: // find_by_id(id, out)
+          if (a2 != 0) {
+            Put64(a2, a1 == 0x0009000000000001ull ? user : 0);
+          }
+          *result = a1 == 0x0009000000000001ull ? 0 : 0x89245104u;
+          return true;
+        case 13: // get_is_guest(handle, out)
+          if (a2 != 0) {
+            Put8(a2, 0);
+          }
+          *result = 0;
+          return true;
+        case 14: // get_state(handle, out): 0 is signed in
+          if (a2 != 0) {
+            Put32(a2, 0);
+          }
+          *result = 0;
+          return true;
+        case 15: // get_gamertag(handle, component, size, buffer, used)
+          put_name(a2 == 2 ? "" : "Player", a3, a4, a5);
+          *result = 0;
+          return true;
+        case 19: // get_age_group(handle, out): 3 is adult
+          if (a2 != 0) {
+            Put32(a2, 3);
+          }
+          *result = 0;
+          return true;
+        case 20: // check_privilege(handle, options, privilege, has, reason)
+          if (a4 != 0) {
+            Put8(a4, 1);
+          }
+          if (a5 != 0) {
+            Put32(a5, 0);
+          }
+          *result = 0;
+          return true;
+        case 33: // register change event
+          if (a4 != 0) {
+            Put64(a4, 1);
+          }
+          *result = 0;
+          return true;
+        case 34: // unregister
+          *result = 1;
+          return true;
+        default:
+          *result = 0x80004001u;
+          return true;
+      }
+    }
     if (import.Module == "xgameruntime.QueryApiImpl" && slot == 29) {
       // A query for an interface. Its first argument is the address of a 16-byte
       // interface id in the image, its second the out-parameter. One object per
@@ -26398,8 +26590,30 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
       if (out) {
         Put64(out, queried);
       }
-      printf("      hle: QueryApiImpl slot 29 asked for %s -> 0x%llx\n", kind,
+      // The id as text, and a per-class count across the boot: which answered class the next state
+      // transition follows is the question, and a count answers it without a second window.
+      const std::string guid = id != 0 ? GuidText(id) : std::string("<none>");
+      static std::mutex ask_lock;
+      static std::unordered_map<std::string, uint64_t> asks;
+      uint64_t seen = 0;
+      {
+        std::lock_guard<std::mutex> hold(ask_lock);
+        seen = ++asks[guid];
+      }
+      printf("      hle: QueryApiImpl slot 29 asked for %s id=%s ask#%llu -> 0x%llx\n", kind,
+             guid.c_str(), static_cast<unsigned long long>(seen),
              static_cast<unsigned long long>(queried));
+      if (seen == 1 || seen % 100 == 0) {
+        std::string summary;
+        {
+          std::lock_guard<std::mutex> hold(ask_lock);
+          for (const auto& row : asks) {
+            summary += summary.empty() ? "" : " ";
+            summary += row.first + "=" + std::to_string(row.second);
+          }
+        }
+        printf("api-asks: %s\n", summary.c_str());
+      }
       fflush(stdout);
       *result = queried ? 0 : 0x80004005u; // E_FAIL
       return true;
@@ -27280,6 +27494,40 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
       *result = 0;
       return true;
     }
+    // The reading object the press is handed through. Its vtable is the loader's stub, so every slot
+    // arrives here: 3 is the kind, 4 the sequence, 5 the timestamp, 6 the device, and 22 (0xb0) is
+    // `GetGamepadState`, which writes the `PadState` the title reads the buttons out of.
+    if (import.Module == "GameInputReading") {
+      const uint64_t out = Arg(State, 1);
+      if (slot == 3) {
+        *result = 0x40000u; // GAMEPAD_KIND
+        return true;
+      }
+      if (slot == 4) {
+        *result = GInputReadingSequence.load(std::memory_order_relaxed);
+        return true;
+      }
+      if (slot == 5) {
+        *result = NowMilliseconds();
+        return true;
+      }
+      if (slot == 6) {
+        *result = GInputDevice;
+        return true;
+      }
+      if (slot == 22) {
+        if (out != 0) {
+          Put32(out, GInputReadingButtons.load(std::memory_order_relaxed));
+          for (int at = 0; at < 6; ++at) {
+            Put32(out + 4 + at * 4, 0);
+          }
+        }
+        *result = 1;
+        return true;
+      }
+      *result = 0;
+      return true;
+    }
     // `IGameInput::GetCurrentReading(kind, device, out)`. The title polls this in a loop -- 1,477,186
     // calls in one measured launch -- and E_NOTIMPL is not an answer it can act on. VODKA answers a
     // missing reading with `READING_NOT_FOUND` (0x838A0003) and a null in the out slot, which is "no
@@ -27288,11 +27536,30 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
     // none of.
     if (import.Module == "GameInput" && slot == 4) {
       const uint64_t out = Arg(State, 3);
+      static std::atomic<uint64_t> said {0};
+      const uint64_t n = said.fetch_add(1, std::memory_order_relaxed) + 1;
+      // One poll in every two thousand carries the press, starting at the hundredth: a title that
+      // misses the first edge gets another, and a press that is never released is a held button.
+      if (n >= 100 && (n - 100) % 2000 == 0) {
+        if (GInputReading == 0) {
+          GInputReading = HleObjectNew("GameInputReading", 96);
+        }
+        GInputReadingSequence.store(n, std::memory_order_relaxed);
+        GInputReadingButtons.store(0x4u, std::memory_order_relaxed); // A
+        if (out != 0) {
+          Put64(out, GInputReading);
+        }
+        printf("input-reading: poll %llu -> S_OK reading=0x%llx sequence=%llu buttons=0x4 (A) kind=0x40000\n",
+               static_cast<unsigned long long>(n), static_cast<unsigned long long>(GInputReading),
+               static_cast<unsigned long long>(n));
+        fflush(stdout);
+        *result = 0; // S_OK
+        return true;
+      }
+      GInputReadingButtons.store(0u, std::memory_order_relaxed);
       if (out != 0) {
         Put64(out, 0);
       }
-      static std::atomic<uint64_t> said {0};
-      const uint64_t n = said.fetch_add(1, std::memory_order_relaxed) + 1;
       if (n <= 3 || n % 200000 == 0) {
         printf("input-reading: GetCurrentReading kind=0x%llx device=0x%llx out=0x%llx -> READING_NOT_FOUND n=%llu\n",
                static_cast<unsigned long long>(Arg(State, 1)),
@@ -27826,6 +28093,12 @@ void Put32(uint64_t at, uint32_t value) {
 }
 void Put16(uint64_t at, uint16_t value) {
   StoreGuestGuarded(at, &value, 2);
+}
+
+// One byte, for the out-parameters that are a `bool` or a `char`: a `Put32` there writes three bytes
+// past the caller's variable.
+void Put8(uint64_t at, uint8_t value) {
+  StoreGuestGuarded(at, &value, 1);
 }
 
 // Whether a span of guest memory can be read at all. A copy out of a pointer the
@@ -34273,6 +34546,10 @@ static std::atomic<uint64_t> GSubmitEntry {0};
 static std::atomic<uint64_t> GSubmitPreCall {0};
 static std::atomic<uint64_t> GDrainEntry {0};
 static std::atomic<uint64_t> GDrainFast {0};
+// Whether the front end is reached at all: VODKA names `render_phases_create` at 0x1D87EF0 and
+// render phase 31 as "front end". A count of zero there is "never reached", which is a different
+// answer from "reached and drew nothing".
+static std::atomic<uint64_t> GRenderPhases {0};
 static std::atomic<uint64_t> GSubmitSkip {0};
 static uint64_t GSubmitFirst {};
 static uint64_t GSubmitLast {};
@@ -34347,6 +34624,7 @@ static const SubmitSite kSubmitSites[] = {
     {0x509B6E4, 5, 8, "already-pinned arm 0x509B6E4"},
     {0x1A3AC5F, 5, 9, "arm 0x1A3AC5F"},
     {0x258ADF5, 5, 12, "constructor 0x258ADF5"},
+    {0x1D87EF0, 5, 13, "render phases 0x1D87EF0"},
     // 0x21B8A5D and 0x21B8A69 (the gate reads) are withdrawn until the cave is
 };
 
@@ -34448,6 +34726,8 @@ static size_t EmitSubmitCave(uint8_t* cave, uint8_t kind) {
     arm(&GArmPinned, &GArmPinnedFirst, &GArmPinnedPin, &GArmPinnedLast);
   } else if (kind == 9) {
     arm(&GArmLate, &GArmLateFirst, &GArmLatePin, &GArmLateLast);
+  } else if (kind == 13) {
+    count(&GRenderPhases);
   } else {
     // The gate: sites 0x21B8A5D and 0x21B8A69 are `mov rcx,[rip+disp32]` loads of the factory
     // global, so the cave reads that global itself and reproduces the load from an absolute
@@ -34646,10 +34926,12 @@ static void ReportSubmit(FILE* out) {
     fprintf(out, "loader: container 0x%llx (factory global 0x9844898)\n",
             static_cast<unsigned long long>(live));
   }
-  fprintf(out, "loader: drain 0x5098940 entered %llu  fast 0x50989bd returned %llu  skip 0x5098aba reached %llu\n",
+  fprintf(out, "loader: drain 0x5098940 entered %llu  fast 0x50989bd returned %llu  skip 0x5098aba reached %llu"
+               "  render phases 0x1d87ef0 entered %llu\n",
           static_cast<unsigned long long>(GDrainEntry.load()),
           static_cast<unsigned long long>(GDrainFast.load()),
-          static_cast<unsigned long long>(GSubmitSkip.load()));
+          static_cast<unsigned long long>(GSubmitSkip.load()),
+          static_cast<unsigned long long>(GRenderPhases.load()));
   fflush(out);
 }
 
