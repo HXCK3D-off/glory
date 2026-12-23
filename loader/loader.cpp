@@ -27606,6 +27606,23 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
     // Five provider calls the log names as unimplemented, answered as VODKA answers them. Each is a
     // "nothing to wait for" answer: the title needs the call to succeed, not to be notified.
     if (import.Module == "xgameruntime.QueryApiImpl") {
+      // A slot number is only a name together with its class: the loader records the class of every
+      // object it mints, and an arm that answered on the slot alone would answer another provider's
+      // method with this one's -- invisibly, because both would print a plausible line. Each arm below
+      // therefore fires only for the loader's own unclassed provider object, and the class is printed
+      // beside the answer so a collision is visible instead of silent.
+      const std::string owner = ClassOfObject(Arg(State, 0));
+      if (!owner.empty()) {
+        static std::atomic<uint64_t> said {0};
+        const uint64_t n = said.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8) {
+          printf("      hle: QueryApiImpl slot %u on a classed object (%s) -- not answered as a provider\n",
+                 slot, owner.c_str());
+          fflush(stdout);
+        }
+        *result = 0x80004001u; // E_NOTIMPL
+        return true;
+      }
       const uint64_t a1 = Arg(State, 1);
       const uint64_t a2 = Arg(State, 2);
       const uint64_t a3 = Arg(State, 3);
