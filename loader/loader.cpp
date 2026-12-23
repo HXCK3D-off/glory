@@ -27653,7 +27653,6 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
       // id invented for them would answer a call we do not understand with S_OK, and
       // every classed object falls through to the gate below and reports E_NOTIMPL.
       constexpr const char* XUserClass = "01acd177-91f9-4763-a38e-ccbb55ce32e0";
-      constexpr const char* XStorageClass = "3e241977-6237-41e9-8559-102c2d9983f1";
       constexpr const char* XDisplayClass = "03f0fe74-fdd9-4e5c-b630-f9339c47acc5";
       constexpr const char* XDisplayClassAlt = "f4faf4d4-2d04-4fce-b3e0-474a713a3e84";
       const uint64_t a1 = Arg(State, 1);
@@ -27671,27 +27670,14 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
         *result = 0;
         return true;
       }
-      if (arms_on && slot == 9 && owner == XStorageClass) {
-        // storage path: the folder the title's storage lives in, as a string.
-        const char* folder = "D:\\";
-        const size_t len = strlen(folder);
-        const uint64_t size = a1;
-        const uint64_t buffer = a2;
-        const uint64_t used = a3;
-        if (buffer != 0 && size > len) {
-          for (size_t at = 0; at < len; ++at) {
-            Put8(buffer + at, static_cast<uint8_t>(folder[at]));
-          }
-          Put8(buffer + len, 0);
-        }
-        if (used != 0) {
-          Put64(used, len + 1);
-        }
-        printf("      hle: storage path -> \"%s\"\n", folder);
-        fflush(stdout);
-        *result = buffer != 0 && size > len ? 0 : 0x80004005u;
-        return true;
-      }
+      // Slot 9 of the storage provider is NOT the path call: the title calls it with one
+      // pointer argument (rdx = a field of its own object) and then releases the provider.
+      // The arm that used to live here read (a1, a2, a3) as (size, buffer, used) and wrote
+      // "D:\\" into a2 -- which is the title's stack slot holding the provider pointer
+      // 0x708b964000, turning it into 0x70005c3a44 -- and the title's next `mov rax,[rcx]`
+      // at rva 0x55dced7 faulted on it. The loader's signal handler then parked that thread
+      // for good. Removed: the gate below answers E_NOTIMPL, as it did before the arm was
+      // added, and the title takes its own error path without faulting.
       if (arms_on && slot == 4 && (owner == XDisplayClass || owner == XDisplayClassAlt)) {
         // display try_enable_hdr: 2 is disabled (SDR). VODKA answers 1 only when the host display is
         // in HDR, and this port presents SDR.
