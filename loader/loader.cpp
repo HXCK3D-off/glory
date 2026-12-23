@@ -27601,36 +27601,29 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
       const uint64_t out = Arg(State, 3);
       static std::atomic<uint64_t> said {0};
       const uint64_t n = said.fetch_add(1, std::memory_order_relaxed) + 1;
-      // One poll in every two thousand carries the press, starting at the hundredth: a title that
-      // misses the first edge gets another, and a press that is never released is a held button.
-      if (n >= 100 && (n - 100) % 2000 == 0) {
-        if (GInputReading == 0) {
-          GInputReading = HleObjectNew("GameInputReading", 96);
-        }
-        GInputReadingSequence.store(n, std::memory_order_relaxed);
-        GInputReadingButtons.store(0x4u, std::memory_order_relaxed); // A
-        if (out != 0) {
-          Put64(out, GInputReading);
-        }
-        printf("input-reading: poll %llu -> S_OK reading=0x%llx sequence=%llu buttons=0x4 (A) kind=0x40000\n",
-               static_cast<unsigned long long>(n), static_cast<unsigned long long>(GInputReading),
-               static_cast<unsigned long long>(n));
-        fflush(stdout);
-        *result = 0; // S_OK
-        return true;
+      // A permanently connected neutral gamepad: VODKA keeps one gamepad and one keyboard
+      // connected from process start to exit, so the title's first GetCurrentReading succeeds
+      // with a neutral state. The reading object is created once and handed back on every poll.
+      // The synthetic press is gone: a press is only added if the title still waits once the
+      // readings succeed.
+      if (GInputReading == 0) {
+        GInputReading = HleObjectNew("GameInputReading", 96);
       }
+      GInputReadingSequence.store(1, std::memory_order_relaxed);
       GInputReadingButtons.store(0u, std::memory_order_relaxed);
       if (out != 0) {
-        Put64(out, 0);
+        Put64(out, GInputReading);
       }
       if (n <= 3 || n % 200000 == 0) {
-        printf("input-reading: GetCurrentReading kind=0x%llx device=0x%llx out=0x%llx -> READING_NOT_FOUND n=%llu\n",
+        printf("input-reading: GetCurrentReading kind=0x%llx device=0x%llx out=0x%llx -> S_OK reading=0x%llx n=%llu\n",
                static_cast<unsigned long long>(Arg(State, 1)),
                static_cast<unsigned long long>(Arg(State, 2)),
-               static_cast<unsigned long long>(out), static_cast<unsigned long long>(n));
+               static_cast<unsigned long long>(out),
+               static_cast<unsigned long long>(GInputReading),
+               static_cast<unsigned long long>(n));
         fflush(stdout);
       }
-      *result = 0x838A0003u; // READING_NOT_FOUND: no reading, and the out slot is null
+      *result = 0; // S_OK
       return true;
     }
     // Five provider calls the log names as unimplemented, answered as VODKA answers them. Each is a
