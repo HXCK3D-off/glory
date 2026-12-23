@@ -19469,6 +19469,21 @@ fn note_storage_contents(
                 }
             }
         }
+        // A stand-in is this host's own placeholder, not the title's program: the title's cull
+        // mode belongs to a shader that is not running, and a stand-in triangle culled by it
+        // writes nothing at all. A stand-in draw therefore never culls.
+        if stood_in && pipeline_state.raster.cull != vk::CullModeFlags::NONE {
+            let original = pipeline_state.raster.cull;
+            pipeline_state.raster.cull = vk::CullModeFlags::NONE;
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 24 {
+                tracing::warn!(
+                    state = format_args!("0x{key:x}"),
+                    cull = format_args!("{original:?}->NONE"),
+                    "stand-in-cull: this state draws with a stand-in and its pipeline draws with culling off"
+                );
+            }
+        }
         let mut attachments: Vec<vk::AttachmentDescription> = formats
             .iter()
             .map(|format| {
