@@ -33271,9 +33271,12 @@ void PrintFutexProbe() {
         // 0x3F470 ORs each in-flight entry's dependency block ([manager+0x1aa0]+slot*0x220)
         // into the accumulator at [manager+0x1630], which the dispatcher ORs into pending.
         if (manager != 0) {
+          // The bitsets store slot s at word (s >> 6), bit (63 - (s & 63)): the ring drain
+          // sets it with `not r9b; shlx` and the dispatcher recovers the slot with a 64-bit
+          // lzcnt, so the bit order inside each word is reversed.
           const auto bit_at = [&](uint64_t base, unsigned slot) -> unsigned {
             const uint64_t w = rd64at(base + (slot >> 6) * 8);
-            return static_cast<unsigned>((w >> (slot & 63)) & 1ull);
+            return static_cast<unsigned>((w >> (63 - (slot & 63))) & 1ull);
           };
           const unsigned rdy_cnt = rdw_at(manager + 0x1A94);
           const unsigned rdy_min = rdw_at(manager + 0x1A90);
@@ -33324,6 +33327,74 @@ void PrintFutexProbe() {
                     static_cast<unsigned long long>(rd64at(b167 + 8)),
                     static_cast<unsigned long long>(rd64at(b167 + 16)),
                     static_cast<unsigned long long>(rd64at(b167 + 24)));
+          }
+          {
+            char rdy_set[512];
+            char pend_set[512];
+            char lay_set[512];
+            size_t rl = 0, pl = 0, ll = 0;
+            rdy_set[0] = 0;
+            pend_set[0] = 0;
+            lay_set[0] = 0;
+            for (unsigned s = 0; s < 256; ++s) {
+              if (bit_at(manager + 0x1870, s) && rl + 8 < sizeof(rdy_set)) {
+                rl += static_cast<size_t>(snprintf(rdy_set + rl, sizeof(rdy_set) - rl, " %u", s));
+              }
+              if (bit_at(manager + 0x11F0, s) && pl + 8 < sizeof(pend_set)) {
+                pl += static_cast<size_t>(
+                    snprintf(pend_set + pl, sizeof(pend_set) - pl, " %u", s));
+              }
+              unsigned any = 0;
+              for (const uint64_t off : {0x310ull, 0x530ull, 0x750ull, 0x970ull, 0xb90ull, 0xdb0ull,
+                                         0xfd0ull}) {
+                any |= bit_at(manager + off, s);
+              }
+              if (any && ll + 8 < sizeof(lay_set)) {
+                ll += static_cast<size_t>(snprintf(lay_set + ll, sizeof(lay_set) - ll, " %u", s));
+              }
+            }
+            fprintf(park_file, "loader:   ready set:%s\n", rdy_set);
+            fprintf(park_file, "loader:   pending set:%s\n", pend_set);
+            fprintf(park_file, "loader:   layer set:%s\n", lay_set);
+            fprintf(park_file,
+                    "loader:   words ready %llx %llx %llx %llx | pend %llx %llx %llx %llx | "
+                    "merged %llx %llx %llx %llx | acc %llx %llx %llx %llx\n",
+                    static_cast<unsigned long long>(rd64at(manager + 0x1870)),
+                    static_cast<unsigned long long>(rd64at(manager + 0x1878)),
+                    static_cast<unsigned long long>(rd64at(manager + 0x1880)),
+                    static_cast<unsigned long long>(rd64at(manager + 0x1888)),
+                    static_cast<unsigned long long>(rd64at(manager + 0x11F0)),
+                    static_cast<unsigned long long>(rd64at(manager + 0x11F8)),
+                    static_cast<unsigned long long>(rd64at(manager + 0x1200)),
+                    static_cast<unsigned long long>(rd64at(manager + 0x1208)),
+                    static_cast<unsigned long long>(rd64at(manager + 0x1410)),
+                    static_cast<unsigned long long>(rd64at(manager + 0x1418)),
+                    static_cast<unsigned long long>(rd64at(manager + 0x1420)),
+                    static_cast<unsigned long long>(rd64at(manager + 0x1428)),
+                    static_cast<unsigned long long>(rd64at(manager + 0x1630)),
+                    static_cast<unsigned long long>(rd64at(manager + 0x1638)),
+                    static_cast<unsigned long long>(rd64at(manager + 0x1640)),
+                    static_cast<unsigned long long>(rd64at(manager + 0x1648)));
+            fprintf(park_file, "loader:   layers w2 L0 %llx L1 %llx L2 %llx L3 %llx L4 %llx L5 %llx L6 %llx\n",
+                    static_cast<unsigned long long>(rd64at(manager + 0x310 + 16)),
+                    static_cast<unsigned long long>(rd64at(manager + 0x530 + 16)),
+                    static_cast<unsigned long long>(rd64at(manager + 0x750 + 16)),
+                    static_cast<unsigned long long>(rd64at(manager + 0x970 + 16)),
+                    static_cast<unsigned long long>(rd64at(manager + 0xb90 + 16)),
+                    static_cast<unsigned long long>(rd64at(manager + 0xdb0 + 16)),
+                    static_cast<unsigned long long>(rd64at(manager + 0xfd0 + 16)));
+          }
+          if (blocks != 0) {
+            char blk_set[512];
+            size_t bl = 0;
+            blk_set[0] = 0;
+            for (unsigned s = 0; s < 256; ++s) {
+              if (bit_at(blocks + static_cast<uint64_t>(s) * 0x220, 167) &&
+                  bl + 12 < sizeof(blk_set)) {
+                bl += static_cast<size_t>(snprintf(blk_set + bl, sizeof(blk_set) - bl, " %u", s));
+              }
+            }
+            fprintf(park_file, "loader:   blocks holding bit 167:%s\n", blk_set);
           }
           const uint64_t reg_arr = rd64at(cbase + 0x40);
           const unsigned reg_n = guarded32(0x3C);
