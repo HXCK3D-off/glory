@@ -16092,6 +16092,8 @@ struct SrvFormat {
   uint32_t Dimension;
   uint64_t Resource;
   uint32_t Kind;
+  uint32_t FirstElement;
+  uint32_t NumElements;
 };
 
 std::map<uint64_t, SrvFormat>& SrvFormats() {
@@ -16130,6 +16132,20 @@ extern "C" uint64_t victory_loader_srv_format(uint64_t handle) {
          (static_cast<uint64_t>(found->second.Dimension) << 32);
 }
 
+// The `FirstElement` and `NumElements` of a buffer SRV the title created at `handle`, packed as
+// `first | num << 32`; ~0 when the slot was never written or is not a buffer view. A buffer SRV
+// names its start in elements of the view's format, and the host's texel buffer view must begin
+// there: the shader reads texel 0 of the view, not texel 0 of the resource.
+extern "C" uint64_t victory_loader_srv_first_element(uint64_t handle) {
+  std::lock_guard<std::mutex> hold(SrvFormatsLock());
+  const auto found = SrvFormats().find(handle);
+  if (found == SrvFormats().end() || found->second.Dimension != 1) {
+    return ~0ull;
+  }
+  return static_cast<uint64_t>(found->second.FirstElement) |
+         (static_cast<uint64_t>(found->second.NumElements) << 32);
+}
+
 void D3DWriteView(uint64_t handle, uint32_t kind, uint64_t resource, uint64_t description, uint64_t extra) {
   if (handle == 0) {
     return;
@@ -16152,12 +16168,17 @@ void D3DWriteView(uint64_t handle, uint32_t kind, uint64_t resource, uint64_t de
   if (description != 0 && kind != 1 && kind != 6) {
     memcpy(&record.Format, reinterpret_cast<const void*>(description), 4);
     memcpy(&record.Dimension, reinterpret_cast<const void*>(description + 4), 4);
-    SrvFormat entry {record.Format, record.Dimension, resource, kind};
+    uint32_t first_element = 0, num_elements = 0;
+    if (record.Dimension == 1) {
+      memcpy(&first_element, reinterpret_cast<const void*>(description + 8), 4);
+      memcpy(&num_elements, reinterpret_cast<const void*>(description + 12), 4);
+    }
+    SrvFormat entry {record.Format, record.Dimension, resource, kind, first_element, num_elements};
     RememberSrvFormat(handle, entry);
     if (SrvFormatLines().fetch_add(1) < 32) {
-      printf("      hle: srv-formats: slot=0x%llx format=%u dimension=%u resource=0x%llx kind=%u\n",
+      printf("      hle: srv-formats: slot=0x%llx format=%u dimension=%u resource=0x%llx kind=%u first_element=%u num_elements=%u\n",
              static_cast<unsigned long long>(handle), entry.Format, entry.Dimension,
-             static_cast<unsigned long long>(resource), kind);
+             static_cast<unsigned long long>(resource), kind, first_element, num_elements);
       fflush(stdout);
     }
   }
