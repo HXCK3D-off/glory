@@ -33006,7 +33006,99 @@ static void ScanReferences(FILE* out, uint64_t target, const char* what, int lim
   fflush(out);
 }
 
+// GDK_PARK_DUMP=1: the entry completion 0x500A0F0 runs with rcx = each container, and the
+// trap slot holds the first eight (ret, rcx) pairs. The futex row names one container;
+// the entry the run is missing may live in another, so each recorded rcx is read the same
+// way: entries array, count, and every entry's +0x50, +0xDC, +0xF0 and +0x80.
+static void DumpOtherContainers(FILE* out, uint64_t primary) {
+  if (GEntryTrapBase == 0) {
+    return;
+  }
+  const auto* slot = reinterpret_cast<const volatile uint64_t*>(GEntryTrapBase + 0x1000);
+  const uint64_t recorded = slot[0];
+  const auto r64 = [](uint64_t addr) -> uint64_t {
+    return GuestReadable(addr, 8) ? *reinterpret_cast<const volatile uint64_t*>(addr) : 0ull;
+  };
+  const auto r32 = [](uint64_t addr) -> unsigned {
+    return GuestReadable(addr, 4) ? *reinterpret_cast<const volatile uint32_t*>(addr) : 0u;
+  };
+  const auto r8 = [](uint64_t addr) -> unsigned {
+    return GuestReadable(addr, 1) ? *reinterpret_cast<const volatile uint8_t*>(addr) : 0u;
+  };
+  for (size_t k = 0; k < 8 && k < recorded; ++k) {
+    const uint64_t other = slot[2 + k * 2];
+    if (other == 0 || other == primary || !GuestReadable(other, 0x100)) {
+      continue;
+    }
+    const uint64_t entries = r64(other + 0x88);
+    const unsigned n = r32(other + 0x90) & 0xFFFFu;
+    fprintf(out,
+            "loader: other container #%zu 0x%llx (completion ret 0x%llx) vt 0x%llx "
+            "+0x0c %u table 0x%llx entries 0x%llx n %u gate+0x70 %u mask+0x5e 0x%x\n",
+            k, static_cast<unsigned long long>(other),
+            static_cast<unsigned long long>(slot[1 + k * 2]),
+            static_cast<unsigned long long>(r64(other)), r32(other + 0x0C),
+            static_cast<unsigned long long>(r64(other + 0x40)),
+            static_cast<unsigned long long>(entries), n, r32(other + 0x70) & 0xFFu,
+            r32(other + 0x5E) & 0xFFFFu);
+    unsigned hits = 0;
+    unsigned first = 0xFFFFFFFFu;
+    unsigned nonzero = 0;
+    for (unsigned i = 0; i < n && entries != 0; ++i) {
+      const uint64_t el = r64(entries + i * 8);
+      if (el == 0) {
+        continue;
+      }
+      const uint64_t fn50 = r64(el + 0x50);
+      if (fn50 == GImageBase + 0x2670F20ull) {
+        if (first == 0xFFFFFFFFu) {
+          first = i;
+        }
+        ++hits;
+      }
+      const unsigned f0 = r32(el + 0xF0);
+      if (f0 != 0) {
+        ++nonzero;
+      }
+      fprintf(out,
+              "loader:   oentry %u 0x%llx w0 0x%llx f0 %u f4 %u e0 %u e8 0x%llx "
+              "mgr80 0x%llx idx88 %u fn50 0x%llx hdc 0x%x\n",
+              i, static_cast<unsigned long long>(el),
+              static_cast<unsigned long long>(r64(el)), f0, r8(el + 0xF4), r8(el + 0xE0),
+              static_cast<unsigned long long>(r64(el + 0xE8)),
+              static_cast<unsigned long long>(r64(el + 0x80)), r32(el + 0x88) & 0xFFFFFFFFu,
+              static_cast<unsigned long long>(fn50), r32(el + 0xDC));
+    }
+    fprintf(out,
+            "loader: other container 0x%llx module-init fn50 hits %u first idx %u | "
+            "f0 non-zero %u\n",
+            static_cast<unsigned long long>(other), hits, first, nonzero);
+  }
+  fflush(out);
+}
+
 void PrintFutexProbe() {
+  // GDK_STACK_AT=<seconds>: the thread stacks are taken again at that age and every 40 s
+  // after. The first park lands at the first futex row; a thread that settles into a loop
+  // later (a worker spinning in memset at 0x258bb90 was still in strcmp at 25 s) is only
+  // on the stack once the run has been up a while.
+  static const char* stack_at_env = getenv("GDK_STACK_AT");
+  static const int stack_at_s = stack_at_env != nullptr ? atoi(stack_at_env) : -1;
+  static const int64_t stack_at_base = NowMilliseconds();
+  static int64_t stack_at_next = stack_at_base + (stack_at_s >= 0 ? stack_at_s * 1000LL : 0);
+  if (stack_at_s >= 0 && NowMilliseconds() >= stack_at_next) {
+    stack_at_next = NowMilliseconds() + 40000;
+    if (getenv("GDK_PARK_DUMP") != nullptr) {
+      FILE* pf = OpenParkFile();
+      if (pf != nullptr) {
+        fprintf(pf, "loader: thread stacks at +%llds\n",
+                static_cast<long long>((NowMilliseconds() - stack_at_base) / 1000));
+        ReportGuestThreads(pf);
+        fflush(pf);
+        fclose(pf);
+      }
+    }
+  }
   if (GFutexProbePage == 0) {
     return;
   }
@@ -33288,12 +33380,71 @@ void PrintFutexProbe() {
                 static_cast<unsigned long long>(release), rel_where);
         fprintf(park_file, "loader: entries %u survivors %u\n", entry_count,
                 survivors);
+        // The container's full registry: the factory 0x258D750 appends every entry it creates to
+        // [+0x40] with the count at [+0x3C], and writes the count before the append into the
+        // entry's +0x88 (its registry index). The array at +0x88/+0x90 is a subset — its idx88
+        // values span 0..247 while it holds 115 — so an entry the campaign never found can only
+        // be in the registry, and this reads all of it.
+        {
+          const unsigned rcount = guarded32(0x3C);
+          const uint64_t rarray = rd64at(cbase + 0x40);
+          unsigned rhits = 0;
+          unsigned rfirst = 0xFFFFFFFFu;
+          unsigned rsubmitted = 0;
+          unsigned rnonzero = 0;
+          unsigned rf4[4] = {0, 0, 0, 0};
+          for (unsigned i = 0; i < rcount && rarray != 0; ++i) {
+            const uint64_t el = rd64at(rarray + i * 8);
+            if (el == 0) {
+              continue;
+            }
+            const uint64_t fn50 = rd64at(el + 0x50);
+            const unsigned f0 = static_cast<unsigned>(rd64at(el + 0xF0) & 0xFFFFFFFFu);
+            const unsigned f4 = rdb_at(el + 0xF4);
+            bool in_submitted = false;
+            for (unsigned j = 0; j < entry_count && entries != 0 && !in_submitted; ++j) {
+              if (rd64at(entries + j * 8) == el) {
+                in_submitted = true;
+              }
+            }
+            if (f4 < 4) {
+              ++rf4[f4];
+            }
+            if (f0 != 0) {
+              ++rnonzero;
+            }
+            if (in_submitted) {
+              ++rsubmitted;
+            }
+            if (fn50 == GImageBase + 0x2670F20ull) {
+              if (rfirst == 0xFFFFFFFFu) {
+                rfirst = i;
+              }
+              ++rhits;
+            }
+            fprintf(park_file,
+                    "loader:   rentry %u 0x%llx fn50 0x%llx hdc 0x%x f0 %u f4 %u e8 0x%llx "
+                    "idx88 %u submitted %s\n",
+                    i, static_cast<unsigned long long>(el),
+                    static_cast<unsigned long long>(fn50),
+                    static_cast<unsigned>(rd64at(el + 0xDC) & 0xFFFFFFFFu), f0, f4,
+                    static_cast<unsigned long long>(rd64at(el + 0xE8)),
+                    static_cast<unsigned>(rd64at(el + 0x88) & 0xFFFFFFFFu),
+                    in_submitted ? "yes" : "no");
+          }
+          fprintf(park_file,
+                  "loader: registry array 0x%llx count %u (submitted %u of them) hits fn50==0x2670F20 "
+                  "%u first idx %u | f0 non-zero %u | f4 0:%u 1:%u 2:%u 3:%u\n",
+                  static_cast<unsigned long long>(rarray), rcount, rsubmitted, rhits, rfirst,
+                  rnonzero, rf4[0], rf4[1], rf4[2], rf4[3]);
+        }
         ReportBuilderTraps(park_file);
         ReportEntryTraps(park_file);
         ReportQueueCounters(park_file);
         ReportCountSites(park_file);
         ReportSubmitCounters(park_file);
         ReportF4Probe(park_file);
+        DumpOtherContainers(park_file, cbase);
         fflush(park_file);
       }
       static bool scanned {};
