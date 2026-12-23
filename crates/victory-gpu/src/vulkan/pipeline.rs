@@ -40,7 +40,21 @@ impl Stage {
     /// `device` must be live, and `words` a complete SPIR-V module.
     pub unsafe fn new(device: &ash::Device, words: &[u32], entry: CString) -> Result<Self> {
         let create = vk::ShaderModuleCreateInfo::default().code(words);
-        let module = unsafe { device.create_shader_module(&create, None) }
+        let made = unsafe { device.create_shader_module(&create, None) };
+        // The driver's own verdict, not our attempt: a module that fails to create yields a pipeline that cannot,
+        // and nothing in the frame log distinguishes that from a shader that computes nothing.
+        tracing::warn!(
+            entry = %entry.to_string_lossy(),
+            words = words.len(),
+            result = if made.is_ok() { "SUCCESS" } else { "ERROR" },
+            error = %made.as_ref().err().map(|error| format!("{error:?}")).unwrap_or_else(|| "none".to_owned()),
+            handle = match made.as_ref() {
+                Ok(module) => format!("0x{:x}", vk::Handle::as_raw(*module)),
+                Err(_) => "null".to_owned(),
+            },
+            "module-create: the driver's own answer to vkCreateShaderModule"
+        );
+        let module = made
             .with_context(|| format!("creating the module for {}", entry.to_string_lossy()))?;
         Ok(Self { module, entry })
     }
@@ -355,10 +369,15 @@ impl State {
     }
 
     /// The rasterizer state.
+    ///
+    /// `VICTORY_NO_CULL=1` keeps the title's fill mode and front face and drops culling, so one arm can tell a
+    /// winding disagreement between the title's triangles and this host's front-face convention from a shader
+    /// that writes nothing. Unset, every pipeline is created with exactly the cull mode the title asked for.
     pub fn rasterization(&self) -> vk::PipelineRasterizationStateCreateInfo<'static> {
+        let cull = if no_cull() { vk::CullModeFlags::NONE } else { self.raster.cull };
         vk::PipelineRasterizationStateCreateInfo::default()
             .polygon_mode(self.raster.fill)
-            .cull_mode(self.raster.cull)
+            .cull_mode(cull)
             .front_face(self.raster.front_face)
             .depth_clamp_enable(!self.raster.depth_clip)
             .line_width(self.raster.line_width)
@@ -606,6 +625,12 @@ pub fn write_mask(d3d12: u8) -> vk::ColorComponentFlags {
         }
     }
     mask
+}
+
+/// Whether culling is disabled for every title pipeline: `VICTORY_NO_CULL=1`. Read once.
+pub fn no_cull() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var_os("VICTORY_NO_CULL").is_some())
 }
 
 /// A `D3D12_CULL_MODE` value as Vulkan's cull mode.

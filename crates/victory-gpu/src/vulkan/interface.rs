@@ -23,6 +23,8 @@ const OP_TYPE_FLOAT: u32 = 22;
 const OP_TYPE_IMAGE: u32 = 25;
 const OP_LOAD: u32 = 61;
 const OP_SAMPLED_IMAGE: u32 = 86;
+const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u32 = 87;
+const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u32 = 88;
 const OP_IMAGE_FETCH: u32 = 95;
 const OP_IMAGE_READ: u32 = 98;
 const OP_CONSTANT: u32 = 43;
@@ -45,22 +47,315 @@ const HEADER: usize = 5;
 /// The user varyings a vertex module writes, as `(location, components)`,
 /// ascending by location.
 pub fn outputs(words: &[u32]) -> Vec<(u32, u32)> {
-    varyings(words, STORAGE_OUTPUT)
+    plain(varyings(words, STORAGE_OUTPUT))
+}
+
+/// The same varyings with the type each declares (`vec4<f32>`, `vec4<u32>`): a component count
+/// cannot tell a float lane from an integer one, and a vertex stage writing one kind into a
+/// fragment stage reading the other is invalid usage a driver may accept and fill with zeros.
+pub fn outputs_typed(words: &[u32]) -> Vec<(u32, String)> {
+    typed(varyings(words, STORAGE_OUTPUT))
+}
+
+/// The varyings a module reads, with their declared types.
+pub fn inputs_typed(words: &[u32]) -> Vec<(u32, String)> {
+    typed(varyings(words, STORAGE_INPUT))
+}
+
+fn plain(found: Vec<(u32, u32, String)>) -> Vec<(u32, u32)> {
+    found.into_iter().map(|(location, components, _)| (location, components)).collect()
+}
+
+fn typed(found: Vec<(u32, u32, String)>) -> Vec<(u32, String)> {
+    found.into_iter().map(|(location, _, name)| (location, name)).collect()
 }
 
 /// The user varyings a module reads, as `(location, components)`, ascending by
 /// location. Empty means the module declares no input at all, which a state
 /// whose layout declares attributes cannot be paired with.
-pub fn inputs(words: &[u32]) -> Vec<(u32, u32)> {
-    varyings(words, STORAGE_INPUT)
+/// The SPIR-V builtins a module reads, by their `BuiltIn` operand: `OpDecorate <id> BuiltIn <n>`.
+/// A draw with no vertex input is only meaningful when the module computes its position from
+/// `VertexIndex` (42), so the number is read here rather than inferred from the absence of a layout:
+/// "no elements" is a fact about the layout, and "reads VertexIndex" is a fact about the module.
+pub fn builtins(words: &[u32]) -> Vec<u32> {
+    let mut found: Vec<u32> = Vec::new();
+    let mut at = 5usize;
+    while at < words.len() {
+        let word = words[at];
+        let opcode = word & 0xffff;
+        let length = (word >> 16) as usize;
+        if length == 0 {
+            break;
+        }
+        if opcode == 71 && length >= 4 && at + 3 < words.len() && words[at + 2] == 11 {
+            let builtin = words[at + 3];
+            if !found.contains(&builtin) {
+                found.push(builtin);
+            }
+        }
+        at += length;
+    }
+    found
 }
 
-fn varyings(words: &[u32], storage: u32) -> Vec<(u32, u32)> {
+/// Where a vertex module's position chain bottoms out: the storage class of the variable behind its
+/// `BuiltIn Position` output, the location the position lands in, and how much work the module does to
+/// get there. `analytic` is true only when the module reads `VertexIndex` and no variable storage at
+/// all, which is the full-screen triangle that needs nothing but the vertex count.
+pub struct PositionReport {
+    pub access_chains: usize,
+    pub index_range: (u32, u32),
+    pub storage: &'static str,
+    pub location: String,
+    pub loads: usize,
+    pub stores: usize,
+    pub analytic: bool,
+    pub reads_vertex_index: bool,
+}
+
+/// The offsets a module's push-constant access chains index, resolved through the pointers the chains actually use.
+/// A chain's base is usually not the `OpVariable` itself but a pointer that came out of an `OpLoad`, a copy, or an
+/// earlier chain, so the base is followed back to a variable whose storage class is `PushConstant`; a chain that does
+/// not resolve there is not the block and is not counted. Every index operand is collected, and any index that is not
+/// a constant is counted as runtime rather than guessed at. The returned chain count is the instrument's own
+/// acceptance test: it has to match the number of chains the `vertex-table` line already reports, or the scan is
+/// still blind and its silence proves nothing.
+pub fn pc_indices(words: &[u32]) -> (Vec<u32>, usize, usize) {
+    if words.len() < HEADER || words[0] != 0x0723_0203 {
+        return (Vec::new(), 0, 0);
+    }
+    let mut variables: HashMap<u32, u32> = HashMap::new();
+    let mut pointers: HashMap<u32, u32> = HashMap::new();
+    let mut constants: HashMap<u32, u32> = HashMap::new();
+    let mut chains: Vec<(u32, Vec<u32>)> = Vec::new();
+    let mut at = 5usize;
+    while at < words.len() {
+        let opcode = words[at] & 0xFFFF;
+        let length = (words[at] >> 16) as usize;
+        if length == 0 || at + length > words.len() {
+            break;
+        }
+        let operands = &words[at..(at + length).min(words.len())];
+        match opcode {
+            // OpVariable: result type, result id, storage class
+            59 if operands.len() >= 4 => {
+                variables.insert(operands[2], operands[3]);
+            }
+            // OpConstant: result type, result id, value
+            43 if operands.len() >= 4 => {
+                constants.insert(operands[2], operands[3]);
+            }
+            // OpLoad: result type, result id, pointer
+            61 if operands.len() >= 4 => {
+                pointers.insert(operands[2], operands[3]);
+            }
+            // OpCopyObject: result type, result id, operand
+            83 if operands.len() >= 4 => {
+                pointers.insert(operands[2], operands[3]);
+            }
+            // OpAccessChain and OpInBoundsAccessChain: result type, result id, base, indices
+            65 | 66 if operands.len() >= 4 => {
+                chains.push((operands[2], operands[3..].to_vec()));
+            }
+            _ => {}
+        }
+        at += length;
+    }
+    let chain_bases: HashMap<u32, u32> = chains.iter().map(|(result, indices)| (*result, indices[0])).collect();
+    let resolve = |mut id: u32| -> Option<u32> {
+        for _ in 0..8 {
+            if let Some(storage) = variables.get(&id) {
+                return Some(*storage);
+            }
+            if let Some(next) = pointers.get(&id).or_else(|| chain_bases.get(&id)) {
+                id = *next;
+                continue;
+            }
+            return None;
+        }
+        None
+    };
+    let mut out: Vec<u32> = Vec::new();
+    let mut runtime = 0usize;
+    let mut found = 0usize;
+    for (base, indices) in chains {
+        if resolve(base) != Some(9) {
+            continue;
+        }
+        found += 1;
+        for index in indices.iter().skip(1) {
+            match constants.get(index) {
+                Some(value) => out.push(*value),
+                None => {
+                    runtime += 1;
+                    break;
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    (out, runtime, found)
+}
+
+pub fn position_report(words: &[u32]) -> PositionReport {
+    let mut variables: Vec<(u32, u32)> = Vec::new();
+    let mut push: Vec<u32> = Vec::new();
+    let mut constants: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut position_var: Option<u32> = None;
+    let mut position_location: Option<u32> = None;
+    let mut loads = 0usize;
+    let mut stores = 0usize;
+    let mut at = 5usize;
+    while at < words.len() {
+        let word = words[at];
+        let opcode = word & 0xffff;
+        let length = (word >> 16) as usize;
+        if length == 0 {
+            break;
+        }
+        let operands = &words[at..(at + length).min(words.len())];
+        match opcode {
+            // OpVariable: result type, result id, storage class
+            59 if operands.len() >= 4 => {
+                if operands[3] == 9 {
+                    push.push(operands[2]);
+                }
+                variables.push((operands[2], operands[3]));
+            }
+            // OpConstant: result type, result id, value
+            43 if operands.len() >= 4 => {
+                constants.insert(operands[2], operands[3]);
+            }
+            // OpDecorate: target, decoration, values
+            71 if operands.len() >= 4 && operands[2] == 11 && operands[3] == 0 => {
+                position_var = Some(operands[1]);
+            }
+            71 if operands.len() >= 4 && operands[2] == 30 => {
+                if Some(operands[1]) == position_var {
+                    position_location = Some(operands[3]);
+                }
+            }
+            61 => loads += 1,
+            62 => stores += 1,
+            _ => {}
+        }
+        at += length;
+    }
+    let has = |class: u32| variables.iter().any(|(_, storage)| *storage == class);
+    let storage = if has(9) {
+        "PushConstant"
+    } else if has(0) {
+        "UniformConstant"
+    } else if has(1) {
+        "Input"
+    } else {
+        "none"
+    };
+    let reads_vertex_index = builtins(words).contains(&42);
+    let mut chains = 0usize;
+    let mut low = u32::MAX;
+    let mut high = 0u32;
+    let mut walk = 5usize;
+    while walk < words.len() {
+        let word = words[walk];
+        let opcode = word & 0xffff;
+        let length = (word >> 16) as usize;
+        if length == 0 {
+            break;
+        }
+        let operands = &words[walk..(walk + length).min(words.len())];
+        if (opcode == 65 || opcode == 66) && operands.len() >= 4 && push.contains(&operands[3]) {
+            chains += 1;
+            for index in &operands[4..] {
+                if let Some(value) = constants.get(index) {
+                    low = low.min(*value);
+                    high = high.max(*value);
+                }
+            }
+        }
+        walk += length;
+    }
+    let index_range = if chains == 0 { (0, 0) } else { (low, high) };
+    PositionReport {
+        access_chains: chains,
+        index_range,
+        storage,
+        location: position_location
+            .map(|location| location.to_string())
+            .unwrap_or_else(|| "unknown".to_owned()),
+        loads,
+        stores,
+        analytic: reads_vertex_index && storage == "none",
+        reads_vertex_index,
+    }
+}
+
+/// Whether a module reads `BuiltIn VertexIndex` (42).
+pub fn reads_vertex_index(words: &[u32]) -> bool {
+    builtins(words).contains(&42)
+}
+
+/// Every descriptor variable a module declares, as `(set, binding, storage_class)`: the module's own statement of
+/// what it will index, which is the only thing that can answer whether our layout contains it. An `OpVariable` with
+/// no `DescriptorSet` or no `Binding` decoration is not a descriptor and is left out rather than reported at zero.
+pub fn descriptors(words: &[u32]) -> Vec<(u32, u32, u32)> {
+    if words.len() < HEADER || words[0] != 0x0723_0203 {
+        return Vec::new();
+    }
+    let mut variables: Vec<(u32, u32)> = Vec::new();
+    let mut sets: HashMap<u32, u32> = HashMap::new();
+    let mut bindings: HashMap<u32, u32> = HashMap::new();
+    let mut at = HEADER;
+    while at < words.len() {
+        let opcode = words[at] & 0xFFFF;
+        let length = (words[at] >> 16) as usize;
+        if length == 0 || at + length > words.len() {
+            break;
+        }
+        let operands = &words[at + 1..at + length];
+        match opcode {
+            // OpVariable: result type, result id, storage class
+            59 if operands.len() >= 3 => variables.push((operands[1], operands[2])),
+            // OpDecorate: target, decoration, value
+            71 if operands.len() >= 3 => match operands[1] {
+                34 => {
+                    sets.insert(operands[0], operands[2]);
+                }
+                33 => {
+                    bindings.insert(operands[0], operands[2]);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        at += length;
+    }
+    let mut out: Vec<(u32, u32, u32)> = variables
+        .iter()
+        .filter_map(|(id, storage)| {
+            let set = sets.get(id)?;
+            let binding = bindings.get(id)?;
+            Some((*set, *binding, *storage))
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+pub fn inputs(words: &[u32]) -> Vec<(u32, u32)> {
+    plain(varyings(words, STORAGE_INPUT))
+}
+
+fn varyings(words: &[u32], storage: u32) -> Vec<(u32, u32, String)> {
     if words.len() < HEADER || words[0] != 0x0723_0203 {
         return Vec::new();
     }
     let mut pointers: HashMap<u32, u32> = HashMap::new();
     let mut vectors: HashMap<u32, u32> = HashMap::new();
+    let mut vector_scalar: HashMap<u32, u32> = HashMap::new();
+    let mut scalars: HashMap<u32, (u32, &'static str)> = HashMap::new();
     let mut structs: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut locations: HashMap<u32, u32> = HashMap::new();
     let mut members: HashMap<(u32, u32), u32> = HashMap::new();
@@ -76,6 +371,13 @@ fn varyings(words: &[u32], storage: u32) -> Vec<(u32, u32)> {
         match opcode {
             OP_TYPE_VECTOR if operands.len() >= 3 => {
                 vectors.insert(operands[0], operands[2]);
+                vector_scalar.insert(operands[0], operands[1]);
+            }
+            OP_TYPE_FLOAT if operands.len() >= 2 => {
+                scalars.insert(operands[0], (operands[1], "f"));
+            }
+            OP_TYPE_INT if operands.len() >= 3 => {
+                scalars.insert(operands[0], (operands[1], if operands[2] == 1 { "i" } else { "u" }));
             }
             OP_TYPE_STRUCT if !operands.is_empty() => {
                 structs.insert(operands[0], operands[1..].to_vec());
@@ -108,19 +410,34 @@ fn varyings(words: &[u32], storage: u32) -> Vec<(u32, u32)> {
             _ => 1,
         }
     };
-    let mut found: Vec<(u32, u32)> = Vec::new();
+    let scalar = |ty: u32| -> String {
+        match scalars.get(&ty) {
+            Some(&(width, kind)) => format!("{kind}{width}"),
+            None => "?".to_owned(),
+        }
+    };
+    let type_name = |ty: u32| -> String {
+        match vectors.get(&ty) {
+            Some(&count) => {
+                let component = vector_scalar.get(&ty).copied().unwrap_or(ty);
+                format!("vec{count}<{}>", scalar(component))
+            }
+            None => scalar(ty),
+        }
+    };
+    let mut found: Vec<(u32, u32, String)> = Vec::new();
     for (id, pointer) in variables {
         let Some(&pointee) = pointers.get(&pointer) else {
             continue;
         };
         match (locations.get(&id), structs.get(&pointee)) {
             // One variable per varying, as a translated module declares them.
-            (Some(&location), _) => found.push((location, components(pointee))),
+            (Some(&location), _) => found.push((location, components(pointee), type_name(pointee))),
             // One variable naming a struct whose members carry the locations.
             (None, Some(field)) => {
                 for (index, &ty) in field.iter().enumerate() {
                     if let Some(&location) = members.get(&(pointee, index as u32)) {
-                        found.push((location, components(ty)));
+                        found.push((location, components(ty), type_name(ty)));
                     }
                 }
             }
@@ -222,6 +539,120 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VertexOutput {
     Some((words, "vs_main".to_owned()))
 }
 
+/// A vertex stage that takes the title's own attribute stream and maps it to clip space.
+///
+/// `VICTORY_VS_PIXEL=1`: the title's own draw reads its positions as the surface's own pixel
+/// coordinates — `(0,0) (0,2160) (3840,2160)` — and its own vertex module passes them to
+/// `gl_Position` unchanged, which puts the whole triangle outside the clip volume. This stage is the
+/// control that decides whether that missing transform is the whole fault: the position is
+/// `x*2/W-1, 1-y*2/H` from `location(0)`, every other varying the pixel stage reads is passed through
+/// from the same location, and the title's own fragment stage and target are kept. `CONTROL=yes` on
+/// every line it prints, because the positions are then ours and not the title's.
+pub fn stand_in_pixel_vertex(
+    width: f32,
+    height: f32,
+    vertex_inputs: &[(u32, u32)],
+    pixel_inputs: &[(u32, u32)],
+) -> Result<(Vec<u32>, String), String> {
+    let ty = |components: u32| match components {
+        2 => "vec2<f32>",
+        3 => "vec3<f32>",
+        _ => "vec4<f32>",
+    };
+    let position_components = vertex_inputs
+        .iter()
+        .find(|(location, _)| *location == 0)
+        .map(|(_, components)| *components)
+        .unwrap_or(4);
+    let mut parameters = String::new();
+    for (location, components) in vertex_inputs.iter().filter(|(location, _)| *location != 0) {
+        parameters.push_str(&format!(
+            ",\n  @location({location}) a{location}: {}",
+            ty(*components)
+        ));
+    }
+    // `VICTORY_VS_PIXEL=const`: the interface is declared the way the fragment stage consumes it - packed `f16`
+    // pairs in `u32` words - because a float `1.0` written where a half pair is read decodes as zero.
+    let constant = std::env::var("VICTORY_VS_PIXEL").ok().as_deref() == Some("const");
+    let ty_u = |components: u32| match components {
+        2 => "vec2<u32>",
+        3 => "vec3<u32>",
+        _ => "vec4<u32>",
+    };
+    let mut fields = String::new();
+    let mut assignments = String::new();
+    for (location, components) in pixel_inputs.iter() {
+        fields.push_str(&format!(
+            "  @location({location}) v{location}: {},\n",
+            if constant { ty_u(*components) } else { ty(*components) }
+        ));
+        // `VICTORY_VS_PIXEL=const`: the same transform with the varyings held at one constant, so the arm differs
+        // from the stand-in that painted only in the transform. A half-round-trip in the fragment stage decodes a
+        // float `1.0` as something else entirely, which is why the constant is written as halves here.
+        let decoded = |components: u32| {
+            let words = vec!["0x3C003C00u"; components as usize].join(", ");
+            format!("{}({words})", ty_u(components))
+        };
+        let source = if constant {
+            decoded(*components)
+        } else if *location == 0 {
+            format!("vec4<f32>(p0.xyz, 1.0)")
+        } else if vertex_inputs.iter().any(|(at, _)| at == location) {
+            format!("a{location}")
+        } else {
+            // A varying the fragment stage reads and this control cannot supply is refused by name rather than filled
+            // with zero: a zero varying and a fragment stage that writes nothing look identical in the image, and a
+            // control that starves the stage it is meant to test proves nothing about it.
+            return Err(format!(
+                "varying=missing location={location} (fragment declares {location}:{components}, the state's vertex module declares {})",
+                vertex_inputs
+                    .iter()
+                    .map(|(at, count)| format!("{at}:{count}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ));
+        };
+        assignments.push_str(&format!("  out.v{location} = {source};\n"));
+    }
+    let position = if position_components >= 3 {
+        "(p0.x * 2.0 / W - 1.0, 1.0 - p0.y * 2.0 / H, p0.z, 1.0)"
+    } else {
+        "(p0.x * 2.0 / W - 1.0, 1.0 - p0.y * 2.0 / H, 0.0, 1.0)"
+    };
+    let source = format!(
+        "const W: f32 = {width};\nconst H: f32 = {height};\n\nstruct VertexOutput {{\n  @builtin(position) position: vec4<f32>,\n{fields}}};\n\n@vertex\nfn vs_main(@location(0) p0: {position_type}{parameters}) -> VertexOutput {{\n  var out: VertexOutput;\n  out.position = vec4<f32>{position};\n{assignments}  return out;\n}}\n",
+        width = width,
+        height = height,
+        fields = fields,
+        position_type = ty(position_components.max(3)),
+        parameters = parameters,
+        position = position,
+        assignments = assignments,
+    );
+    let module = naga::front::wgsl::parse_str(&source)
+        .map_err(|error| format!("parse: {error:?}"))?;
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    )
+    .validate(&module)
+    .map_err(|error| format!("validate: {error:?}"))?;
+    let mut options = naga::back::spv::Options::default();
+    options
+        .flags
+        .remove(naga::back::spv::WriterFlags::ADJUST_COORDINATE_SPACE);
+    let pipeline = naga::back::spv::PipelineOptions {
+        shader_stage: naga::ShaderStage::Vertex,
+        entry_point: "vs_main".to_owned(),
+    };
+    let words = naga::back::spv::write_vec(&module, &info, &options, Some(&pipeline))
+        .map_err(|error| format!("write: {error}"))?;
+    if words.len() < HEADER {
+        return Err(format!("{} words is not a module", words.len()));
+    }
+    Ok((words, "vs_main".to_owned()))
+}
+
 /// A pixel stand-in that shows the picture instead of a flat colour.
 ///
 /// A pass whose own container did not convert is often a blit: it samples what the
@@ -286,6 +717,177 @@ fn ps_main(input: Input) -> @location(0) vec4<f32> {{
 /// `R32G32B32A32_UINT` view is a different read, and Vulkan rejects the pair. The
 /// console container's own `ImageFormat` is often undeclared (`0`, no format), so
 /// the shape is read from the fetch rather than assumed.
+/// One image sample's index, as far as one module can be read without executing it.
+#[derive(Clone, Debug)]
+pub struct SampleIndex {
+    /// The image operand's result id and the binding it is declared at, when the module declares one.
+    pub image: u32,
+    pub image_binding: Option<u32>,
+    pub sampler: u32,
+    pub sampler_binding: Option<u32>,
+    /// `constant(N)`, `runtime`, `runtime(opN)` or `unknown`: what the index operand's defining
+    /// instruction was.
+    pub formed: String,
+    /// The constant, when the index is one.
+    pub constant: Option<u32>,
+    /// `b31`, `b<k>`, `push`, `input`, `uniform` or `unknown`: the region the index was loaded from, by
+    /// a walk capped at six hops. `unknown` means this walk did not get there, not that the index has no
+    /// source.
+    pub source: String,
+}
+
+const OP_IMAGE_SAMPLE_IMPLICIT: u32 = 87;
+const OP_IMAGE_SAMPLE_EXPLICIT: u32 = 88;
+const OP_COMPOSITE_EXTRACT: u32 = 81;
+const OP_PTR_ACCESS_CHAIN: u32 = 67;
+
+/// The index each image sample reads, and where it comes from. Static and bounded: the sample's image
+/// operand, the `OpSampledImage` that defines it (if any), then the last operand of the access chain the
+/// image was loaded through. A runtime index cannot be evaluated here, and the caller prints `unknown`
+/// rather than a zero — an unread index is not index 0.
+pub fn sample_indices(words: &[u32]) -> Vec<SampleIndex> {
+    if words.len() < HEADER || words[0] != 0x0723_0203 {
+        return Vec::new();
+    }
+    let mut defined: HashMap<u32, u32> = HashMap::new();
+    let mut operands_of: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut variables: HashMap<u32, u32> = HashMap::new();
+    let mut descriptors: HashMap<u32, u32> = HashMap::new();
+    let mut pairs: HashMap<u32, (u32, u32)> = HashMap::new();
+    let mut samples: Vec<(u32, u32)> = Vec::new();
+    let mut at = HEADER;
+    while at < words.len() {
+        let opcode = words[at] & 0xFFFF;
+        let length = (words[at] >> 16) as usize;
+        if length == 0 || at + length > words.len() {
+            break;
+        }
+        let operands = &words[at + 1..at + length];
+        if let Some(result) = sample_result(opcode, operands) {
+            defined.insert(result, opcode);
+            operands_of.insert(result, operands.to_vec());
+        }
+        match opcode {
+            OP_VARIABLE if operands.len() >= 3 => {
+                variables.insert(operands[1], operands[2]);
+            }
+            OP_DECORATE if operands.len() >= 3 && operands[1] == DECORATION_BINDING => {
+                descriptors.insert(operands[0], operands[2]);
+            }
+            OP_SAMPLED_IMAGE if operands.len() >= 4 => {
+                pairs.insert(operands[1], (operands[2], operands[3]));
+            }
+            OP_IMAGE_FETCH | OP_IMAGE_READ | OP_IMAGE_SAMPLE_IMPLICIT
+            | OP_IMAGE_SAMPLE_EXPLICIT if operands.len() >= 3 => {
+                samples.push((operands[0], operands[2]));
+            }
+            _ => {}
+        }
+        at += length;
+    }
+    let walk_pointer = |mut current: u32| {
+        for _ in 0..6 {
+            match defined.get(&current).copied() {
+                Some(OP_LOAD) => {
+                    let Some(operands) = operands_of.get(&current) else {
+                        return current;
+                    };
+                    if operands.len() < 3 {
+                        return current;
+                    }
+                    current = operands[2];
+                }
+                Some(OP_ACCESS_CHAIN) | Some(OP_IN_BOUNDS_ACCESS_CHAIN)
+                | Some(OP_PTR_ACCESS_CHAIN) => {
+                    let Some(operands) = operands_of.get(&current) else {
+                        return current;
+                    };
+                    if operands.len() < 3 {
+                        return current;
+                    }
+                    current = operands[2];
+                }
+                _ => return current,
+            }
+        }
+        current
+    };
+    let binding_of = |id: u32| descriptors.get(&walk_pointer(id)).copied();
+    let source_of = |index: u32| -> String {
+        let pointer = walk_pointer(index);
+        match descriptors.get(&pointer) {
+            Some(binding) => format!("b{binding}"),
+            None => match variables.get(&pointer) {
+                Some(9) => "push".to_owned(),
+                Some(1) => "input".to_owned(),
+                Some(2) => "uniform".to_owned(),
+                _ => "unknown".to_owned(),
+            },
+        }
+    };
+    let mut out = Vec::new();
+    for (_, image_operand) in samples {
+        let (image, sampler) = pairs
+            .get(&image_operand)
+            .copied()
+            .unwrap_or((image_operand, 0));
+        // The index: the image is loaded through an access chain whose last operand is the index.
+        let mut index = None;
+        let mut current = image;
+        for _ in 0..6 {
+            match defined.get(&current).copied() {
+                Some(OP_LOAD) => {
+                    let Some(operands) = operands_of.get(&current) else { break };
+                    if operands.len() < 3 {
+                        break;
+                    }
+                    current = operands[2];
+                }
+                Some(OP_ACCESS_CHAIN) | Some(OP_IN_BOUNDS_ACCESS_CHAIN)
+                | Some(OP_PTR_ACCESS_CHAIN) => {
+                    let Some(operands) = operands_of.get(&current) else { break };
+                    if operands.len() < 3 {
+                        break;
+                    }
+                    index = operands.last().copied();
+                    current = operands[2];
+                }
+                _ => break,
+            }
+        }
+        let (formed, constant) = match index {
+            Some(index) => match (defined.get(&index).copied(), operands_of.get(&index)) {
+                (Some(OP_CONSTANT), Some(operands)) if operands.len() >= 3 => {
+                    (format!("constant({})", operands[2]), Some(operands[2]))
+                }
+                (Some(OP_LOAD), _) | (Some(OP_COMPOSITE_EXTRACT), _) => ("runtime".to_owned(), None),
+                (Some(opcode), _) => (format!("runtime(op{opcode})"), None),
+                (None, _) => ("unknown".to_owned(), None),
+            },
+            None => ("unknown".to_owned(), None),
+        };
+        out.push(SampleIndex {
+            image,
+            image_binding: binding_of(image),
+            sampler,
+            sampler_binding: if sampler != 0 { binding_of(sampler) } else { None },
+            formed,
+            constant,
+            source: index.map(source_of).unwrap_or_else(|| "unknown".to_owned()),
+        });
+    }
+    out
+}
+
+/// The result id of the instructions this scan cares about, `None` for the rest.
+fn sample_result(opcode: u32, operands: &[u32]) -> Option<u32> {
+    match opcode {
+        OP_LOAD | OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN | OP_PTR_ACCESS_CHAIN
+        | OP_CONSTANT | OP_COMPOSITE_EXTRACT | OP_VARIABLE => operands.get(1).copied(),
+        _ => None,
+    }
+}
+
 pub fn texel_fetch(words: &[u32], set: u32, binding: u32) -> Option<(u32, u32)> {
     if words.len() < HEADER || words[0] != 0x0723_0203 {
         return None;
@@ -343,7 +945,17 @@ pub fn texel_fetch(words: &[u32], set: u32, binding: u32) -> Option<(u32, u32)> 
             OP_SAMPLED_IMAGE if operands.len() >= 4 => {
                 pairs.insert(operands[1], operands[2]);
             }
-            OP_IMAGE_FETCH | OP_IMAGE_READ if operands.len() >= 3 => {
+            // A sampled image is read by a fetch, a read, or a sample. Scanning only the first two
+            // reported "this module never fetches or reads an image" about a module whose whole body
+            // is `OpImageSampleExplicitLod` -- a false absence, and the one that left binding 0 of the
+            // 4654-word fragment with no format to bind. `OpImageSample*` carries the same operand
+            // shape as `OpImageFetch`: result type, result id, then the image or sampled image.
+            OP_IMAGE_FETCH
+            | OP_IMAGE_READ
+            | OP_IMAGE_SAMPLE_IMPLICIT_LOD
+            | OP_IMAGE_SAMPLE_EXPLICIT_LOD
+                if operands.len() >= 3 =>
+            {
                 fetches.push((operands[0], operands[2]));
             }
             _ => {}
@@ -516,7 +1128,12 @@ pub fn texel_fetch_why(words: &[u32], set: u32, binding: u32) -> &'static str {
             OP_SAMPLED_IMAGE if operands.len() >= 4 => {
                 pairs.insert(operands[1], operands[2]);
             }
-            OP_IMAGE_FETCH | OP_IMAGE_READ if operands.len() >= 3 => {
+            OP_IMAGE_FETCH
+            | OP_IMAGE_READ
+            | OP_IMAGE_SAMPLE_IMPLICIT_LOD
+            | OP_IMAGE_SAMPLE_EXPLICIT_LOD
+                if operands.len() >= 3 =>
+            {
                 fetches.push(operands[2]);
             }
             _ => {}
@@ -524,7 +1141,7 @@ pub fn texel_fetch_why(words: &[u32], set: u32, binding: u32) -> &'static str {
         at += length;
     }
     if fetches.is_empty() {
-        return "no-load: this module never fetches or reads an image";
+        return "no-load: this module never fetches, reads or samples an image";
     }
     let mut reached = 0;
     let mut wrong_binding = 0;

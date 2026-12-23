@@ -28,12 +28,30 @@ use crate::{Stage, Translation};
 /// binds, so a container that differs by one byte in its metadata is a different
 /// key and cannot silently pick up another program's module.
 pub fn key(container: &[u8]) -> String {
-    blake3::hash(container).to_hex().to_string()
+    // The device's subgroup stage mask is part of the key. A module translated on a device without
+    // vertex subgroups carries a substituted lane index, and serving it to a device that has them
+    // would be a silent wrong answer -- the class of defect that has cost this crew the night.
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(container);
+    hasher.update(&crate::subgroup::subgroup_stages().to_le_bytes());
+    hasher.finalize().to_hex().to_string()
 }
 
 /// The baked module for this container, if the cache holds one.
 pub fn module(container: &[u8], cache: &Path) -> Result<Translation> {
-    module_named(&key(container), cache)
+    let key = key(container);
+    // Once, so the log says what this device looked up and under which mask: a key without the mask
+    // beside it cannot be joined to the bake that wrote it.
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+        tracing::info!(
+            key = %key,
+            subgroup_stages = format_args!("0x{:08x}", crate::subgroup::subgroup_stages()),
+            cache = %cache.display(),
+            "baked-module: the key this device looks up, and the subgroup stage mask the key carries"
+        );
+    }
+    module_named(&key, cache)
 }
 
 /// The baked module filed under one name, if the cache holds one.

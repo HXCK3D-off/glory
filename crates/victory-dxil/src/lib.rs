@@ -17,8 +17,10 @@ use anyhow::{Context, Result, anyhow, bail};
 mod aliases;
 mod console;
 mod standin;
+mod subgroup;
 
 pub use aliases::unify_typed_aliases;
+pub use subgroup::{legalise_vertex_subgroups, set_subgroup_stages, subgroup_stages};
 pub use console::{key as console_key, module as console_module, module_named as console_module_named};
 pub use standin::{compute_probe, stand_in, state_colour, window_probe};
 use dxil_spirv_sys as ffi;
@@ -186,6 +188,21 @@ pub fn translate(container: &[u8]) -> Result<Translation> {
         // Vulkan; the pass collapses it to the one variable the driver will accept, and leaves
         // a module it cannot rewrite exactly as the converter emitted it.
         let _ = unify_typed_aliases(&mut words);
+        // A vertex stage that reads `SubgroupLocalInvocationId` on a device whose
+        // `supportedStages` lacks `VERTEX` computes an arbitrary value, and a module that forms an
+        // index from it computes an arbitrary index. The substitution is decided here, at
+        // translation time, because the module is cached and a cached module must not be served to
+        // a device whose mask differs.
+        if let Some(line) = subgroup::legalise_vertex_subgroups(&mut words, stage) {
+            let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            tracing::warn!(
+                stage = ?stage,
+                module = %format!("blake3:{}", blake3::hash(&bytes).to_hex()),
+                words = words.len(),
+                "{}",
+                line
+            );
+        }
         let entry = entry_point_name(&words)?;
         Ok(Translation {
             stage,

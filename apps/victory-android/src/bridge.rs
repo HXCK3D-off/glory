@@ -401,6 +401,55 @@ fn record_pipeline(handle: u64, description: *const u8, bytes: u32, kind: Pipeli
     // for the duration of that call. This is the one place in the port where "read it now or lose it" is literal.
     let reader = read_guest as fn(u64, &mut [u8]) -> bool;
     let layout = victory_gpu::vulkan::frame::snapshot_layout(&text, kind, &reader).unwrap_or_default();
+    // The semantic names, read here because here is the only place they are valid. The title's
+    // `SemanticName` is an `LPCSTR` it owns and only promises for the duration of this call, and
+    // the port binds the layout's element **index** to the shader's location because it never read
+    // the name -- so on a title whose layout order differs from its shader's declaration order,
+    // every element lands one place off. One line per element with the string, so the next window
+    // can say whether the two orders agree instead of inferring it from a format.
+    if !layout.is_empty() {
+        // 64, not 8: the first eight layouts a window builds are the two-element ones from
+        // startup, and the state whose names decide the mapping is built later. A cap that
+        // hides the subject is a cap that answers a different question.
+        static NAMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if NAMED.fetch_add(1, Ordering::Relaxed) < 64 {
+            for (index, row) in layout.chunks_exact(64).enumerate() {
+                let pointer = u64::from_le_bytes(row[0..8].try_into().expect("eight bytes"));
+                let semantic_index = u32::from_le_bytes(row[8..12].try_into().expect("four bytes"));
+                let format = u32::from_le_bytes(row[12..16].try_into().expect("four bytes"));
+                let offset = u32::from_le_bytes(row[20..24].try_into().expect("four bytes"));
+                // The name was copied by `snapshot_layout` while the title's call was still on the
+                // stack. Reading it here would be reading it after the title freed it, which is the
+                // defect the snapshot exists to avoid.
+                let end = row[32..].iter().position(|byte| *byte == 0).unwrap_or(32);
+                let name = if end == 0 {
+                    "unreadable".to_owned()
+                } else {
+                    String::from_utf8_lossy(&row[32..32 + end]).into_owned()
+                };
+                // The raw bytes beside the string, because a garbage read and a null read both
+                // come back as something that is not `POSITION`: a null is `unreadable` with no
+                // bytes, a stale pointer is `unreadable` or mojibake with bytes behind it, and a
+                // good read is ASCII ending in a zero. Without the bytes the three look alike.
+                let raw = row[32..48]
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<Vec<_>>()
+                    .join("");
+                tracing::info!(
+                    state = format_args!("0x{handle:x}"),
+                    element = index,
+                    name = %name,
+                    raw = %raw,
+                    pointer = format_args!("0x{pointer:x}"),
+                    semantic_index,
+                    format,
+                    offset,
+                    "element-name: the semantic this element carries, read while the title's call is still on the stack"
+                );
+            }
+        }
+    }
     if !layout.is_empty() {
         static SNAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         const CAP: u64 = 8;

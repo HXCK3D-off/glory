@@ -51,11 +51,17 @@
 
         <!-- The title runs here. `NativeActivity` loads the library named in the
              meta-data and calls its `android_main`; the Java subclass adds one
-             thing - an ending it can write down when the activity finishes. -->
+             thing - an ending it can write down when the activity finishes.
+
+             Exported so a measurement arm can start it with `am start` and send
+             no input at all: the launcher's Play control was the only way in, and
+             a tap at our own control is still a tap on the person's phone. The
+             activity takes no intent extras and its own code starts it the same
+             way, so an external start is the same start. -->
         <activity
             android:name=".GameActivity"
             android:configChanges="orientation|keyboardHidden|screenSize|screenLayout|uiMode|smallestScreenSize|density|navigation"
-            android:exported="false"
+            android:exported="true"
             android:launchMode="singleTask"
             android:screenOrientation="landscape"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">

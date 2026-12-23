@@ -912,6 +912,143 @@ mod tests {
         assert_eq!(block.size(2, 0), 128);
         assert_eq!(block.size(1, 0), 4);
     }
+
+    /// The module a run dumped, reflected with no device at all: `VICTORY_TEST_SPV=<path>` names the
+    /// file. The defect this asserts against is a runtime array read as an empty one -- `4654`, the
+    /// composite pass, declares its sampled images with no length, `count = 0` is the encoding of
+    /// "unbounded", and a binding whose `reserve()` were 0 would have no slot to write at all.
+    /// Run against the dump's own md5-checked bytes, so the answer is the title's module and not a
+    /// fixture written to agree with the code.
+    #[test]
+    fn a_runtime_sampled_image_array_reserves_eight() {
+        let Some(path) = std::env::var_os("VICTORY_TEST_SPV") else {
+            eprintln!("VICTORY_TEST_SPV is unset: no module named, nothing asserted");
+            return;
+        };
+        let bytes = std::fs::read(&path).expect("the module reads");
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|word| u32::from_le_bytes(word.try_into().expect("four bytes")))
+            .collect();
+        let module = module_of(&words);
+        let bindings = module.set(0);
+        eprintln!(
+            "{path:?} words={} set0={bindings:?}",
+            words.len()
+        );
+        let samples = crate::vulkan::interface::sample_indices(&words);
+        eprintln!(
+            "samples: {:?}",
+            samples
+                .iter()
+                .map(|sample| (
+                    sample.image,
+                    sample.image_binding,
+                    sample.sampler,
+                    sample.sampler_binding,
+                    sample.formed.clone(),
+                    sample.constant,
+                    sample.source.clone()
+                ))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !samples.is_empty(),
+            "the module's three samples were not found at all"
+        );
+        // What the scan does resolve: the image at set 0 binding 0 and the sampler at binding 1, for every
+        // sample. What it does not: the index operand itself, whose `formed` is `unknown` on this module —
+        // that is the scanner's limit, and `array-index:` prints the word rather than a zero. The assertion
+        // is therefore on the bindings, and the index is reported as what it is.
+        for sample in &samples {
+            assert_eq!(
+                sample.image_binding,
+                Some(0),
+                "a sample's image is not the set-0 binding 0 the reflection records"
+            );
+            assert_eq!(
+                sample.sampler_binding,
+                Some(1),
+                "a sample's sampler is not the set-0 binding 1 the reflection records"
+            );
+            eprintln!(
+                "sample image={} binding={:?} sampler={} binding={:?} index_formed={} source={}",
+                sample.image,
+                sample.image_binding,
+                sample.sampler,
+                sample.sampler_binding,
+                sample.formed,
+                sample.source
+            );
+        }
+        let images: Vec<&Binding> = bindings
+            .iter()
+            .filter(|binding| {
+                matches!(
+                    binding.kind,
+                    Kind::CombinedImageSampler | Kind::SampledImage
+                )
+            })
+            .collect();
+        eprintln!(
+            "sampled images at set 0: {:?}",
+            images
+                .iter()
+                .map(|binding| (
+                    binding.binding,
+                    binding.kind,
+                    binding.count,
+                    binding.reserve()
+                ))
+                .collect::<Vec<_>>()
+        );
+        assert!(!images.is_empty(), "set 0 declares no sampled image");
+        // The sampler beside them: a separate `OpTypeSampler` array with no length, which the fill has to
+        // arm at every reserved element or an image slot samples through an undefined sampler.
+        let samplers: Vec<&Binding> = bindings
+            .iter()
+            .filter(|binding| matches!(binding.kind, Kind::Sampler))
+            .collect();
+        eprintln!(
+            "samplers at set 0: {:?}",
+            samplers
+                .iter()
+                .map(|binding| (binding.binding, binding.count, binding.reserve()))
+                .collect::<Vec<_>>()
+        );
+        for sampler in samplers.iter().filter(|binding| binding.count == 0) {
+            assert_eq!(
+                sampler.reserve(),
+                UNBOUNDED_CAP,
+                "s0/b{} sampler array reserves {} slot(s)",
+                sampler.binding,
+                sampler.reserve()
+            );
+        }
+        let unbounded: Vec<&&Binding> = images
+            .iter()
+            .filter(|binding| binding.count == 0)
+            .collect();
+        assert!(
+            !unbounded.is_empty(),
+            "no sampled image at set 0 is a runtime array"
+        );
+        for binding in unbounded {
+            assert_eq!(
+                binding.reserve(),
+                UNBOUNDED_CAP,
+                "s0/b{} reserves {} slot(s)",
+                binding.binding,
+                binding.reserve()
+            );
+            assert_ne!(
+                binding.reserve(),
+                0,
+                "s0/b{} reserves nothing, which is the empty array this switch is about",
+                binding.binding
+            );
+        }
+    }
 }
 
 /// What this device's stages support for subgroup operations, as `VkPhysicalDeviceSubgroupProperties`
@@ -995,12 +1132,19 @@ pub fn stage_names(mask: u32) -> String {
         (0x1000, "TASK"),
         (0x2000, "MESH"),
     ];
-    STAGES
+    // A name list alone cannot be checked: a bit this table does not know is dropped silently and
+    // then reads exactly like a bit the device did not set. The remainder is printed by value, so
+    // the list and the mask beside it can be reconciled without trusting the table.
+    let known = STAGES.iter().fold(0u32, |bits, (bit, _)| bits | *bit);
+    let mut names: Vec<String> = STAGES
         .iter()
         .filter(|(bit, _)| mask & *bit != 0)
-        .map(|(_, name)| *name)
-        .collect::<Vec<_>>()
-        .join("|")
+        .map(|(_, name)| (*name).to_owned())
+        .collect();
+    if mask & !known != 0 {
+        names.push(format!("UNKNOWN(0x{:08x})", mask & !known));
+    }
+    names.join("|")
 }
 
 /// The operation names an operation mask holds.
@@ -1015,12 +1159,16 @@ pub fn operation_names(mask: u32) -> String {
         (0x40, "CLUSTERED"),
         (0x80, "QUAD"),
     ];
-    OPERATIONS
+    let known = OPERATIONS.iter().fold(0u32, |bits, (bit, _)| bits | *bit);
+    let mut names: Vec<String> = OPERATIONS
         .iter()
         .filter(|(bit, _)| mask & *bit != 0)
-        .map(|(_, name)| *name)
-        .collect::<Vec<_>>()
-        .join(",")
+        .map(|(_, name)| (*name).to_owned())
+        .collect();
+    if mask & !known != 0 {
+        names.push(format!("UNKNOWN(0x{:08x})", mask & !known));
+    }
+    names.join(",")
 }
 
 /// Whether a stage may use the subgroup capabilities a module declares, and the numbers it was

@@ -39,6 +39,7 @@ pub mod image;
 pub mod inputs;
 pub mod lower;
 pub mod interface;
+pub mod screen;
 pub mod pipeline;
 pub mod reflect;
 

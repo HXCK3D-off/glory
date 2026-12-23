@@ -1124,8 +1124,31 @@ fn own_bits_on() -> bool {
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+pub fn host_settings() -> [u32; 5] {
+    [
+        host_max_wave(),
+        super::shader::view_heap_limit(),
+        super::shader::raw_views(),
+        host_rdna(),
+        host_subgroup_stages(),
+    ]
+}
+
+static HOST_SUBGROUP_STAGES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Tells the translator what `VkPhysicalDeviceSubgroupProperties::supportedStages` reported.
+///
+/// Part of the translation, and therefore part of the cache key ([`host_settings`]): a module
+/// translated on a device without vertex subgroups carries a substituted lane index, and serving it
+/// to a device that has them would be a silent wrong answer. The mask rather than a boolean, because
+/// a device that supports a different set of stages is a third host.
+pub fn set_host_subgroup_stages(mask: u32) {
+    HOST_SUBGROUP_STAGES.store(mask, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The stage mask the device reported, as [`set_host_subgroup_stages`] recorded it.
+pub fn host_subgroup_stages() -> u32 {
+    HOST_SUBGROUP_STAGES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

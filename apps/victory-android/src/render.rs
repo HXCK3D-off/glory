@@ -71,7 +71,23 @@ pub enum Frame {
 }
 
 /// How long one display frame may spend draining the title's queue.
-const DRAIN: std::time::Duration = std::time::Duration::from_millis(12);
+///
+/// `VICTORY_DRAIN_MS=<n>`: the budget in milliseconds, defaulting to the shipped 12. The switch
+/// exists because the title can offer far more lists than one frame's budget can run: the loader's
+/// handoff then fills to its 65 536-command limit and evicts the oldest lists, which are the ones
+/// carrying draws. A larger budget lets one frame drain more of them, at the cost of the display
+/// frame's own time. The budget is measured from the start of the batch, so it covers the window
+/// fill and the pass's begin as well as the lists.
+fn drain_budget() -> std::time::Duration {
+    static BUDGET: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let ms = std::env::var("VICTORY_DRAIN_MS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(12);
+        std::time::Duration::from_millis(ms)
+    })
+}
 
 /// How many presented planes this host keeps a draw for. The title double
 /// buffers, and a frame that alternates between two planes must not build a
@@ -436,6 +452,31 @@ fn note_container(bytes: &[u8]) -> Option<[u8; 16]> {
     Some(digest)
 }
 
+/// One image's counts in the four fields every judgement line in this host prints: how much of it
+/// is not black, how many distinct colours it holds, the most frequent of them as ARGB with its
+/// count, and how many pixels it has at all. `None` is an image this host holds no readback of, and
+/// it says that in the same position rather than reading as a black frame.
+fn judged(summary: Option<&victory_gpu::vulkan::frame::Summary>) -> (u64, usize, String, u64) {
+    match summary {
+        Some(summary) => (
+            summary.total.saturating_sub(summary.black),
+            summary.top.len(),
+            summary
+                .top
+                .first()
+                .map(|(rgba, count)| {
+                    format!(
+                        "0x{:02x}{:02x}{:02x}{:02x}:{count}",
+                        rgba[3], rgba[0], rgba[1], rgba[2]
+                    )
+                })
+                .unwrap_or_else(|| "none".to_owned()),
+            summary.total,
+        ),
+        None => (0, 0, "no image".to_owned(), 0),
+    }
+}
+
 /// A stage's words, its entry point, and whether the bake cache supplied them.
 ///
 /// The title's containers carry console machine code where `dxc` writes bitcode -
@@ -520,6 +561,56 @@ struct Tables {
     version: u64,
     resources: std::collections::HashMap<u64, victory_gpu::vulkan::frame::Resource>,
     pipelines: std::collections::HashMap<u64, victory_gpu::vulkan::frame::PipelineState>,
+}
+
+/// One frame's identity, shared by every line that describes that frame. Two instruments (`frame-contents`
+/// and `presented-states summary`) described one frame and nothing joined them, so not one zero read could be
+/// attributed to a pass; this is the join. Incremented once per `draw`, read by both.
+static FRAME_ID: AtomicU64 = AtomicU64::new(0);
+
+fn frame_id() -> u64 {
+    FRAME_ID.load(Ordering::Relaxed)
+}
+
+/// Frames judged, and how many of those were not black, split by the writer's shape (`A`, `B`, `C`, and
+/// `unknown` for a writer this host never built). A frame whose last writer is shape `C` says nothing about
+/// the compositor, so a single `nonblack` was a number about an unknown mix of passes.
+static JUDGED: [AtomicU64; 8] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+fn shape_slot(shape: &str) -> usize {
+    match shape {
+        "A" => 0,
+        "B" => 1,
+        "C" => 2,
+        _ => 3,
+    }
+}
+
+fn record_judged(shape: &str, nonblack: u64) {
+    let slot = shape_slot(shape);
+    JUDGED[slot * 2].fetch_add(1, Ordering::Relaxed);
+    if nonblack > 0 {
+        JUDGED[slot * 2 + 1].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn judged_text() -> String {
+    let mut out = Vec::new();
+    for (slot, name) in [(0usize, "A"), (1, "B"), (2, "C"), (3, "unknown")] {
+        let frames = JUDGED[slot * 2].load(Ordering::Relaxed);
+        let painted = JUDGED[slot * 2 + 1].load(Ordering::Relaxed);
+        out.push(format!("shape{name}={frames} nonblack{name}={painted}"));
+    }
+    out.join(" ")
 }
 
 /// The whole run's draw accounting, exact and cumulative.
@@ -876,6 +967,12 @@ fn console_user_data() -> [u32; 32] {
     }
     let cbv = victory_gpu::vulkan::frame::pc_cbv_address();
     if cbv == 0 {
+        static NONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if NONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+            tracing::warn!(
+                "window-cbv: no constant buffer was recorded for the table, so the block stays zero"
+            );
+        }
         return words;
     }
     let mut bytes = [0u8; 128];
@@ -898,12 +995,21 @@ fn console_user_data() -> [u32; 32] {
         ]);
     }
     static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+        let show = |slice: &[u32]| {
+            slice
+                .iter()
+                .map(|word| format!("{word:08x}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
         tracing::warn!(
             cbv = format_args!("0x{cbv:x}"),
-            first = format_args!("0x{:08x}", words[0]),
-            third = format_args!("0x{:08x}", words[2]),
-            "window-cbv: the console's user data now come from the constant buffer the table names"
+            nonzero = words.iter().filter(|word| **word != 0).count(),
+            d0_7 = %show(&words[..8]),
+            d8_15 = %show(&words[8..16]),
+            d16_23 = %show(&words[16..24]),
+            "window-cbv: the console's user data now come from the constant buffer the table names, with the words it read so the block can be checked by arithmetic"
         );
     }
     words
@@ -1205,7 +1311,14 @@ impl Renderer {
                             window_offset: bias,
                         };
                         unsafe {
-                            executor.set_window(&self.device, &self.memory, &bytes, console)?;
+                            executor.set_window(
+                                &self.device,
+                                &self.memory,
+                                &|at: u64, out: &mut [u8]| crate::bridge::read_guest(at, out),
+                                "window-cover",
+                                &bytes,
+                                console,
+                            )?;
                             executor.seed(Some(console));
                         }
                     }
@@ -1248,6 +1361,56 @@ impl Renderer {
         }
         if srv_page.is_none() {
             victory_gpu::vulkan::frame::pin_window_srv(None);
+        }
+        // `VICTORY_WINDOW_FROM_WRITERS=1`: the page the title's own writers aimed at most, when nothing above resolved
+        // one. The walk guesses from the console's shape and the capture needs a view the module never binds; this is
+        // the one page in the run the title is known to have written. Off by default, and the judge is the reading.
+        if victory_gpu::vulkan::frame::window_from_writers()
+            && let Some(page) = victory_gpu::vulkan::frame::top_writer_page()
+        {
+            let mut bytes = vec![0u8; victory_gpu::vulkan::frame::WINDOW_BYTES as usize];
+            let readable = crate::bridge::read_guest(page, &mut bytes);
+            let words: Vec<String> = bytes[..32]
+                .chunks_exact(4)
+                .map(|word| format!("{:08x}", u32::from_le_bytes([word[0], word[1], word[2], word[3]])))
+                .collect();
+            let nonzero = bytes
+                .chunks_exact(4)
+                .filter(|word| *word != [0u8, 0u8, 0u8, 0u8])
+                .count();
+            static WRITER_LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seen = WRITER_LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if seen < 4 || seen % 600 == 0 {
+                tracing::warn!(
+                    page = format_args!("0x{page:x}"),
+                    readable,
+                    nonzero_dwords = nonzero,
+                    first_dwords = %words.join(","),
+                    "window-from-writers: the page the console's own writes aimed at, filled into the data window at bias 0"
+                );
+            }
+            if readable {
+                let console = victory_gpu::vulkan::frame::Console {
+                    table_base: None,
+                    user_data: console_user_data(),
+                    window_offset: 0,
+                };
+                if let Some(executor) = self.executor.as_mut() {
+                    unsafe {
+                        executor.set_window(
+                            &self.device,
+                            &self.memory,
+                            &|at: u64, out: &mut [u8]| crate::bridge::read_guest(at, out),
+                            "window-from-writers",
+                            &bytes,
+                            console,
+                        )?;
+                        executor.seed(Some(console));
+                    }
+                    victory_gpu::vulkan::frame::note_window_choice("writers", page);
+                    return Ok(());
+                }
+            }
         }
         let sampled_first = srv_page.map(|(_, page, _, _)| page).or_else(|| {
             let page = self
@@ -1702,7 +1865,16 @@ impl Renderer {
         let Some(executor) = self.executor.as_mut() else {
             return Ok(());
         };
-        unsafe { executor.set_window(&self.device, &self.memory, &bytes, console)? };
+        unsafe {
+            executor.set_window(
+                &self.device,
+                &self.memory,
+                &|at: u64, out: &mut [u8]| crate::bridge::read_guest(at, out),
+                "window-fill",
+                &bytes,
+                console,
+            )?
+        };
         executor.seed(Some(console));
         Ok(())
     }
@@ -2049,6 +2221,12 @@ impl Renderer {
         let mut draws = 0u32;
         let (mut white_recorded, mut white_issued) = (0u32, 0u32);
         let mut frame_states: Vec<(u64, u32)> = Vec::new();
+        // Per-list census: `state-census` says a frame's states and nothing about the lists
+        // that produced them, so a frame of ten lists that each returned before their draws
+        // looks exactly like a frame with no draws at all. These two count the arms; the line
+        // below carries every field of the report for one list.
+        let mut lists_ok = 0u32;
+        let mut lists_err = 0u32;
         let (mut other_recorded, mut other_issued) = (0u32, 0u32);
         let mut refused = 0u32;
         let mut skipped = 0u32;
@@ -2108,7 +2286,7 @@ impl Renderer {
                 why = "count";
                 break;
             }
-            if lists > 0 && started.elapsed() >= DRAIN {
+            if lists > 0 && started.elapsed() >= drain_budget() {
                 why = "budget";
                 break;
             }
@@ -2124,12 +2302,14 @@ impl Renderer {
                 list
             };
             took += 1;
+            LIST_PRESENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // The batch's stamp is the first list's, and a list offered by a later present is the
             // next frame's: replayed here it would put its draws and its writes in front of this
             // frame's present. It is held for the next drain instead, and compared before replay.
             if let Some(batch) = batch_stamp {
                 if list.present != batch {
                     self.census.batches_cut += 1;
+                    note_cut_why("present-crossed");
                     static CROSSED: AtomicU64 = AtomicU64::new(0);
                     let cut = CROSSED.fetch_add(1, Ordering::Relaxed);
                     if cut < 8 || cut % 600 == 0 {
@@ -2142,6 +2322,7 @@ impl Renderer {
                         );
                     }
                     self.held_list = Some(list);
+                    LIST_HELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     why = "present";
                     break;
                 }
@@ -2242,7 +2423,44 @@ impl Renderer {
                     other_issued += report.other.issued;
                     // The states that drew, accumulated across the frame: `begin`
                     // runs once per list, so a per-list read is the last list's set.
-                    for (state, draws) in executor.take_states() {
+                    let drained = executor.take_states();
+                    let states_this_list = drained.len() as u32;
+                    let mut line = format!(
+                        "commands={} draws_recorded={} draws_issued={} states={states_this_list} accumulated={} nostate={} nopipe={} notarget={} zerocount={} uploadfailed={} skipped={} target={} target_reason={} first_error=",
+                        list.len(),
+                        report.draws_recorded,
+                        report.draws,
+                        frame_states.len(),
+                        report.refusals.no_state,
+                        report.refusals.no_pipeline,
+                        report.refusals.no_target,
+                        report.refusals.zero_count,
+                        report.refusals.upload_failed,
+                        report.skipped.len(),
+                        match report.target_resource {
+                            Some(target) => format!("0x{target:x}"),
+                            None => "none".to_owned(),
+                        },
+                        match (
+                            report.target_resource.is_some(),
+                            report.skipped.iter().find(|(site, _, _)| site.starts_with("target")),
+                        ) {
+                            (true, _) => "resolved".to_owned(),
+                            (false, Some((site, _, why))) => format!("{site}: {why}"),
+                            (false, None) => "no-target-bound-in-this-list".to_owned(),
+                        }
+                    );
+                    line.push_str(
+                        &report
+                            .skipped
+                            .first()
+                            .map(|(site, _, why)| format!("{site}: {why}"))
+                            .unwrap_or_else(|| "none".to_owned())
+                            .chars()
+                            .take(120)
+                            .collect::<String>(),
+                    );
+                    for (state, draws) in drained {
                         match frame_states.iter_mut().find(|(seen, _)| *seen == state) {
                             Some((_, count)) => *count += draws,
                             None => frame_states.push((state, draws)),
@@ -2274,10 +2492,37 @@ impl Renderer {
                     if report.target.is_some() {
                         target = report.target;
                     }
+                    for (_, _, why) in &report.skipped {
+                        note_skip_why(why);
+                    }
+                    LIST_SKIPPED.fetch_add(
+                        report.skipped.len() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    LIST_EXECUTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     lists += 1;
+                    lists_ok += 1;
+                    tracing::warn!(
+                        "list-census: lists={} ok={} errored={} {}",
+                        lists_ok + lists_err,
+                        lists_ok,
+                        lists_err,
+                        line
+                    );
                 }
                 Err(error) => {
                     refused += 1;
+                    lists_err += 1;
+                    tracing::warn!(
+                        "list-census: lists={} ok={} errored={} commands={} draws_recorded=unknown draws_issued=unknown states=unknown accumulated={} nostate=unknown nopipe=unknown notarget=unknown zerocount=unknown uploadfailed=unknown skipped=unknown target=unknown target_reason=unknown first_error={}",
+                        lists_ok + lists_err,
+                        lists_ok,
+                        lists_err,
+                        list.len(),
+                        frame_states.len(),
+                        format_args!("{error:#}").to_string().chars().take(120).collect::<String>()
+                    );
+                    LIST_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     self.census.lists_errored += 1;
                     static LOGGED: AtomicU64 = AtomicU64::new(0);
                     if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -2290,7 +2535,136 @@ impl Renderer {
                 }
             }
         }
+        {
+            // Why this frame's drain stopped, how many lists it took and how long it spent, once
+            // per frame -- and beside the capped table, the true totals and the count of each
+            // reason, so a capped line is never read as a count.
+            static DRAIN_LINES: AtomicU64 = AtomicU64::new(0);
+            static DRAIN_FRAMES: AtomicU64 = AtomicU64::new(0);
+            static DRAIN_LISTS: AtomicU64 = AtomicU64::new(0);
+            static DRAIN_WHY: [AtomicU64; 5] = [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ];
+            let slot = match why {
+                "count" => 0usize,
+                "budget" => 1,
+                "empty" => 2,
+                "present" => 3,
+                _ => 4,
+            };
+            DRAIN_WHY[slot].fetch_add(1, Ordering::Relaxed);
+            let drained = DRAIN_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+            let total = DRAIN_LISTS.fetch_add(u64::from(took), Ordering::Relaxed) + u64::from(took);
+            let seen = DRAIN_LINES.fetch_add(1, Ordering::Relaxed);
+            if seen < 4096 {
+                let (offered, taken, pending) = crate::bridge::frame_counts();
+                tracing::warn!(
+                    frame = self.frames,
+                    why,
+                    lists = took,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    budget_ms = drain_budget().as_millis() as u64,
+                    pending,
+                    offered,
+                    taken,
+                    "drain: why this frame's drain stopped, how many lists it took, how long it spent, and what the loader's handoff holds"
+                );
+            }
+            if drained % 600 == 0 {
+                tracing::warn!(
+                    frames = drained,
+                    lists = total,
+                    count = DRAIN_WHY[0].load(Ordering::Relaxed),
+                    budget = DRAIN_WHY[1].load(Ordering::Relaxed),
+                    empty = DRAIN_WHY[2].load(Ordering::Relaxed),
+                    present = DRAIN_WHY[3].load(Ordering::Relaxed),
+                    other = DRAIN_WHY[4].load(Ordering::Relaxed),
+                    "drain-total: every frame so far, the lists they took, and why each drain stopped"
+                );
+            }
+        }
         unsafe { executor.flush(&self.device)? };
+        // `VICTORY_CONTROL_TRIANGLE=1`: the host's own magenta triangle, drawn into the target the
+        // present will show, through the two stages `compute::control_triangle` assembles and a pass
+        // this host builds for them. This is the control the last three arms did not have: it reads
+        // nothing of the title's, so a magenta image is this port's own drawing and nothing else.
+        //
+        // Three lines make the reading, in the order the question is asked:
+        //   control-triangle  the population: the draw was submitted, with its count and its state;
+        //   control-target    the target judged immediately after that draw, from the GPU;
+        //   bound-contents    (below, every frame under this switch) the image the present samples;
+        //   control-half      (after that) the same triangle at a half-target viewport over a black
+        //                     clear, which must judge as *partially* painted or the judgement is blind.
+        let control_triangle = std::env::var_os("VICTORY_CONTROL_TRIANGLE").is_some();
+        let control_half = std::env::var_os("VICTORY_CONTROL_HALF").is_some();
+        if control_triangle {
+            let magenta = [1.0f32, 0.0, 1.0, 1.0];
+            match unsafe { executor.control_paint(&self.device, &self.memory, magenta, false) } {
+                Ok(paint) => {
+                    let (before_nonblack, before_colours, before_top, before_total) =
+                        judged(paint.before.as_ref());
+                    let (nonblack, colours, top, total) = judged(paint.after.as_ref());
+                    tracing::warn!(
+                        target = format_args!("0x{:x}", paint.target),
+                        source = paint.source,
+                        extent = format_args!("{}x{}", paint.extent.0, paint.extent.1),
+                        clear = format_args!(
+                            "0x{:02x}{:02x}{:02x}{:02x}",
+                            (paint.clear[0].clamp(0.0, 1.0) * 255.0) as u8,
+                            (paint.clear[1].clamp(0.0, 1.0) * 255.0) as u8,
+                            (paint.clear[2].clamp(0.0, 1.0) * 255.0) as u8,
+                            (paint.clear[3].clamp(0.0, 1.0) * 255.0) as u8
+                        ),
+                        viewport = format_args!(
+                            "{}x{}@{},{}",
+                            paint.viewport[2] as u32, paint.viewport[3] as u32,
+                            paint.viewport[0] as i32, paint.viewport[1] as i32
+                        ),
+                        viewport_kind = if paint.half { "half" } else { "full" },
+                        submitted = 1,
+                        vertices = 3,
+                        instances = 1,
+                        sets = 0,
+                        vertex_buffers = 0,
+                        push_constants = 0,
+                        vs_entry = %paint.vertex_entry,
+                        fs_entry = %paint.fragment_entry,
+                        vs_words = paint.vertex_words,
+                        fs_words = paint.fragment_words,
+                        nonblack_before = before_nonblack,
+                        colours_before = before_colours,
+                        top_before = %before_top,
+                        total_before = before_total,
+                        control = "yes",
+                        "control-triangle: the control's own draw was submitted -- our pipeline, our clear, three hard vertices, nothing of the title's"
+                    );
+                    tracing::warn!(
+                        target = format_args!("0x{:x}", paint.target),
+                        extent = format_args!("{}x{}", paint.extent.0, paint.extent.1),
+                        nonblack,
+                        colours,
+                        top = %top,
+                        total,
+                        painted = if total != 0 {
+                            format!("{:.3}", nonblack as f64 / total as f64)
+                        } else {
+                            "no image".to_owned()
+                        },
+                        control = "yes",
+                        "control-target: the target judged immediately after the control's draw"
+                    );
+                }
+                Err(error) => tracing::warn!(
+                    error = format_args!("{error:#}"),
+                    submitted = 0,
+                    "control-triangle: the control's draw did not run, so this frame has no population and says nothing about painting"
+                ),
+            }
+        }
         // The image the batch actually bound, read straight after the draws and
         // **before** the present: not at present time, not on the judged target.
         // Once in sixty frames -- a 4K readback per frame would change the frame
@@ -2311,7 +2685,10 @@ impl Renderer {
                 .present_target()
                 .is_some_and(|(_, draws, _, _)| draws > 0)
                 && !DRAWN_READ.swap(true, Ordering::Relaxed);
-            if (which % 60 == 0 || first_drawn)
+            // `VICTORY_CONTROL_TRIANGLE=1` reads this image every frame: under the control the
+            // target has just been cleared and painted by this host, so the only thing this line
+            // can still be wrong about is which image the present samples.
+            if (which % 60 == 0 || first_drawn || control_triangle)
                 && let Some((bound, bound_draws, bound_tail, _)) = executor.present_target() {
                 match unsafe { executor.summary_of(&self.device, &self.memory, bound) } {
                     Ok(Some(summary)) => tracing::warn!(
@@ -2360,6 +2737,55 @@ impl Renderer {
                 }
             }
         }
+        // `VICTORY_CONTROL_HALF=1`: the same triangle, the same pipeline, over a black clear with a
+        // viewport over the left half of the target. A judgement that can only see all-or-nothing
+        // reports a whole frame or nothing here; one that can see coverage reports about half, two
+        // colours, and the magenta on top -- which is what makes the full-frame line above mean
+        // something rather than being a coincidence of the clear.
+        if control_triangle && control_half {
+            let black = [0.0f32, 0.0, 0.0, 1.0];
+            match unsafe { executor.control_paint(&self.device, &self.memory, black, true) } {
+                Ok(paint) => {
+                    let (nonblack, colours, top, total) = judged(paint.after.as_ref());
+                    let painted = if total != 0 {
+                        nonblack as f64 / total as f64
+                    } else {
+                        0.0
+                    };
+                    // The answer this line exists for: about half the target, and more than one
+                    // colour in it. `partial=no` on a frame that painted is the judgement failing
+                    // its own arithmetic, and the arm is read as "the instrument cannot see".
+                    let partial = (0.35..=0.65).contains(&painted) && colours >= 2;
+                    tracing::warn!(
+                        target = format_args!("0x{:x}", paint.target),
+                        source = paint.source,
+                        extent = format_args!("{}x{}", paint.extent.0, paint.extent.1),
+                        clear = format_args!("0x{:02x}{:02x}{:02x}{:02x}", 0, 0, 0, 255),
+                        viewport = format_args!(
+                            "{}x{}@{},{}",
+                            paint.viewport[2] as u32, paint.viewport[3] as u32,
+                            paint.viewport[0] as i32, paint.viewport[1] as i32
+                        ),
+                        viewport_kind = "half",
+                        submitted = 1,
+                        vertices = 3,
+                        nonblack,
+                        colours,
+                        top = %top,
+                        total,
+                        painted = format!("{painted:.3}"),
+                        partial = if partial { "yes" } else { "no" },
+                        control = "yes",
+                        "control-half: the same triangle at a half-target viewport over a black clear -- a judgement that cannot see partial coverage reports no here"
+                    );
+                }
+                Err(error) => tracing::warn!(
+                    error = format_args!("{error:#}"),
+                    submitted = 0,
+                    "control-half: the half-viewport draw did not run"
+                ),
+            }
+        }
         // Once every sixty frames, the bound object's first four kilobytes are read back and compared with what the
         // upload put there: the line that answers "did any draw write it", not "was it bound".
         {
@@ -2380,9 +2806,33 @@ impl Renderer {
                         executor.state_line(*state).map(|line| format!("draws={draws} {line}"))
                     })
                     .collect();
+                // `count=0 states=none` was read for two days as "nothing drew". The numbers beside
+                // it say which of the two it is: `draws` is what the lists reported, `unpiped` and
+                // `unstated` are the draws this host refused for want of a pipeline or a state, and
+                // `seen_in_table` is how many of the states that did draw the executor can still
+                // name. A zero count with draws=0 is a title that issued none; a zero count with
+                // unpiped>0 is this host refusing every one of them, and the reason is that field.
                 tracing::warn!(
                     frame = which,
                     count = frame_states.len(),
+                    draws,
+                    unpiped,
+                    unstated,
+                    seen_in_table = frame_states
+                        .iter()
+                        .filter(|(state, _)| executor.state_line(*state).is_some())
+                        .count(),
+                    reason = if draws == 0 {
+                        "no-draw-reported-by-any-list"
+                    } else if unpiped != 0 && unpiped >= draws {
+                        "every-draw-refused-for-want-of-a-pipeline"
+                    } else if unstated != 0 && unstated >= draws {
+                        "every-draw-refused-for-want-of-a-state"
+                    } else if frame_states.is_empty() {
+                        "draws-ran-but-none-registered-a-state"
+                    } else {
+                        "states-registered"
+                    },
                     states = %if lines.is_empty() {
                         "none drew in this batch".to_owned()
                     } else {
@@ -2404,7 +2854,242 @@ impl Renderer {
             && let Some(executor) = self.executor.as_mut()
         {
             executor.note_present(presented);
+            // `present_watch` is the handle every draw diagnostic compares its target with, and
+            // nothing in this host ever set it: `presented=no` on the draw lines and `om_bound_lists=0`
+            // on the present line were both reading an unset field, not a frame that never bound the
+            // surface. It is named here, where the present already names it.
+            executor.watch_present(Some(presented));
         }
+        // What this frame did to the image the display samples, drained per frame so the
+        // numbers describe one frame: `om_bound_lists=0` in every frame is a title that never
+        // asks this host to draw into the surface it presents, which is a different defect from
+        // a frame whose draws do run into it and write nothing. `watched` is the handle the last
+        // present recorded and `presented` this frame's, so a stale watch is visible rather
+        // than assumed to be the same image.
+        // `target-contents`: the eight targets that receive the most draws, read back whole. The
+        // presented image reading black says nothing about the eight intermediates that take the
+        // draws, and a composite that drops what it is given looks exactly like a composite given
+        // black. `alpha_written` is beside `nonblack` because it is the difference between "nothing
+        // was drawn" and "what was drawn is black": a draw writes alpha 1 over a clear of alpha 0.
+        if let Some(executor) = self.executor.as_mut() {
+            static CONTENTS: AtomicU64 = AtomicU64::new(0);
+            let which = CONTENTS.fetch_add(1, Ordering::Relaxed);
+            // The swap chain's own format, read here because the dump's channel order is a fact about this surface
+            // and not about the bytes: `rgba8-or-bgra8-as-read` was an admission, and this is the answer.
+            let swapchain_format = self.format;
+            if which % 60 == 0 {
+                let mut ranked: Vec<(u64, u32)> = executor
+                    .draws_by_target()
+                    .iter()
+                    .map(|(target, draws)| (*target, *draws))
+                    .collect();
+                ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+                let seen = ranked.len();
+                let (device, memory) = (&self.device, &self.memory);
+                for (rank, (target, draws)) in ranked.into_iter().take(8).enumerate() {
+                    let read = unsafe { executor.summary_of(device, memory, target) };
+                    match read {
+                        Ok(Some(summary)) => {
+                            // `VICTORY_DUMP_PRESENT=1`: the presented image, whole, written where it can be pulled and
+                            // looked at. `screencap` returns the layers behind a SurfaceView on this device, so a
+                            // capture is not evidence about the surface and this is: our own readback, the same bytes
+                            // `target-contents` counts.
+                            if std::env::var_os("VICTORY_DUMP_PRESENT").is_some()
+                                && executor.presented_resource() == Some(target)
+                            {
+                                static DUMPED: AtomicU64 = AtomicU64::new(0);
+                                if DUMPED.fetch_add(1, Ordering::Relaxed) == 0 {
+                                    let path = "/data/user/0/com.victory.android/files/present-dump.rgba";
+                                    match std::fs::write(path, &summary.pixels) {
+                                        Ok(()) => tracing::warn!(
+                                            "dump-present: path={path} bytes={} extent={}x{} top={} ties={} distinct={} alpha_written={} swapchain={:?} format=rgba8-or-bgra8-as-read frame={}",
+                                            summary.pixels.len(),
+                                            summary.width,
+                                            summary.height,
+                                            summary
+                                                .top
+                                                .first()
+                                                .map(|(rgba, count)| format!(
+                                                    "0x{:02x}{:02x}{:02x}{:02x}:{count}",
+                                                    rgba[3], rgba[0], rgba[1], rgba[2]
+                                                ))
+                                                .unwrap_or_else(|| "none".to_owned()),
+                                            summary.ties,
+                                            summary.distinct,
+                                            summary.alpha_written,
+                                            swapchain_format,
+                                            which,
+                                        ),
+                                        Err(error) => tracing::warn!(
+                                            "dump-present: path={path} written=no reason={error} frame={which}"
+                                        ),
+                                    }
+                                    // The readback's own known answer: this host clears the image to a colour it
+                                    // chose and reads it back through the same path, after the dump is written so
+                                    // the frame is not disturbed before it is saved.
+                                    if std::env::var_os("VICTORY_READBACK_CHECK").is_some() {
+                                        static CHECKED: AtomicU64 = AtomicU64::new(0);
+                                        if CHECKED.fetch_add(1, Ordering::Relaxed) == 0 {
+                                            match unsafe {
+                                                executor.readback_check(&self.device, &self.memory, target)
+                                            } {
+                                                Ok(Some(line)) => tracing::warn!("readback-check: {line}"),
+                                                Ok(None) => tracing::warn!(
+                                                    "readback-check: this host holds no image for that target"
+                                                ),
+                                                Err(error) => tracing::warn!(
+                                                    error = format_args!("{error:#}"),
+                                                    "readback-check: the check failed"
+                                                ),
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            tracing::warn!(
+                            "target-contents: frame={} page=0x{:x} rank={rank} of={seen} target=0x{target:x} draws={draws} extent={}x{} total={} nonblack={} colours={} distinct={} ties={} alpha_written={} top={} corner={} readback=full",
+                            self.frames,
+                            victory_gpu::vulkan::frame::window_data_page(),
+                            summary.width,
+                            summary.height,
+                            summary.total,
+                            summary.total.saturating_sub(summary.black),
+                            summary.top.len(),
+                            summary.distinct,
+                            summary.ties,
+                            summary.alpha_written,
+                            summary
+                                .top
+                                .first()
+                                .map(|(rgba, count)| format!(
+                                    "0x{:02x}{:02x}{:02x}{:02x}:{count}",
+                                    rgba[3], rgba[0], rgba[1], rgba[2]
+                                ))
+                                .unwrap_or_else(|| "none".to_owned()),
+                            format!(
+                                "0x{:02x}{:02x}{:02x}",
+                                summary.dominant[0], summary.dominant[1], summary.dominant[2]
+                            ),
+                            );
+                        }
+                        Ok(None) => tracing::warn!(
+                            "target-contents: rank={rank} of={seen} target=0x{target:x} draws={draws} readback=none why=this-host-holds-no-image"
+                        ),
+                        Err(error) => tracing::warn!(
+                            "target-contents: rank={rank} of={seen} target=0x{target:x} draws={draws} readback=none why={error:#}"
+                        ),
+                    }
+                }
+            }
+        }
+
+        // `present-sample`: what the draws that write the presented image actually read, per
+        // slot, with the image itself read back: a slot that is bound is not a slot with
+        // content, and `resource=none` on a declared slot returns zero for every fetch, which
+        // with full coverage and a passing write mask is uniform black and nothing else.
+        if let Some(executor) = self.executor.as_mut() {
+            static SAMPLES: AtomicU64 = AtomicU64::new(0);
+            let which = SAMPLES.fetch_add(1, Ordering::Relaxed);
+            let slots = executor.take_present_samples();
+            if which % 60 == 0 {
+                // The absence is printed, not inferred: a draw whose slots are empty samples
+                // nothing, and a line that only appears when slots exist cannot say so.
+                tracing::warn!(
+                    frame = which,
+                    slots = slots.len(),
+                    "present-sample: how many sampled slots the draws that write the presented image read"
+                );
+            }
+            if !slots.is_empty() && which % 60 == 0 {
+                let mut read: Vec<u64> = Vec::new();
+                let (device, memory) = (&self.device, &self.memory);
+                for (state, set, binding, resource, is_image, declared_images, from_title) in
+                    slots.iter().copied()
+                {
+                    let (loaded, top, colours, nonblack, total, extent) = if resource == 0 {
+                        ("none", "none".to_owned(), 0u32, 0u64, 0u64, "none".to_owned())
+                    } else if !is_image {
+                        ("buffer", "not-an-image".to_owned(), 0u32, 0u64, 0u64, "none".to_owned())
+                    } else if read.contains(&resource) {
+                        ("already-read", "…".to_owned(), 0u32, 0u64, 0u64, "…".to_owned())
+                    } else {
+                        read.push(resource);
+                        match unsafe { executor.summary_of(device, memory, resource) } {
+                            Ok(Some(summary)) => (
+                                "yes",
+                                summary
+                                    .top
+                                    .first()
+                                    .map(|(rgba, count)| {
+                                        format!(
+                                            "0x{:02x}{:02x}{:02x}{:02x}:{count}",
+                                            rgba[3], rgba[0], rgba[1], rgba[2]
+                                        )
+                                    })
+                                    .unwrap_or_else(|| "none".to_owned()),
+                                summary.top.len() as u32,
+                                summary.total.saturating_sub(summary.black),
+                                summary.total,
+                                format!("{}x{}", summary.width, summary.height),
+                            ),
+                            Ok(None) => ("no-image", "none".to_owned(), 0u32, 0u64, 0u64, "none".to_owned()),
+                            Err(_) => ("read-failed", "unknown".to_owned(), 0u32, 0u64, 0u64, "unknown".to_owned()),
+                        }
+                    };
+                    tracing::warn!(
+                        draw = format_args!("0x{state:x}"),
+                        set,
+                        binding,
+                        kind = if is_image { "texture" } else { "buffer" },
+                        resource = if resource == 0 {
+                            "none".to_owned()
+                        } else {
+                            format!("0x{resource:x}")
+                        },
+                        loaded,
+                        declared_images,
+                        from_title = if from_title { "yes" } else { "no" },
+                        extent = %extent,
+                        top = %top,
+                        colours,
+                        nonblack,
+                        total,
+                        "present-sample: one slot of a draw that writes the presented image, with the image read back"
+                    );
+                }
+            }
+        }
+
+        if let Some(executor) = self.executor.as_mut() {
+            static WRITERS: AtomicU64 = AtomicU64::new(0);
+            let which = WRITERS.fetch_add(1, Ordering::Relaxed);
+            let (om_bound_lists, draws_into_presented, clears_into_presented) =
+                executor.take_present_writers();
+            if which % 60 == 0 || draws_into_presented != 0 || clears_into_presented != 0 {
+                let presented_now = crate::bridge::presented();
+                let watched = executor.watched_present();
+                tracing::warn!(
+                    frame = which,
+                    presented = format_args!("0x{presented_now:x}"),
+                    watched = format_args!("0x{:x}", watched.unwrap_or(0)),
+                    watched_is_presented = if presented_now != 0 && watched == Some(presented_now) {
+                        "yes"
+                    } else {
+                        "no"
+                    },
+                    om_bound_lists,
+                    draws_into_presented,
+                    clears_into_presented,
+                    last_write = executor
+                        .target_tail()
+                        .get(&presented_now)
+                        .map(|tail| tail.as_str())
+                        .unwrap_or("none"),
+                    "present-writers: what this frame did to the image the display samples"
+                );
+            }
+        }
+
         if let Some(executor) = self.executor.as_ref() {
             match executor.target_tail().get(&presented) {
                 Some(victory_gpu::vulkan::frame::Tail::Draw) => self.census.presented_ends_in_draw += 1,
@@ -2433,6 +3118,15 @@ impl Renderer {
             rows.sort_by(|a, b| b.1.cmp(&a.1));
             let rows_seen = rows.len();
             let last_writer = executor.last_state_by_target().get(&presented).copied();
+            let last_writer_text = last_writer
+                .map(|state| {
+                    if victory_gpu::vulkan::frame::writer_built(state) {
+                        format!("0x{state:x}")
+                    } else {
+                        format!("unreadable(0x{state:x})")
+                    }
+                })
+                .unwrap_or_else(|| "none".to_owned());
             let mut total = 0;
             let mut windowless = 0;
             let mut named: Vec<String> = Vec::new();
@@ -2443,6 +3137,10 @@ impl Renderer {
                 // A drawn state that is not in the loader's table still gets a
                 // row: its handle and its draws are the fact, and a missing
                 // identity is reported as such rather than dropping the row.
+                // An unidentified module's counts are unknown, not zero: printing a default as a
+                // number in the same field as a real zero is the `unqueried` mistake inside this
+                // row, and it would let a pass that reads two storage buffers look like a pass
+                // that reads none. The real zeros are still printed as zeros when the module is known.
                 let (identity, words, buffers, chains) = match self
                     .tables
                     .pipelines
@@ -2456,27 +3154,116 @@ impl Renderer {
                             .take(4)
                             .map(|word| format!("{word:08x}"))
                             .collect();
-                        (identity, words.len(), buffers, chains)
+                        (identity, Some(words.len()), Some(buffers), Some(chains))
                     }
-                    None => ("not-in-the-loader-table".to_string(), 0, 0, 0),
+                    None => ("not-in-the-loader-table".to_string(), None, None, None),
                 };
                 total += 1;
-                if buffers == 0 {
+                if buffers == Some(0) {
                     windowless += 1;
                     named.push(format!("0x{state:x}"));
                 }
                 self.presented_states.insert(state);
+                let unknown = "unknown (module not identified)".to_owned();
+                let words_field = words.map_or_else(|| unknown.clone(), |words| words.to_string());
+                let buffers_field = buffers.map_or_else(|| "unknown".to_owned(), |buffers| buffers.to_string());
+                let chains_field = chains.map_or_else(|| "unknown".to_owned(), |chains| chains.to_string());
                 tracing::warn!(
                     state = format_args!("0x{state:x}"),
                     identity = %identity,
-                    words,
-                    storage_buffers = buffers,
-                    window_chains = chains,
+                    words = %words_field,
+                    storage_buffers = %buffers_field,
+                    window_chains = %chains_field,
                     draws,
                     target = format_args!("0x{target:x}"),
                     presented = target == presented,
                     "presented-states"
                 );
+            }
+            // `VICTORY_CREATE_CENSUS=1`: the fork, per frame and per writer. The presented image's last
+            // writer changes from frame to frame, so this asks the question of every distinct writer this
+            // frame names rather than of one state: a 2D texture record covering the address means the
+            // directory mislabelled it and the defect is in resource creation; only buffers covering it
+            // means D3D12 says the SRV is a buffer, which puts the module/state pairing back in question.
+            if std::env::var_os("VICTORY_CREATE_CENSUS").is_some() {
+                static CENSUS_FRAMES: AtomicU64 = AtomicU64::new(0);
+                const WRITERS_CAP: usize = 8;
+                let frame = CENSUS_FRAMES.fetch_add(1, Ordering::Relaxed);
+                let mut writers: Vec<u64> = executor
+                    .last_state_by_target()
+                    .values()
+                    .copied()
+                    .collect();
+                writers.sort_unstable();
+                writers.dedup();
+                let distinct = writers.len();
+                for (row, writer) in writers.iter().take(WRITERS_CAP).enumerate() {
+                    let Some((Some(address), table)) =
+                        victory_gpu::vulkan::frame::census_state(*writer)
+                    else {
+                        tracing::warn!(
+                            frame,
+                            row,
+                            last_writer = format_args!("0x{writer:x}"),
+                            address = "unknown",
+                            distinct,
+                            "va-covers: this frame's last writer was never built by this host, so it carries no root SRV"
+                        );
+                        continue;
+                    };
+                    let mut covering: Vec<(u64, u64, bool)> = self
+                        .tables
+                        .resources
+                        .iter()
+                        .filter(|(_, entry)| {
+                            entry.address != 0
+                                && address >= entry.address
+                                && address < entry.address.saturating_add(entry.bytes.max(1))
+                        })
+                        .map(|(handle, entry)| (entry.address, *handle, entry.is_buffer()))
+                        .collect();
+                    covering.sort();
+                    let listed: String = covering
+                        .iter()
+                        .map(|(at, handle, buffer)| {
+                            format!(
+                                "0x{handle:x}:{}:va0x{at:x}",
+                                if *buffer { "buffer" } else { "texture" }
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let verdict = if covering.is_empty() {
+                        "none"
+                    } else if covering.iter().any(|(_, _, buffer)| !*buffer) {
+                        "texture"
+                    } else {
+                        "buffer-only"
+                    };
+                    tracing::warn!(
+                        frame,
+                        row,
+                        last_writer = format_args!("0x{writer:x}"),
+                        address = format_args!("0x{address:x}"),
+                        table = format_args!(
+                            "0x{}",
+                            table.map(|at| format!("{at:x}")).unwrap_or_else(|| "none".to_owned())
+                        ),
+                        creates = %if listed.is_empty() { "none".to_owned() } else { listed },
+                        covers = covering.len(),
+                        verdict,
+                        distinct,
+                        "va-covers: this frame's last writers, and what the address their root SRV carries is"
+                    );
+                }
+                if distinct > WRITERS_CAP {
+                    tracing::warn!(
+                        frame,
+                        distinct,
+                        rows = WRITERS_CAP,
+                        "va-covers: further writers capped; distinct is the true count"
+                    );
+                }
             }
             if total > 0 || last_writer.is_some() {
                 tracing::warn!(
@@ -2486,7 +3273,14 @@ impl Renderer {
                     windowless,
                     names = %named.join(","),
                     presented = format_args!("0x{presented:x}"),
-                    last_writer = format_args!("0x{:x}", last_writer.unwrap_or(0)),
+                    last_writer = %last_writer_text,
+                    writer_shape = last_writer
+                        .map(|state| victory_gpu::vulkan::frame::writer_shape(state))
+                        .unwrap_or("unknown"),
+                    // The same identity `frame-contents` carries for this frame, and the run's verdict split
+                    // by writer shape so a C frame cannot be quoted as a measurement of the compositor.
+                    frame = frame_id(),
+                    judged = %judged_text(),
                     "presented-states summary"
                 );
             }
@@ -2845,8 +3639,135 @@ impl Renderer {
                         ring.join(", ")
                     );
                 }
+                let writer_here = executor.last_state_by_target().get(&presented).copied();
+                let shape_here = writer_here
+                    .map(|state| victory_gpu::vulkan::frame::writer_shape(state))
+                    .unwrap_or("unknown");
+                // A writer this host never built is an address it cannot read: naming it as a writer at all
+                // would invite the next reader to decode it as one.
+                let writer_here_text = writer_here
+                    .map(|state| {
+                        if victory_gpu::vulkan::frame::writer_built(state) {
+                            format!("0x{state:x}")
+                        } else {
+                            format!("unreadable(0x{state:x})")
+                        }
+                    })
+                    .unwrap_or_else(|| "none".to_owned());
+                // `storage-contents`: the buffers this frame's storage bindings actually read, from the buffer
+                // and from the guest page beside it, so a perfectly bound zero cannot pass for a measurement. When
+                // there is no buffer at all the line says so instead of printing nothing.
+                if victory_gpu::vulkan::frame::create_census() {
+                    let described = unsafe {
+                        executor.print_storage_contents(
+                            &self.device,
+                            &|at, out| crate::bridge::read_guest(at, out),
+                        )
+                    };
+                    if described == 0 {
+                        tracing::warn!(
+                            frame = frame_id(),
+                            state = %writer_here_text,
+                            declared_storage = writer_here
+                                .and_then(victory_gpu::vulkan::frame::storage_declared)
+                                .map(|bindings| format!("{bindings}"))
+                                .unwrap_or_else(|| "unknown".to_owned()),
+                            buffer = "none",
+                            reason = "this host made no window for either storage binding, so the judged state read no buffer of ours",
+                            "storage-contents: none-seen=yes"
+                        );
+                    }
+                }
+                // `heap-dump` / `heap-desc`: the descriptor heap the loader reported, and the raw words of the
+                // descriptors the judged state's own table names. Raw, because interpreting a descriptor before the
+                // words are on paper is how a stride gets assumed: every row is the 32 bytes the call wrote.
+                if victory_gpu::vulkan::frame::create_census() {
+                    let heaps = victory_gpu::vulkan::frame::descriptor_heaps();
+                    for heap in &heaps {
+                        tracing::warn!(
+                            frame = frame_id(),
+                            heap = format_args!("0x{:x}", heap.handle),
+                            base = format_args!("0x{:x}", heap.base),
+                            end = format_args!(
+                                "0x{:x}",
+                                heap.base
+                                    + heap.descriptors
+                                        * if heap.kind == 2 || heap.kind == 3 { 32 } else { 8 }
+                            ),
+                            descriptors = heap.descriptors,
+                            kind = heap.kind,
+                            "heap-dump: a descriptor heap the loader reported, and the span its own create call declared"
+                        );
+                    }
+                    if let Some(table) = writer_here
+                        .and_then(victory_gpu::vulkan::frame::census_state)
+                        .and_then(|(_, table)| table)
+                    {
+                        for index in 0..16u64 {
+                            let at = table + index * 32;
+                            let mut raw = [0u8; 32];
+                            let readable = crate::bridge::read_guest(at, &mut raw);
+                            let dwords: Vec<u32> = raw
+                                .chunks_exact(4)
+                                .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+                                .collect();
+                            let written = dwords.iter().any(|word| *word != 0);
+                            let hex: String = dwords
+                                .iter()
+                                .map(|word| format!("{:08x}", word))
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            let inside = victory_gpu::vulkan::frame::heap_containing(at);
+                            let handle = u64::from_le_bytes(raw[8..16].try_into().unwrap_or([0u8; 8]));
+                            let at16 = u64::from_le_bytes(raw[16..24].try_into().unwrap_or([0u8; 8]));
+                            let by_handle = self.tables.resources.get(&handle);
+                            let by_va = resource_of(&self.tables.resources, at16);
+                            tracing::warn!(
+                                frame = frame_id(),
+                                state = %writer_here_text,
+                                index,
+                                at = format_args!("0x{at:x}"),
+                                heap = inside
+                                    .map(|(heap, _, descriptor)| format!("0x{:x}:{descriptor}", heap.handle))
+                                    .unwrap_or_else(|| "none".to_owned()),
+                                readable,
+                                first = if written { "written" } else { "none" },
+                                raw = %hex,
+                                "heap-dump: one descriptor the judged state's table names, all eight dwords"
+                            );
+                            tracing::warn!(
+                                frame = frame_id(),
+                                state = %writer_here_text,
+                                index,
+                                kind = dwords[0],
+                                at8 = format_args!("0x{handle:x}"),
+                                at16 = format_args!("0x{at16:x}"),
+                                record = if by_handle.is_some() {
+                                    "create"
+                                } else if by_va.is_some() {
+                                    "handle"
+                                } else {
+                                    "none"
+                                },
+                                size = by_handle
+                                    .map(|entry| entry.bytes)
+                                    .or_else(|| by_va.map(|(_, _, bytes)| bytes))
+                                    .map(|bytes| format!("{bytes}"))
+                                    .unwrap_or_else(|| "unknown".to_owned()),
+                                dimension = by_handle.map(|entry| entry.dimension()).unwrap_or(0),
+                                va = format_args!(
+                                    "0x{:x}",
+                                    by_handle.map(|entry| entry.address).or_else(|| by_va.map(|(_, base, _)| base)).unwrap_or(0)
+                                ),
+                                "heap-desc: the resource a descriptor's own words name, and the route that records it"
+                            );
+                        }
+                    }
+                }
                 match unsafe { executor.summary_of(&self.device, &self.memory, shown) } {
-                    Ok(Some(summary)) => tracing::info!(
+                    Ok(Some(summary)) => {
+                        record_judged(shape_here, summary.total.saturating_sub(summary.black));
+                        tracing::info!(
                         white_rec = white_recorded,
                         white_iss = white_issued,
                         other_rec = other_recorded,
@@ -2894,6 +3815,12 @@ impl Renderer {
                         // before the present samples it, so a missing image is not
                         // a race. Both are measured, neither is assumed.
                         transitions = executor.targets_transitioned(),
+                        // The join, and the author: the same `frame=` the summary line carries, the state
+                        // whose draw was this target's last write, and that state's shape. `nonblack` is a
+                        // measurement of an A or B frame and says nothing about a C fill.
+                        frame = frame_id(),
+                        last_writer = %writer_here_text,
+                        writer_shape = shape_here,
                         submit_waits = if executor.submit_waits_for_fence() { "yes" } else { "no" },
                         "frame-contents target=0x{shown:x} display={} extent={}x{} nonblack={} colours={} top={} clear_asked={} cleared={} covered={}",
                         {
@@ -2974,7 +3901,8 @@ impl Renderer {
                         } else {
                             "off".to_owned()
                         }
-                    ),
+                        );
+                    }
                     Ok(None) => {}
                     Err(error) => tracing::warn!(
                         target = format_args!("0x{shown:x}"),
@@ -3255,6 +4183,64 @@ impl Renderer {
         }
         if took == 0 && !changed {
             return;
+        }
+        // `VICTORY_CREATE_CENSUS=1`: the resource records this host holds, as a census with a true
+        // total beside a capped table. `creation=` and `heap=` are `unknown` on purpose: the loader's
+        // table carries the description, the address and the size, and **not** the call that made the
+        // entry, so a word either of those fields does not have would be invented. `dimension=` is the
+        // record's own first dword (1 BUFFER, 2 TEXTURE1D, 3 TEXTURE2D, 4 TEXTURE3D), which is what
+        // decides whether a VA names a texture at all.
+        if std::env::var_os("VICTORY_CREATE_CENSUS").is_some() && !self.tables.resources.is_empty() {
+            static CENSUS: AtomicU64 = AtomicU64::new(0);
+            // The first refresh that holds rows, not the first refresh: the loader's inserts land after the
+            // first frame, and a census taken before them printed `total=0` and was read as a title's silence.
+            if CENSUS.fetch_add(1, Ordering::Relaxed) == 0 {
+                const ROWS: usize = 64;
+                let total = self.tables.resources.len();
+                let rows = total.min(ROWS);
+                tracing::warn!(
+                    rows,
+                    total,
+                    capped = if total > rows { "yes" } else { "no" },
+                    version = self.tables.version,
+                    at = "first-refresh-with-rows",
+                    "create-census: the resource records this host holds; rows is the table, total is the true count"
+                );
+                let mut ordered: Vec<(u64, u64)> = self
+                    .tables
+                    .resources
+                    .iter()
+                    .map(|(handle, entry)| (entry.address, *handle))
+                    .collect();
+                ordered.sort();
+                for (address, handle) in ordered.iter().take(ROWS) {
+                    let Some(entry) = self.tables.resources.get(handle) else {
+                        continue;
+                    };
+                    tracing::warn!(
+                        resource = format_args!("0x{handle:x}"),
+                        va = format_args!("0x{address:x}"),
+                        size = format_args!("0x{:x}", entry.bytes),
+                        heap = "unknown",
+                        creation = "unknown",
+                        dimension = match entry.dimension() {
+                            1 => "BUFFER",
+                            2 => "TEXTURE1D",
+                            3 => "TEXTURE2D",
+                            4 => "TEXTURE3D",
+                            _ => "unknown",
+                        },
+                        dimension_number = entry.dimension(),
+                        format = entry.format(),
+                        width = entry.width(),
+                        height = entry.height(),
+                        depth = entry.depth_or_array(),
+                        mips = entry.mips(),
+                        array = entry.depth_or_array(),
+                        "create: one resource record this host holds"
+                    );
+                }
+            }
         }
         static COPIED: AtomicU64 = AtomicU64::new(0);
         if COPIED.fetch_add(1, Ordering::Relaxed) < 24 {
@@ -3922,7 +4908,9 @@ impl Renderer {
             };
             let drawn = {
                 let executor = self.executor.as_mut().expect("just made");
-                unsafe { executor.set_window(&self.device, &self.memory, &window, console)? };
+                unsafe {
+                    executor.set_window(&self.device, &self.memory, &read, "window-probe", &window, console)?
+                };
                 let report = unsafe {
                     executor.run(
                         &self.device,
@@ -4051,6 +5039,12 @@ fn publish_compile_progress() {
     };
     let body = format!("done={done} total={total} state={state} failed={failed}\n");
     let path = "/data/user/0/com.victory.android/files/victory/compile-progress";
+    // The launcher is a different process and cannot read this app's private directory, so the same string
+    // also goes to the app's external files directory, which another app with storage access can read.
+    let _ = std::fs::write(
+        "/sdcard/Android/data/com.victory.android/files/compile-progress",
+        body.as_bytes(),
+    );
     if let Err(error) = std::fs::write(path, body.as_bytes()) {
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -4069,6 +5063,7 @@ fn publish_compile_progress() {
 }
 
     pub fn draw(&mut self, size: (u32, u32)) -> Result<Frame> {
+        FRAME_ID.fetch_add(1, Ordering::Relaxed);
         Self::publish_compile_progress();
         if size.0 == 0 || size.1 == 0 {
             return Ok(Frame::Presented);
@@ -4165,6 +5160,13 @@ fn publish_compile_progress() {
             let presented = self.swapchain_loader.queue_present(self.queue, &present);
             self.frames += 1;
             self.report();
+            {
+                static EXTRA: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                if EXTRA.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                    self.census_extra("frame");
+                }
+            }
             let out_of_date = matches!(presented, Err(vk::Result::ERROR_OUT_OF_DATE_KHR));
             let suboptimal_present = matches!(presented, Ok(false));
             let resized = size != (self.extent.width, self.extent.height);
@@ -4617,6 +5619,7 @@ fn publish_compile_progress() {
         victory_gpu::vulkan::frame::report_heap_pages();
         victory_gpu::vulkan::frame::report_console_pages();
         victory_gpu::vulkan::frame::dump_console_pages(&|at, out| crate::bridge::read_guest(at, out));
+        victory_gpu::vulkan::frame::report_console_page_words(&|at, out| crate::bridge::read_guest(at, out));
         tracing::info!(
             lists = self.census.lists,
             empty = self.census.lists_empty,
@@ -4683,6 +5686,51 @@ fn publish_compile_progress() {
                 victory_gpu::vulkan::frame::window_srv_indices().0,
                 victory_gpu::vulkan::frame::window_srv_indices().1
             ),
+            // The three root-descriptor setters, counted where every record passes: records, the ones
+            // carrying an address, the distinct addresses, and the last one named.
+            root_srvs = format_args!(
+                "{}",
+                ["cbv42", "srv44", "uav46"]
+                    .iter()
+                    .zip(victory_gpu::vulkan::frame::root_descriptor_counts().iter())
+                    .map(|(name, (records, stored, distinct, last))| format!(
+                        "{name}:records={records}:stored={stored}:distinct_addresses={distinct}:last=0x{last:x}"
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+            root_descriptors_applied = "unknown",
+            // Slots ranked by float-shaped argument words: the shape a name table cannot hide.
+            arg_floats = format_args!(
+                "{}",
+                victory_gpu::vulkan::frame::arg_shape_rows(8)
+                    .iter()
+                    .map(|(slot, records, floats, small, sample)| format!(
+                        "slot{slot}:rec{records}:floats{floats}:ints{small}:sample=0x{:x},0x{:x},0x{:x},0x{:x}",
+                        sample[0], sample[1], sample[2], sample[3]
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+            // Two instruments, compared rather than trusted: the census counts executed commands
+            // carrying a slot, this counts the records the lists themselves carried.
+            root_api_scan = format_args!(
+                "rec=38:{} 40:{} 42:{} census=38:{} 40:{} 42:{} agree={}",
+                victory_gpu::vulkan::frame::root_api_records().0,
+                victory_gpu::vulkan::frame::root_api_records().1,
+                victory_gpu::vulkan::frame::root_api_records().2,
+                self.census.slots.get(&38).map(|(count, _)| *count).unwrap_or(0),
+                self.census.slots.get(&40).map(|(count, _)| *count).unwrap_or(0),
+                self.census.slots.get(&42).map(|(count, _)| *count).unwrap_or(0),
+                if (victory_gpu::vulkan::frame::root_api_records().0 == u64::from(self.census.slots.get(&38).map(|(count, _)| *count).unwrap_or(0)))
+                    && (victory_gpu::vulkan::frame::root_api_records().1 == u64::from(self.census.slots.get(&40).map(|(count, _)| *count).unwrap_or(0)))
+                    && (victory_gpu::vulkan::frame::root_api_records().2 == u64::from(self.census.slots.get(&42).map(|(count, _)| *count).unwrap_or(0)))
+                {
+                    "yes"
+                } else {
+                    "no"
+                }
+            ),
             root_write_slots = format_args!(
                 "38:{} 40:{} 42:{}",
                 self.census.slots.get(&38).map(|(count, _)| *count).unwrap_or(0),
@@ -4738,8 +5786,157 @@ fn publish_compile_progress() {
         if let Some(executor) = self.executor.as_ref() {
             executor.report_draw_shapes();
             executor.report_stand_ins();
+            victory_gpu::vulkan::frame::report_refused_states();
         }
         self.last_report = now;
+    }
+
+    /// `VICTORY_CREATE_CENSUS=1`: the three counts a window needs to say whether the title's whole work list ran —
+    /// the lists, the states, and the bytes in the image allocations themselves. `at` names the moment, because the
+    /// same print at `frame` and at `end` is two measurements.
+    fn census_extra(&self, at: &'static str) {
+        if !victory_gpu::vulkan::frame::create_census() {
+            return;
+        }
+        tracing::warn!(at, counts = %lists_census(), "create-list-census: every list the drain was handed, and what became of it");
+        tracing::warn!(
+            at,
+            cut = self.census.batches_cut,
+            reasons = %cut_census(),
+            "cut-reason: every batch this drain held for the next frame, by the reason it was cut"
+        );
+        tracing::warn!(
+            at,
+            cut = self.census.batches_cut,
+            presented = LIST_PRESENT.load(std::sync::atomic::Ordering::Relaxed),
+            executed = LIST_EXECUTED.load(std::sync::atomic::Ordering::Relaxed),
+            "cut-total: batches held, lists presented, lists run — cut is a share, not a whole"
+        );
+        {
+            // Every state this host built, with the draws it issued: a state that is present and never draws
+            // has to appear here with a zero, because absence from a census is not a count.
+            let drawn: std::collections::HashMap<u64, u32> = self
+                .executor
+                .as_ref()
+                .map(|executor| {
+                    let mut sums: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+                    for ((state, _), draws) in executor.draws_by_state_target() {
+                        *sums.entry(*state).or_insert(0) += *draws;
+                    }
+                    sums
+                })
+                .unwrap_or_default();
+            let mut rows: Vec<u64> = self.tables.pipelines.keys().copied().collect();
+            rows.sort();
+            for state in rows.iter().take(64) {
+                let draws = drawn.get(state).copied().unwrap_or(0);
+                let module = self
+                    .tables
+                    .pipelines
+                    .get(state)
+                    .and_then(|block| crate::baked::identity(&block.bytes))
+                    .map(|(stage, words, entry)| format!("{:?}:{}:{}", stage, words.len(), entry))
+                    .unwrap_or_else(|| "unknown".to_owned());
+                let identity = self
+                    .tables
+                    .pipelines
+                    .get(state)
+                    .and_then(|block| crate::baked::identity(&block.bytes))
+                    .map(|(_, words, _)| module_identity(&words))
+                    .unwrap_or_else(|| "unknown".to_owned());
+                tracing::warn!(
+                    at,
+                    identity = %identity,
+                    address = format_args!("0x{state:x}"),
+                    module = %module,
+                    built = "yes",
+                    draws,
+                    never_started = if draws == 0 { "yes" } else { "no" },
+                    "state-draws: one state this host built, and whether it ever drew"
+                );
+            }
+        }
+        let drawn: std::collections::HashSet<u64> = self
+            .executor
+            .as_ref()
+            .map(|executor| {
+                executor
+                    .draws_by_state_target()
+                    .keys()
+                    .map(|(state, _)| *state)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let never: Vec<u64> = self
+            .tables
+            .pipelines
+            .keys()
+            .filter(|state| !drawn.contains(state))
+            .copied()
+            .collect();
+        tracing::warn!(
+            at,
+            built = self.tables.pipelines.len(),
+            executed = drawn.len(),
+            never_written = never.len(),
+            "state-exec: the states this host built, the states that drew, and the states that never wrote a target"
+        );
+        for state in never.iter().take(16) {
+            let block = self.tables.pipelines.get(state).map(|block| &block.bytes);
+            let module = block.and_then(|bytes| crate::baked::identity(bytes));
+            tracing::warn!(
+                at,
+                state = format_args!("0x{state:x}"),
+                bytes = block.map(|bytes| bytes.len()).unwrap_or(0),
+                module = %module
+                    .map(|(stage, words, entry)| format!("{:?} words={} entry={}", stage, words.len(), entry))
+                    .unwrap_or_else(|| "unknown".to_owned()),
+                "state-exec: a state the title built that this host never saw write a target"
+            );
+        }
+        let mut sampled = 0u64;
+        for (handle, entry) in self.tables.resources.iter() {
+            if entry.dimension() != 3 || entry.address == 0 {
+                continue;
+            }
+            if sampled >= 8 {
+                break;
+            }
+            sampled += 1;
+            let span = entry.bytes.min(4096) as usize;
+            let mut bytes = vec![0u8; span.max(4)];
+            let readable = crate::bridge::read_guest(entry.address, &mut bytes);
+            let nonzero = bytes
+                .chunks_exact(4)
+                .filter(|word| word.iter().any(|byte| *byte != 0))
+                .count();
+            let word = |at: usize| {
+                if at + 4 <= bytes.len() {
+                    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+                } else {
+                    0
+                }
+            };
+            tracing::warn!(
+                at,
+                resource = format_args!("0x{handle:x}"),
+                va = format_args!("0x{:x}", entry.address),
+                bytes = entry.bytes,
+                extent = format!("{}x{}", entry.width(), entry.height()),
+                format = entry.format(),
+                span,
+                readable,
+                nonzero_dwords = nonzero,
+                first4 = format_args!(
+                    "0x{:08x},0x{:08x},0x{:08x},0x{:08x}",
+                    word(0), word(4), word(8), word(0xc)
+                ),
+                "heap-sample: the bytes in an image allocation this host holds, bounded to its first page"
+            );
+        }
+        if sampled == 0 {
+            tracing::warn!(at, sampled, "heap-sample: no texture resource with an address is in the table");
+        }
     }
 
     /// Destroys the swap chain and everything owned through it, leaving the
@@ -4768,8 +5965,111 @@ fn publish_compile_progress() {
     }
 }
 
+/// Every list the drain was handed, and what became of it: run, refused, or skipped for a reason the executor
+/// names. A frame that takes lists and runs none is a different defect from a frame the title never offered.
+static LIST_PRESENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LIST_EXECUTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LIST_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LIST_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LIST_HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SKIP_WHYS: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
+
+fn note_skip_why(why: &str) {
+    if let Ok(mut held) = SKIP_WHYS.lock() {
+        match held.iter_mut().find(|(seen, _)| seen == why) {
+            Some((_, count)) => *count += 1,
+            None => {
+                if held.len() < 32 {
+                    held.push((why.to_owned(), 1));
+                }
+            }
+        }
+    }
+}
+
+fn lists_census() -> String {
+    let reasons: String = SKIP_WHYS
+        .lock()
+        .map(|held| {
+            held
+                .iter()
+                .map(|(why, count)| format!("{}:{}", why.replace(" ", "_"), count))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    format!(
+        "present={} executed={} refused={} skipped={} held={} reasons={}",
+        LIST_PRESENT.load(std::sync::atomic::Ordering::Relaxed),
+        LIST_EXECUTED.load(std::sync::atomic::Ordering::Relaxed),
+        LIST_REFUSED.load(std::sync::atomic::Ordering::Relaxed),
+        LIST_SKIPPED.load(std::sync::atomic::Ordering::Relaxed),
+        LIST_HELD.load(std::sync::atomic::Ordering::Relaxed),
+        if reasons.is_empty() { "none" } else { reasons.as_str() }
+    )
+}
+
+/// Every batch this drain cut, by the reason it was cut: a cut list is held for the next drain, and 1 306 of
+/// them in one window is a number that needs a cause beside it, not a total.
+static CUT_WHYS: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
+
+fn note_cut_why(why: &str) {
+    if let Ok(mut held) = CUT_WHYS.lock() {
+        match held.iter_mut().find(|(seen, _)| seen == why) {
+            Some((_, count)) => *count += 1,
+            None => {
+                if held.len() < 32 {
+                    held.push((why.to_owned(), 1));
+                }
+            }
+        }
+    }
+}
+
+/// A module's identity across windows: the fnv digest of its own words, written here as well as in the frame
+/// crate so a census can key on it without an address.
+fn module_identity(words: &[u32]) -> String {
+    let mut hash = 0xcbf29ce484222325u64;
+    for word in words {
+        for byte in word.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    format!("fnv:{:016x}", hash)
+}
+
+fn cut_census() -> String {
+    CUT_WHYS
+        .lock()
+        .ok()
+        .map(|held| {
+            let mut rows = held.clone();
+            rows.sort_by(|a, b| b.1.cmp(&a.1));
+            rows
+                .iter()
+                .map(|(why, count)| format!("{}:{}", why, count))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .map(|text| if text.is_empty() { "none".to_owned() } else { text })
+        .unwrap_or_else(|| "none".to_owned())
+}
+
 impl Drop for Renderer {
     fn drop(&mut self) {
+        // The record census at the only moment that is the whole run: every record replayed and every index
+        // this host had no arm for, exact. Printed here so a window that ends early still has its last word.
+        victory_gpu::vulkan::frame::print_record_census(frame_id(), "end");
+        self.census_extra("end");
+        if std::env::var_os("VICTORY_CREATE_CENSUS").is_some() {
+            tracing::warn!(
+                at = "end",
+                total = self.tables.resources.len(),
+                pipelines = self.tables.pipelines.len(),
+                "create-census: the resource records this host holds at the end of the run; total is the true count"
+            );
+        }
         unsafe {
             let _ = self.device.device_wait_idle();
             if let Some(cache) = self.pipeline_cache.take() {
@@ -5383,10 +6683,15 @@ unsafe fn create_device(
         subgroup.supported_stages.as_raw(),
         subgroup.supported_operations.as_raw(),
     );
+    // The translator needs the same mask: it decides whether a vertex stage's `WaveGetLaneIndex` is
+    // defined, and the answer is part of the translation and of every cache key that files one.
+    victory_shader::emit::set_host_subgroup_stages(subgroup.supported_stages.as_raw());
     tracing::info!(
         subgroup_size = subgroup.subgroup_size,
         supported_stages = %victory_gpu::vulkan::reflect::stage_names(subgroup.supported_stages.as_raw()),
+        supported_stages_bits = format_args!("0x{:08x}", subgroup.supported_stages.as_raw()),
         supported_operations = %victory_gpu::vulkan::reflect::operation_names(subgroup.supported_operations.as_raw()),
+        supported_operations_bits = format_args!("0x{:08x}", subgroup.supported_operations.as_raw()),
         quad_in_all_stages = subgroup.quad_operations_in_all_stages == vk::TRUE,
         "what every stage may do with subgroups"
     );

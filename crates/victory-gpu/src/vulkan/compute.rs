@@ -114,6 +114,65 @@ pub unsafe fn from_module(
     })
 }
 
+/// The control triangle: a vertex stage with three hard positions and a pixel stage that paints
+/// magenta, assembled here from WGSL so the diagnostic depends on nothing of the title's -- no dxbc
+/// container, no push block, no window fill. Its three vertices cover the target, so a frame that
+/// shows it has been painted by this host's own pipeline and nothing else.
+pub fn control_triangle() -> Result<(Vec<u32>, Vec<u32>, String, String)> {
+    let vertex = r#"
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+  var positions = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+  return vec4<f32>(positions[index], 0.0, 1.0);
+}
+"#;
+    let fragment = r#"
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+  return vec4<f32>(1.0, 0.0, 1.0, 1.0);
+}
+"#;
+    let vertex = build_stage(vertex, naga::ShaderStage::Vertex, "vs_main")?;
+    let fragment = build_stage(fragment, naga::ShaderStage::Fragment, "fs_main")?;
+    Ok((vertex, fragment, "vs_main".to_owned(), "fs_main".to_owned()))
+}
+
+/// `VICTORY_FRAG_PASSTHROUGH=1`: a fragment stage that returns its single location-0 varying, so a
+/// state whose own pixel module computes black can be drawn with the varying alone. The type is the
+/// one the replaced module declared for its output: a stage that declared another type would fail
+/// the create, which would read as the state being undrawable rather than as the varying being read.
+pub fn fragment_passthrough(colour_type: &str) -> Result<Vec<u32>> {
+    let source = format!(
+        r#"
+@fragment
+fn fs_main(@location(0) colour: {colour_type}) -> @location(0) {colour_type} {{
+  return colour;
+}}
+"#
+    );
+    build_stage(&source, naga::ShaderStage::Fragment, "fs_main")
+}
+
+/// One WGSL stage through naga, shared by every stage this host assembles, so a control and the
+/// pass-through it is compared against cannot drift apart in how they are compiled.
+fn build_stage(source: &str, stage: naga::ShaderStage, entry: &str) -> Result<Vec<u32>> {
+    let module = naga::front::wgsl::parse_str(source)
+        .map_err(|error| anyhow!("a host stage does not parse: {error}"))?;
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    )
+    .validate(&module)
+    .map_err(|error| anyhow!("a host stage does not validate: {error}"))?;
+    let options = naga::back::spv::Options::default();
+    let pipeline = naga::back::spv::PipelineOptions {
+        shader_stage: stage,
+        entry_point: entry.to_owned(),
+    };
+    naga::back::spv::write_vec(&module, &info, &options, Some(&pipeline))
+        .map_err(|error| anyhow!("a host stage does not emit SPIR-V: {error}"))
+}
+
 /// The stand-in program, assembled here rather than in the app: this host has a WGSL front end
 /// for the stand-ins a state is drawn with, and a compute stand-in is one more of those.
 ///

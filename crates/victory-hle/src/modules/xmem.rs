@@ -1099,6 +1099,11 @@ pub extern "system" fn XMemMapPhysicalPages(
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`victory_gpu::title_memory_remapping`).
+    // The address this call hands the guest is containment this process can resolve, so the resolver is
+    // told about it: a descriptor naming a VA inside this span is not a descriptor naming nothing.
+    if base != 0 && n != 0 {
+        victory_gpu::vulkan::frame::note_mapped_span(base as u64, (n as u64) * PAGE as u64);
+    }
     let _changing = victory_gpu::title_memory_remapping();
     unmap(&mut physical, base, n * PAGE);
     let Some(pages) = pages else {
