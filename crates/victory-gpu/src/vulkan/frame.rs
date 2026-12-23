@@ -23354,6 +23354,54 @@ fn note_storage_contents(
                     copied = true;
                 }
             }
+            if copyable && source.refreshed == 0 {
+                // The first refresh: where the title's descriptor word (low nibble 3) is in the
+                // whole bound range, and the dwords around the first nonzero offsets.
+                let mut chunk = vec![0u8; 1 << 16];
+                let mut found = "none".to_owned();
+                let mut off = 0u64;
+                while off < bytes {
+                    let len = ((bytes - off) as usize).min(chunk.len());
+                    if !read(address + off, &mut chunk[..len]) {
+                        found = format!("unreadable-at=0x{off:x}");
+                        break;
+                    }
+                    for i in 0..len / 4 {
+                        let word = u32::from_le_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]);
+                        if word & 15 == 3 {
+                            found = format!("off=0x{:x} dword=0x{word:08x}", off + (i as u64) * 4);
+                            break;
+                        }
+                    }
+                    if found != "none" {
+                        break;
+                    }
+                    off += len as u64;
+                }
+                let dump_at = |at: u64| -> String {
+                    if at + 64 > bytes {
+                        return "beyond".to_owned();
+                    }
+                    let mut words = [0u8; 64];
+                    if !read(address + at, &mut words) {
+                        return "unreadable".to_owned();
+                    }
+                    (0..16)
+                        .map(|i| format!("{:08x}", u32::from_le_bytes([words[i * 4], words[i * 4 + 1], words[i * 4 + 2], words[i * 4 + 3]])))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                tracing::warn!(
+                    resource = format_args!("0x{resource:x}"),
+                    frame,
+                    address = format_args!("0x{address:x}"),
+                    bytes,
+                    first_nibble3 = %found,
+                    at_1dc40 = %dump_at(0x1dc40),
+                    at_1fff0 = %dump_at(0x1fff0),
+                    "ring-scan: the first dword with low nibble 3 in the whole bound range, and the dwords around the first nonzero offsets"
+                );
+            }
             if let Some(last) = self.texel_sources.get_mut(&resource) {
                 last.last_frame = frame;
                 if copied {
