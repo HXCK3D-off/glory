@@ -27644,8 +27644,9 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
       // so the arms were unreachable and the title hit the gate instead: slot 4 705 times, slot 33 95
       // times, slot 9 93 times in the logs on disk. The class ids below are the ones that gate printed.
       const std::string owner = ClassOfObject(Arg(State, 0));
-      // GDK_PROVIDER_ARMS=0 turns the five arms off, so a window can say whether an arm
-      // changed the frame. Default on: nothing changes for a normal run.
+      // GDK_PROVIDER_ARMS=0 turns the three arms off (slot 33 xuser, slot 9 storage,
+      // slot 4 display), so a window can say whether an arm changed the frame. Default
+      // on: nothing changes for a normal run.
       static const bool arms_on = [] {
         const char* value = getenv("GDK_PROVIDER_ARMS");
         return value == nullptr || strcmp(value, "0") != 0;
