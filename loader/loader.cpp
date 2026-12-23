@@ -30724,6 +30724,10 @@ static const TrapExpect kTrapExpect[] = {
     {0x4E53EF0, 8, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54}},
     {0x3F470, 7, {0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20}},
     {0x3F890, 8, {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53}},
+    {0x148D10, 8, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54}},
+    {0x56A8010, 7, {0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x90}},
+    {0x146DE0, 8, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54}},
+    {0x3F599A0, 8, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54}},
     {0x4E53610, 9, {0x41, 0x80, 0xbc, 0x24, 0xf4, 0x00, 0x00, 0x00, 0x00}},
     {0x4E53641, 10, {0xc7, 0x86, 0x7c, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
     {0x4E546D0, 6, {0x41, 0x57, 0x41, 0x56, 0x41, 0x54}},
@@ -30936,6 +30940,10 @@ static const EntryTrap kEntryTraps[] = {
     {0x4E53EF0, 8, "dispatcher 0x4E53EF0", 5},
     {0x3F470, 7, "mgr mark 0x3F470", 5},
     {0x3F890, 8, "mgr unmark 0x3F890", 5},
+    {0x148D10, 8, "f4-zero 0x148D10", 5},
+    {0x56A8010, 7, "container factory 0x56A8010", 5},
+    {0x146DE0, 8, "f4-two 0x146DE0", 5},
+    {0x3F599A0, 8, "f4-two 0x3F599A0", 5},
 };
 static uint64_t GEntryTrapBase {};
 
@@ -33580,6 +33588,26 @@ void PrintFutexProbe() {
                   static_cast<unsigned long long>(bobj), static_cast<unsigned long long>(bvt),
                   b3c, static_cast<unsigned long long>(b40),
                   static_cast<unsigned long long>(b88), b90);
+          // The class that owns the only f4 = 0 writer (0x148D10, vtable slot 17 of the
+          // table at 0x619BF40, built by the factory 0x56A8010 case 0) is a container-like
+          // object of size 0x918. Print the vtable of every container-like global so the
+          // dump says whether that class is instantiated at all.
+          const uint64_t g1 = rd64at(GImageBase + 0x9844898ull);
+          const uint64_t g2 = rd64at(GImageBase + 0x9845898ull);
+          fprintf(park_file,
+                  "loader: class vtables container 0x%llx | 0x9844898 obj 0x%llx vt 0x%llx | "
+                  "0x9845898 obj 0x%llx vt 0x%llx | 0x9975388 obj 0x%llx vt 0x%llx | "
+                  "0x99AAD40 obj 0x%llx vt 0x%llx | f4zero-class vt 0x%llx\n",
+                  static_cast<unsigned long long>(rd64at(cbase)),
+                  static_cast<unsigned long long>(g1),
+                  static_cast<unsigned long long>(g1 != 0 ? rd64at(g1) : 0),
+                  static_cast<unsigned long long>(g2),
+                  static_cast<unsigned long long>(g2 != 0 ? rd64at(g2) : 0),
+                  static_cast<unsigned long long>(initobj),
+                  static_cast<unsigned long long>(initobj != 0 ? rd64at(initobj) : 0),
+                  static_cast<unsigned long long>(bobj),
+                  static_cast<unsigned long long>(bvt),
+                  static_cast<unsigned long long>(GImageBase + 0x619BF40ull));
         }
         const uint64_t key = rd64at(cbase + 0x618);
         const uint64_t release = key != 0 ? rd64at(key + 0x78) : 0;
