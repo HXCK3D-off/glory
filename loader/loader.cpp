@@ -30800,12 +30800,12 @@ static const BuilderTrap kBuilderTraps[] = {
 };
 static uint64_t GBuilderTrapBase {};
 
-static void* MapNearImageFor(uint64_t site) {
+static void* MapNearImageFor(uint64_t site, size_t size = 0x4000) {
   for (const uint64_t delta : {0x10000000ull, 0x18000000ull, 0x08000000ull, 0x04000000ull,
                               0x20000000ull, 0x30000000ull}) {
     for (const int sign : {1, -1}) {
       const uint64_t hint = sign > 0 ? GImageBase + delta : GImageBase - delta;
-      void* got = mmap(reinterpret_cast<void*>(hint), 0x4000, PROT_READ | PROT_WRITE | PROT_EXEC,
+      void* got = mmap(reinterpret_cast<void*>(hint), size, PROT_READ | PROT_WRITE | PROT_EXEC,
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
       if (got == MAP_FAILED) {
         continue;
@@ -30814,7 +30814,7 @@ static void* MapNearImageFor(uint64_t site) {
       if (distance > -(1ll << 31) && distance < (1ll << 31)) {
         return got;
       }
-      munmap(got, 0x4000);
+      munmap(got, size);
     }
   }
   return MAP_FAILED;
@@ -30956,7 +30956,7 @@ static uint64_t GEntryTrapBase {};
 
 static bool BuildEntryTraps(uint8_t* image, const Pe& pe) {
   (void)pe;
-  void* page = MapNearImageFor(kEntryTraps[0].At);
+  void* page = MapNearImageFor(kEntryTraps[0].At, 0x8000);
   if (page == MAP_FAILED) {
     printf("loader: no page within reach of the completion; no entry traps planted\n ");
     return false;
@@ -30967,7 +30967,7 @@ static bool BuildEntryTraps(uint8_t* image, const Pe& pe) {
   for (size_t i = 0; i < sizeof(kEntryTraps) / sizeof(kEntryTraps[0]); ++i) {
     const auto& trap = kEntryTraps[i];
     auto* slot = reinterpret_cast<uint64_t*>(base + 0x1000 + i * 0x100);
-    uint8_t* cave = base + 0x2000 + i * 0x100;
+    uint8_t* cave = base + 0x4000 + i * 0x100;
     uint8_t* at = image + trap.At;
     if (!TrapBytes(image, trap.At, trap.Displaced, trap.Name)) {
       continue;
