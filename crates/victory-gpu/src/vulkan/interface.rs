@@ -914,7 +914,8 @@ pub fn texel_fetch(words: &[u32], set: u32, binding: u32) -> Option<(u32, u32)> 
     let mut descriptors: HashMap<u32, (Option<u32>, Option<u32>)> = HashMap::new();
     let mut loads: HashMap<u32, u32> = HashMap::new();
     let mut pairs: HashMap<u32, u32> = HashMap::new();
-    let mut fetches: Vec<(u32, u32)> = Vec::new();
+    let mut fetches: Vec<(u32, u32, u32)> = Vec::new();
+    let mut extracts: Vec<(u32, u32)> = Vec::new();
     let mut at = HEADER;
     while at < words.len() {
         let opcode = words[at] & 0xFFFF;
@@ -969,13 +970,16 @@ pub fn texel_fetch(words: &[u32], set: u32, binding: u32) -> Option<(u32, u32)> 
             | OP_IMAGE_SAMPLE_EXPLICIT_LOD
                 if operands.len() >= 3 =>
             {
-                fetches.push((operands[0], operands[2]));
+                fetches.push((operands[1], operands[0], operands[2]));
+            }
+            OP_COMPOSITE_EXTRACT if operands.len() >= 4 => {
+                extracts.push((operands[2], operands[3]));
             }
             _ => {}
         }
         at += length;
     }
-    for (result_type, mut image) in fetches {
+    for (result_id, result_type, mut image) in fetches {
         if let Some(&half) = pairs.get(&image) {
             image = half;
         }
@@ -997,7 +1001,12 @@ pub fn texel_fetch(words: &[u32], set: u32, binding: u32) -> Option<(u32, u32)> 
         let Some(&sampled_type) = images.get(&pointee) else {
             continue;
         };
-        let components = vectors.get(&result_type).copied().unwrap_or(1);
+        let used = extracts
+            .iter()
+            .filter(|(composite, _)| *composite == result_id)
+            .map(|(_, index)| *index + 1)
+            .max();
+        let components = used.unwrap_or_else(|| vectors.get(&result_type).copied().unwrap_or(1));
         let kind = if floats.contains(&sampled_type) {
             0
         } else if signed.get(&sampled_type).copied().unwrap_or(false) {

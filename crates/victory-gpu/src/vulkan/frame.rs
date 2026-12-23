@@ -21349,14 +21349,16 @@ fn note_storage_contents(
                             // The loader's own record of the create call is the title's word; the
                             // bytes at the slot hold a handle, so they are only read beside it.
                             declared_by_title = srv_format_of(address);
-                            let mut head = [0u8; 16];
-                            if read(address, &mut head) {
-                                format_d3d = u32::from_le_bytes(
-                                    head[0..4].try_into().expect("four bytes"),
-                                );
-                                format_dimension = u32::from_le_bytes(
-                                    head[4..8].try_into().expect("four bytes"),
-                                );
+                            if declared_by_title.is_some() {
+                                let mut head = [0u8; 16];
+                                if read(address, &mut head) {
+                                    format_d3d = u32::from_le_bytes(
+                                        head[0..4].try_into().expect("four bytes"),
+                                    );
+                                    format_dimension = u32::from_le_bytes(
+                                        head[4..8].try_into().expect("four bytes"),
+                                    );
+                                }
                             }
                         }
                         // `root_srv` is only sometimes a slot this loader wrote: the title also
@@ -21596,9 +21598,18 @@ fn note_storage_contents(
                             vk::Format::R32G32B32A32_SFLOAT | vk::Format::R32G32B32A32_SINT | vk::Format::R32G32B32A32_UINT => 16,
                             _ => 0,
                         };
-                        let declared_offset = declared_slot
-                            .and_then(srv_first_element_of)
-                            .map(|(first, _)| first as u64 * element)
+                        // A root SRV is a GPU address of the view's first texel, so when it lands
+                        // inside the resource the view begins there; a descriptor-table SRV names
+                        // its start in elements of the view's format instead.
+                        let root_offset = root_srv
+                            .filter(|va| address != 0 && *va >= address && *va < address + size)
+                            .map(|va| va - address);
+                        let declared_offset = root_offset
+                            .or_else(|| {
+                                declared_slot
+                                    .and_then(srv_first_element_of)
+                                    .map(|(first, _)| first as u64 * element)
+                            })
                             .unwrap_or(0);
                         let offset = std::env::var("VICTORY_TEXEL_OFFSET")
                             .ok()
@@ -21662,12 +21673,12 @@ fn note_storage_contents(
                             // these are read straight out of the title's own bytes at the address the view covers.
                             static PROBE: AtomicU64 = AtomicU64::new(0);
                             if PROBE.fetch_add(1, Ordering::Relaxed) < 16 {
-                                let read_at = |offset: u64| -> String {
-                                    if offset + 4 > size {
+                                let read_at = |at: u64| -> String {
+                                    if at + 4 > size.saturating_sub(offset) {
                                         return "beyond-view".to_owned();
                                     }
                                     let mut word = [0u8; 4];
-                                    if read(address + offset, &mut word) {
+                                    if read(address + offset + at, &mut word) {
                                         format!("0x{}", u32::from_le_bytes(word))
                                     } else {
                                         "unreadable".to_owned()
