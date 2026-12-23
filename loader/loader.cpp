@@ -4561,6 +4561,11 @@ struct GuestThread {
   std::string Name;
   std::atomic<bool> Done {false};
   std::atomic<uint32_t> ExitCode {259}; // STILL_ACTIVE
+  // The rendezvous: the creator does not run on until the thread it made has reached its first guest
+  // instruction, which is the ordering the console gives it and a host thread does not.
+  std::mutex StartLock;
+  std::condition_variable StartCv;
+  bool Reached {};
 };
 
 GuestThread* ThreadForHandle(uint64_t handle);
@@ -5253,6 +5258,22 @@ static void WaitLedgerEnded() {
            static_cast<unsigned long long>(entry.Calls), static_cast<unsigned long long>(releases),
            static_cast<long long>(waited_us), static_cast<unsigned long long>(caller));
     fflush(stdout);
+  }
+  // The object behind a watched handle, at its first wait. The periodic ledger rides the present path,
+  // and a title that stops presenting never reaches it -- which is exactly the launch that needs naming.
+  if (entry.Calls == 1) {
+    if (const char* watched = getenv("GDK_WATCH_HANDLES")) {
+      char copy[256];
+      snprintf(copy, sizeof(copy), "%s", watched);
+      for (char* token = strtok(copy, ","); token != nullptr; token = strtok(nullptr, ",")) {
+        if (strtoull(token, nullptr, 0) == handle) {
+          printf("wait-object: handle=%llu origin=%s caller=0x%llx state=[%s]\n",
+                 static_cast<unsigned long long>(handle), entry.Origin.c_str(),
+                 static_cast<unsigned long long>(caller), SemaphoreState(handle).c_str());
+          fflush(stdout);
+        }
+      }
+    }
   }
 }
 
@@ -29362,6 +29383,11 @@ void* GuestThreadMain(void* raw) {
          static_cast<unsigned long long>(thread->Entry),
          static_cast<unsigned long long>(thread->Parameter), static_cast<long>(syscall(SYS_gettid)));
 
+  {
+    std::lock_guard<std::mutex> hold(thread->StartLock);
+    thread->Reached = true;
+  }
+  thread->StartCv.notify_all();
   GContext->ExecuteThread(state);
   // Only reached if the thread stopped some other way than its own return.
   ClearSampleThread();
@@ -29387,6 +29413,19 @@ bool LaunchGuestThread(GuestThread* thread) {
     return false;
   }
   thread->HostThread = host;
+  // The console does not let a creator run on before the thread it made has reached its first
+  // instruction: the new thread is running before CreateThread returns. A host thread created here may
+  // not be scheduled for milliseconds, and a title that publishes a one-shot handshake from the creator
+  // and reads it from the new thread loses that race every time it is lost on the console. The wait is
+  // bounded, and a timeout is printed rather than hidden: a thread whose first instruction waits on its
+  // creator is a second ordering bug, and it has to be visible as one.
+  {
+    std::unique_lock<std::mutex> hold(thread->StartLock);
+    if (!thread->StartCv.wait_for(hold, std::chrono::seconds(2), [thread] { return thread->Reached; })) {
+      printf("loader: thread %u did not reach its first instruction within 2 s of its create\n", thread->Id);
+      fflush(stdout);
+    }
+  }
   return true;
 }
 
