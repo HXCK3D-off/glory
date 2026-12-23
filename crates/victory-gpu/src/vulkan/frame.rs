@@ -5211,6 +5211,9 @@ pub struct Executor {
     /// between a title that can show a frame with the resources we hold and one
     /// that cannot show anything without console memory.
     draws_by_state_target: HashMap<(u64, u64), u32>,
+    /// The targets a state that reads the title's own texel buffer has drawn into, kept across
+    /// frames: the scene target is one of these, and the display's own targets are the others.
+    own_targets: std::collections::HashSet<u64>,
     /// The state whose draw was the last one into each target this frame: whose
     /// output is what the display actually shows.
     last_state_by_target: HashMap<u64, u64>,
@@ -5375,6 +5378,7 @@ impl Executor {
             bindings_index: None,
             bindings_root_srv: None,
             draws_by_state_target: HashMap::new(),
+            own_targets: std::collections::HashSet::new(),
             last_state_by_target: HashMap::new(),
             cleared: std::collections::HashSet::new(),
             recorded: false,
@@ -14083,6 +14087,13 @@ fn note_storage_contents(
                 .draws_by_state_target
                 .entry((state, resource))
                 .or_default() += report.draws;
+            if self
+                .pipelines
+                .get(&state)
+                .is_some_and(|built| !built.texel_sampled.is_empty())
+            {
+                self.own_targets.insert(resource);
+            }
             self.last_state_by_target.insert(resource, state);
             if let Some((door, rva)) = sites(state) {
                 self.state_callsite.insert(state, (door, rva));
@@ -15974,14 +15985,37 @@ fn note_storage_contents(
             .collect()
     }
 
-    /// The largest resource a draw of this batch samples: the presented surface's own texture,
-    /// which is the image whose contents decide whether the frame is black for want of a picture
-    /// or for want of a road from the picture to the display.
-    pub fn largest_sampled(&self) -> Option<u64> {
-        self.sample_memory
-            .iter()
-            .max_by_key(|(_, entry)| entry.bytes)
-            .map(|(resource, _)| *resource)
+    /// The scene target: the render target the state that reads the title's own texel buffer
+    /// draws into, preferring one the display never presents. The largest sampled resource is
+    /// not that target when the title's own data buffer is sampled through a texel buffer.
+    pub fn scene_target(&self) -> Option<u64> {
+        let mut best: Option<(bool, u64, u64)> = None;
+        for target in self.own_targets.iter() {
+            if !self.targets.contains_key(target) {
+                continue;
+            }
+            let presented = self.presented_seen.contains(target);
+            let draws = self.draws_run.get(target).copied().unwrap_or(0);
+            let better = match best {
+                None => true,
+                Some((seen, count, _)) => {
+                    if presented != seen {
+                        !presented
+                    } else {
+                        draws > count
+                    }
+                }
+            };
+            if better {
+                best = Some((presented, draws, *target));
+            }
+        }
+        best.map(|(_, _, target)| target).or_else(|| {
+            self.sample_memory
+                .iter()
+                .max_by_key(|(_, entry)| entry.bytes)
+                .map(|(resource, _)| *resource)
+        })
     }
 
     /// A target's guest base and extent, whether or not the caller's resource table

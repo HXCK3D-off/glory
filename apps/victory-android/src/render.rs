@@ -3402,7 +3402,7 @@ impl Renderer {
             // texture -- read back by name. Its `gpu_nonblack` answers whether the title's picture
             // is in that image at all; a zero says no draw reached it, and the reason is then a
             // target question rather than a shading one.
-            if let Some(source) = executor.largest_sampled()
+            if let Some(source) = executor.scene_target()
                 && !wanted.iter().any(|(seen, _)| *seen == source)
             {
                 wanted.push((source, "sampled-image"));
@@ -3461,11 +3461,19 @@ impl Renderer {
                     count_guest(address, bytes, summary.total.saturating_mul(4));
                 let gpu_nonblack = summary.total.saturating_sub(summary.black);
                 tracing::info!(
-                    "{line} resource=0x{source:x} path={path} extent={}x{}                      gpu_nonblack={gpu_nonblack} gpu_colours={} gpu_pixels={}                      shadow_nonblack={shadow_nonblack} shadow_colours={shadow_colours}                      shadow_pixels={shadow_pixels} agree={}",
+                    "{line} resource=0x{source:x} path={path} extent={}x{}                      gpu_nonblack={gpu_nonblack} gpu_colours={} gpu_pixels={} top={}                      shadow_nonblack={shadow_nonblack} shadow_colours={shadow_colours}                      shadow_pixels={shadow_pixels} agree={}",
                     summary.width,
                     summary.height,
                     summary.top.len(),
                     summary.total,
+                    summary
+                        .top
+                        .first()
+                        .map(|(rgba, count)| format!(
+                            "0x{:02x}{:02x}{:02x}{:02x}:{count}",
+                            rgba[3], rgba[0], rgba[1], rgba[2]
+                        ))
+                        .unwrap_or_else(|| "none".to_owned()),
                     if (gpu_nonblack == 0) == (shadow_nonblack == 0) {
                         "yes"
                     } else {
