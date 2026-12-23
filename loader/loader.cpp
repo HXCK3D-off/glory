@@ -4985,6 +4985,13 @@ uint64_t DispatchCaller(const FEXCore::Core::CPUState& State) {
 // from inside the wait handler: a printf in that handler hangs the guest when stdout is contended.
 std::atomic<uint64_t> GCpuComplete {0};
 
+// GDK_FRAME_SHOWN=1: the handle the title's submit loop polls with a zero timeout.
+// The wait at rva 0x5441be7 is the predicate `WaitForSingleObject(h, 0) == WAIT_OBJECT_0`
+// the worker loop at 0x23ceff4 calls after posting [rsi+0x30]; the handle it polls is
+// [rsi+0x28], and nothing in the image ever releases it. Recorded here so the host can
+// release it when a frame actually reaches the screen.
+std::atomic<uint64_t> GSubmitSemHandle {0};
+
 // M1: the sizes a ray-tracing acceleration structure really needs, computed from the build inputs
 // the title hands the builder. Deliberately generous -- an over-estimate wastes memory, an
 // under-estimate makes the title allocate a structure smaller than its own build fills, which is a
@@ -14823,6 +14830,26 @@ extern "C" void victory_loader_frame_counts(uint64_t* offered, uint64_t* taken, 
   *offered = handoff.Offered;
   *taken = handoff.Taken;
   *waiting = handoff.Pending;
+}
+
+// GDK_FRAME_SHOWN=1: the host calls this once, right after a frame reaches the screen,
+// and the loader releases the semaphore the title's submit loop polls. The release is a
+// completion the host actually performed -- not a fabricated one at the wait site, which
+// GDK_CPU_COMPLETE showed stops the title drawing. Off by default: the host's present is
+// asynchronous to the title's Present, so only the host knows when the frame is on screen.
+extern "C" void victory_loader_frame_shown() {
+  static const bool on = getenv("GDK_FRAME_SHOWN") != nullptr;
+  if (!on) {
+    return;
+  }
+  const uint64_t handle = GSubmitSemHandle.load(std::memory_order_relaxed);
+  if (handle == 0) {
+    return;
+  }
+  const uint64_t one = 1;
+  if (write(static_cast<int>(handle), &one, sizeof(one)) == sizeof(one)) {
+    NoteRelease(static_cast<int>(handle));
+  }
 }
 #endif
 
@@ -25554,6 +25581,9 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
     // "wait", and the frame cannot supply it.
     NoteWait(handle, milliseconds, DispatchCaller(State));
     WaitLedgerBegan(handle, DispatchCaller(State));
+    if (RvaOf(DispatchCaller(State)) == 0x5441bec) {
+      GSubmitSemHandle.store(handle, std::memory_order_relaxed);
+    }
     if (RvaOf(DispatchCaller(State)) == 0x5098988) {
       // Part 137: the queue's Release wait. Two instructions above this call site rsi was set to the object
       // (0x5098982 `mov rsi,rcx`), so rsi is the queue and rcx the event it waits on for INFINITE.
@@ -27618,9 +27648,10 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
       // number is only a name together with its class, so an arm fires only when the
       // object's class is the one that provider was asked for -- not when the slot
       // happens to match. These ids are the ones the title passes to QueryApiImpl,
-      // read from the gate's own log. The two providers the title never calls have no
-      // id here, so their arms fire only for the loader's own unclassed object and
-      // every classed object falls through to the gate below.
+      // read from the gate's own log. The two providers the title never calls (slot 39
+      // xpackage enumerate, slot 15 speech create) have no id here and no arm: a class
+      // id invented for them would answer a call we do not understand with S_OK, and
+      // every classed object falls through to the gate below and reports E_NOTIMPL.
       constexpr const char* XUserClass = "01acd177-91f9-4763-a38e-ccbb55ce32e0";
       constexpr const char* XStorageClass = "3e241977-6237-41e9-8559-102c2d9983f1";
       constexpr const char* XDisplayClass = "03f0fe74-fdd9-4e5c-b630-f9339c47acc5";
@@ -27636,14 +27667,6 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
           Put64(a4, 1);
         }
         printf("      hle: xuser register -> token 1, no change event is ever delivered\n");
-        fflush(stdout);
-        *result = 0;
-        return true;
-      }
-      if (slot == 39 && owner.empty()) {
-        // xpackage enumerate: titles enumerate content packages (kind 1); there are none.
-        printf("      hle: xpackage enumerate kind=%llu -> S_OK, none installed\n",
-               static_cast<unsigned long long>(a1));
         fflush(stdout);
         *result = 0;
         return true;
@@ -27667,18 +27690,6 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
         printf("      hle: storage path -> \"%s\"\n", folder);
         fflush(stdout);
         *result = buffer != 0 && size > len ? 0 : 0x80004005u;
-        return true;
-      }
-      if (slot == 15 && owner.empty()) {
-        // speech create: a synthesizer object. Nothing is spoken offline, so the object answers
-        // nothing and every call on it succeeds.
-        const uint64_t object = HleObjectNew("XSpeechSynthesizer", 32);
-        if (a1 != 0) {
-          Put64(a1, object);
-        }
-        printf("      hle: speech create -> 0x%llx\n", static_cast<unsigned long long>(object));
-        fflush(stdout);
-        *result = object ? 0 : 0x80004005u;
         return true;
       }
       if (slot == 4 && (owner == XDisplayClass || owner == XDisplayClassAlt)) {
