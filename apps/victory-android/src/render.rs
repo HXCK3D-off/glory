@@ -2205,6 +2205,7 @@ impl Renderer {
             // sampled buffer's view has to be made at exactly that format: the slot itself holds a
             // handle, so this table is the only place the title's word survives.
             vulkan::frame::set_srv_format_lookup(crate::bridge::srv_format_raw);
+            vulkan::frame::set_srv_first_lookup(crate::bridge::srv_first_element_raw);
             // The console's own writers land in guest memory through the loader's bounds check: without this the
             // executor has no way to perform a replayed write and counts every one as a refusal.
             executor.writer(crate::bridge::write_guest as fn(u64, &[u8]) -> bool);
@@ -4638,6 +4639,7 @@ impl Renderer {
         };
         if self.executor.is_none() {
             vulkan::frame::set_srv_format_lookup(crate::bridge::srv_format_raw);
+            vulkan::frame::set_srv_first_lookup(crate::bridge::srv_first_element_raw);
             self.executor = Some(unsafe {
                 vulkan::frame::Executor::new(&self.device, self.queue, self.queue_family)?
             });

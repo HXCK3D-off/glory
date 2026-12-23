@@ -162,6 +162,9 @@ unsafe extern "C" {
     /// The `Format` and `ViewDimension` the title declared for the view it wrote at this slot,
     /// packed as `format | dimension << 32`, or ~0 when the loader never wrote that slot.
     fn victory_loader_srv_format(handle: u64) -> u64;
+    /// The `FirstElement` and `NumElements` of a buffer SRV the title created at this slot,
+    /// packed as `first | num << 32`, or ~0 when the slot was never written or is not a buffer view.
+    fn victory_loader_srv_first_element(handle: u64) -> u64;
     /// The resource the last present named: the image the display gets.
     fn victory_loader_presented() -> u64;
 }
@@ -179,6 +182,12 @@ pub fn srv_format(handle: u64) -> Option<(u32, u32)> {
         return None;
     }
     Some((packed as u32, (packed >> 32) as u32))
+}
+
+/// The `FirstElement` and `NumElements` of a buffer SRV the title created at this slot, or `None`
+/// when the loader never wrote the slot or it is not a buffer view.
+pub fn srv_first_element_raw(handle: u64) -> u64 {
+    unsafe { victory_loader_srv_first_element(handle) }
 }
 
 /// The resource the display is showing, or zero when no present has landed.

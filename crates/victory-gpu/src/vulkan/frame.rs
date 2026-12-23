@@ -191,6 +191,25 @@ fn srv_format_of(handle: u64) -> Option<(u32, u32)> {
     Some((packed as u32, (packed >> 32) as u32))
 }
 
+/// The `FirstElement` and `NumElements` the title declared for a buffer SRV at a descriptor slot:
+/// `first | num << 32`, or ~0 when no buffer view was written there. A buffer SRV names its start
+/// in elements of the view's format, and the shader reads texel 0 of the view, so the view must
+/// begin there.
+static SRV_FIRST_LOOKUP: std::sync::OnceLock<fn(u64) -> u64> = std::sync::OnceLock::new();
+
+pub fn set_srv_first_lookup(lookup: fn(u64) -> u64) {
+    let _ = SRV_FIRST_LOOKUP.set(lookup);
+}
+
+fn srv_first_element_of(handle: u64) -> Option<(u32, u32)> {
+    let lookup = SRV_FIRST_LOOKUP.get()?;
+    let packed = lookup(handle);
+    if packed == u64::MAX {
+        return None;
+    }
+    Some((packed as u32, (packed >> 32) as u32))
+}
+
 /// `GDK_TEXEL_FORMAT=<name>`: the format a sampled texel buffer is bound with when the title's own
 /// declaration cannot be read. A labelled guess, printed with the format it used, is a search; a
 /// silent one is a lie, and the difference is the `texel-format:` line.
@@ -5071,7 +5090,7 @@ pub struct Executor {
     texel_sources: HashMap<u64, TexelSource>,
     /// Views this host already made for a sampled texel buffer, keyed by address, size and format:
     /// two states that read the same resource share one view instead of one 174 MB buffer each.
-    texel_cache: HashMap<(u64, u64, vk::Format), (vk::Buffer, vk::DeviceMemory, vk::BufferView)>,
+    texel_cache: HashMap<(u64, u64, vk::Format, u64), (vk::Buffer, vk::DeviceMemory, vk::BufferView)>,
     /// The clear pass, one per attachment format, and the framebuffer it is begun with: a
     /// pass is per format, a framebuffer is per image, and neither is ever destroyed here --
     /// the same lifetime every other object this host builds has.
@@ -21568,7 +21587,26 @@ fn note_storage_contents(
                         if address != 0 {
                             note_texel_resource(address, size);
                         }
-                        let cached = self.texel_cache.get(&(address, size, format)).copied();
+                        // A buffer SRV names its start in elements of the view's format; the shader
+                        // reads texel 0 of the view, so the view begins where the title's descriptor
+                        // says. `VICTORY_TEXEL_OFFSET=<hex>` overrides it.
+                        let element = match format {
+                            vk::Format::R32_SFLOAT | vk::Format::R32_SINT | vk::Format::R32_UINT => 4,
+                            vk::Format::R32G32_SFLOAT | vk::Format::R32G32_SINT | vk::Format::R32G32_UINT => 8,
+                            vk::Format::R32G32B32A32_SFLOAT | vk::Format::R32G32B32A32_SINT | vk::Format::R32G32B32A32_UINT => 16,
+                            _ => 0,
+                        };
+                        let declared_offset = declared_slot
+                            .and_then(srv_first_element_of)
+                            .map(|(first, _)| first as u64 * element)
+                            .unwrap_or(0);
+                        let offset = std::env::var("VICTORY_TEXEL_OFFSET")
+                            .ok()
+                            .and_then(|text| u64::from_str_radix(text.trim_start_matches("0x"), 16).ok())
+                            .filter(|offset| *offset < size)
+                            .unwrap_or(declared_offset)
+                            .min(size.saturating_sub(element.max(1)));
+                        let cached = self.texel_cache.get(&(address, size, format, offset)).copied();
                         let (buffer, allocated, view) = match cached {
                             Some((buffer, allocated, view)) => (buffer, allocated, view),
                             None => {
@@ -21583,14 +21621,6 @@ fn note_storage_contents(
                                 // and a driver's texel-element limit rejecting one view must not cost the frame.
                                 let made = unsafe { self.texel(device, memory, address, size, zero) }.and_then(
                                     |(buffer, allocated)| {
-                                        // `VICTORY_TEXEL_OFFSET=<hex>`: start the view at this byte
-                                        // offset, so a buffer whose data begins past a header can be
-                                        // read from where the data is.
-                                        let offset = std::env::var("VICTORY_TEXEL_OFFSET")
-                                            .ok()
-                                            .and_then(|text| u64::from_str_radix(text.trim_start_matches("0x"), 16).ok())
-                                            .filter(|offset| *offset < size)
-                                            .unwrap_or(0);
                                         let view = unsafe {
                                             device.create_buffer_view(
                                                 &vk::BufferViewCreateInfo::default()
@@ -21608,7 +21638,7 @@ fn note_storage_contents(
                                 match made {
                                     Ok((buffer, allocated, view)) => {
                                         self.texel_cache
-                                            .insert((address, size, format), (buffer, allocated, view));
+                                            .insert((address, size, format, offset), (buffer, allocated, view));
                                         (buffer, allocated, view)
                                     }
                                     Err(error) => {
@@ -21776,7 +21806,7 @@ fn note_storage_contents(
                                     bytes = size,
                                     resource_bytes,
                                     covers = %format!("{covers}%"),
-                                    offset = 0,
+                                    offset = offset,
                                     format = ?format,
                                     "texel-view: the range this view covers, and how much of the resource that is"
                                 );
