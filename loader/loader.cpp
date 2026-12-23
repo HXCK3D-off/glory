@@ -30754,6 +30754,7 @@ static const TrapExpect kTrapExpect[] = {
     {0x5985820, 6, {0x56, 0x53, 0x48, 0x83, 0xec, 0x28}},
     {0x5CC9000, 7, {0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x40}},
     {0x661F0, 6, {0x83, 0xf8, 0x02, 0x0f, 0x95, 0xc0}},
+    {0x27CEC90, 6, {0x41, 0x56, 0x56, 0x57, 0x55, 0x53}},
 };
 static bool TrapBytes(const uint8_t* image, uint32_t at, uint8_t displaced, const char* name) {
   for (const auto& expect : kTrapExpect) {
@@ -30949,6 +30950,7 @@ static const EntryTrap kEntryTraps[] = {
     {0x56A8010, 7, "container factory 0x56A8010", 5},
     {0x146DE0, 8, "f4-two 0x146DE0", 5},
     {0x3F599A0, 8, "f4-two 0x3F599A0", 5},
+    {0x27CEC90, 6, "movie class init 0x27CEC90"},
 };
 static uint64_t GEntryTrapBase {};
 
@@ -33613,6 +33615,24 @@ void PrintFutexProbe() {
                   static_cast<unsigned long long>(bobj),
                   static_cast<unsigned long long>(bvt),
                   static_cast<unsigned long long>(GImageBase + 0x619BF40ull));
+          // The movie class: vtable 0x62F3330, slot +0x58 = 0x1A30040 (the gamepad_icons.gfx
+          // loader). The static initialiser 0x27CEC90 stores that vtable into the global
+          // 0x78ACD38; print whether the global is populated at park and what its vtable is.
+          const uint64_t movie_obj = rd64at(GImageBase + 0x78ACD38ull);
+          const uint64_t movie_vt = movie_obj != 0 ? rd64at(movie_obj) : 0;
+          const uint64_t movie_slot = rd64at(GImageBase + 0x62F3388ull);
+          fprintf(park_file,
+                  "loader: movie class global 0x78ACD38 obj 0x%llx vt 0x%llx (want 0x%llx) | "
+                  "slot+0x58 0x%llx (want 0x%llx) | 0x78ACD30 0x%llx | 0x78ACD28 0x%llx | "
+                  "0x78ACD20 0x%llx\n",
+                  static_cast<unsigned long long>(movie_obj),
+                  static_cast<unsigned long long>(movie_vt),
+                  static_cast<unsigned long long>(GImageBase + 0x62F3330ull),
+                  static_cast<unsigned long long>(movie_slot),
+                  static_cast<unsigned long long>(GImageBase + 0x1A30040ull),
+                  static_cast<unsigned long long>(rd64at(GImageBase + 0x78ACD30ull)),
+                  static_cast<unsigned long long>(rd64at(GImageBase + 0x78ACD28ull)),
+                  static_cast<unsigned long long>(rd64at(GImageBase + 0x78ACD20ull)));
         }
         const uint64_t key = rd64at(cbase + 0x618);
         const uint64_t release = key != 0 ? rd64at(key + 0x78) : 0;
