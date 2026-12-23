@@ -2587,7 +2587,7 @@ impl Renderer {
                 );
             }
         }
-        unsafe { executor.flush(&self.device)? };
+        unsafe { executor.flush(&self.device, &read)? };
         // `VICTORY_CONTROL_TRIANGLE=1`: the host's own magenta triangle, drawn into the target the
         // present will show, through the two stages `compute::control_triangle` assembles and a pass
         // this host builds for them. This is the control the last three arms did not have: it reads

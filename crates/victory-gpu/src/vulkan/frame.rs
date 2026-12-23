@@ -1342,13 +1342,6 @@ pub fn print_copy_census() {
     );
 }
 
-/// `GDK_SAMPLE_REFRESH=1`: copy the title's bytes into a sampled texel buffer again at the draw
-/// that reads it, instead of leaving the snapshot taken when the pipeline was built.
-pub fn sample_refresh() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("GDK_SAMPLE_REFRESH").ok().as_deref() == Some("1"))
-}
-
 /// The page the console's own 32-bit writers wrote most, with how many writes and the object they
 /// were made on. `None` until one write has been replayed and filed.
 pub fn console_window_page() -> Option<ConsolePage> {
@@ -5072,9 +5065,9 @@ pub struct Executor {
     /// Where each sampled texture's uploaded image lives: the state that made it and
     /// its place in that state's images, so a bind's texture can be read back.
     probe_uploads: HashMap<u64, (u64, usize)>,
-    /// `GDK_SAMPLE_REFRESH=1`: every texel buffer this host made for a sampled buffer SRV, so
-    /// the title's bytes can be copied into it again at the draw that reads it. A sample taken
-    /// once, at build, is a snapshot of whatever the title had written by then.
+    /// Every texel buffer this host made for a sampled buffer SRV, so the title's bytes can be
+    /// copied into it again before each submission. A sample taken once, at build, is a snapshot
+    /// of whatever the title had written by then.
     texel_sources: HashMap<u64, TexelSource>,
     /// Views this host already made for a sampled texel buffer, keyed by address, size and format:
     /// two states that read the same resource share one view instead of one 174 MB buffer each.
@@ -5414,7 +5407,7 @@ impl Executor {
         let report = unsafe {
             self.run_into(device, memory, list, resources, states, translate, stand_in, identify, read, sites)?
         };
-        unsafe { self.flush(device)? };
+        unsafe { self.flush(device, read)? };
         Ok(report)
     }
 
@@ -7397,7 +7390,7 @@ fn note_storage_contents(
 
     /// Submits everything recorded since `begin`, waits for it, and frees what it
     /// borrowed from the title's memory.
-    pub unsafe fn flush(&mut self, device: &ash::Device) -> Result<()> {
+    pub unsafe fn flush(&mut self, device: &ash::Device, read: Reader<'_>) -> Result<()> {
 
         if std::env::var("VICTORY_PROBE_QUAD").ok().as_deref() == Some("1")
             && let Some(resource) = self.present_watch
@@ -7472,6 +7465,7 @@ fn note_storage_contents(
         }
         let commands = [self.command];
         let submit = vk::SubmitInfo::default().command_buffers(&commands);
+        unsafe { self.refresh_texels(device, read) };
         unsafe { device.queue_submit(self.queue, &[submit], self.fence) }
             .context("submitting the title's frame")?;
         FRAME_SUBMITS.fetch_add(1, Ordering::Relaxed);
@@ -9866,7 +9860,7 @@ fn note_storage_contents(
                         open = None;
                         bound = None;
                     }
-                    self.flush(device)?;
+                    self.flush(device, read)?;
                 }
                 match unsafe { self.summary_of(device, memory, resource) } {
                     Ok(Some(summary)) => tracing::warn!(
@@ -10304,24 +10298,6 @@ fn note_storage_contents(
                 if self.frames >= 300 && CENSUS_SAID.load(Ordering::Relaxed) < 2 {
                     print_resource_ops(self.frames, self.title_compute.is_some());
                     CENSUS_SAID.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            // Point of use, not build: a sample taken once, when the state was made, is a
-            // snapshot of whatever the title had written by then -- and zero is the usual answer.
-            if sample_refresh() {
-                let mut slots: Vec<u64> = self
-                    .pipelines
-                    .get(&key)
-                    .map(|built| {
-                        let mut found: Vec<u64> =
-                            built.sampled.iter().map(|(_, _, resource, _)| *resource).collect();
-                        found.extend(built.texel_sampled.iter().copied());
-                        found
-                    })
-                    .unwrap_or_default();
-                let frame = self.frames;
-                for resource in slots.drain(..) {
-                    unsafe { self.refresh_sample(device, read, resource, frame) };
                 }
             }
             let made = &self.pipelines[&key];
@@ -23334,62 +23310,74 @@ fn note_storage_contents(
         unsafe { device.create_sampler(&create, None) }.context("a sampler for a bare sampler slot")
     }
 
-    /// Copies the title's own bytes into a sampled texel buffer again, once per frame, and says
-    /// which kind of sample source this draw reads. A sampled *image* has no refresh here: its
-    /// bytes reach a device-local image through a staging copy at build, and the honest answer for
-    /// it is `refreshed=no reason=uploaded-once` rather than a zero that looks like data.
-    unsafe fn refresh_sample(
-        &mut self,
-        device: &ash::Device,
-        read: Reader<'_>,
-        resource: u64,
-        frame: u64,
-    ) {
-        let Some(source) = self.texel_sources.get_mut(&resource) else {
-            static SAID_IMAGE: AtomicU64 = AtomicU64::new(0);
-            if SAID_IMAGE.fetch_add(1, Ordering::Relaxed) < 8 {
+    /// Copies the title's own bytes into every sampled texel buffer this host made, before the
+    /// frame's submission. The title writes its memory directly (VODKA's shadow refreshes the
+    /// ranges a submission reads before it runs), so a buffer copied once at build is a snapshot
+    /// of whatever the title had written by then. The whole bound range goes, and the first
+    /// dwords and the first nonzero offset are said at submission time.
+    unsafe fn refresh_texels(&mut self, device: &ash::Device, read: Reader<'_>) {
+        let frame = self.frames;
+        let mut resources: Vec<u64> = self.texel_sources.keys().copied().collect();
+        resources.sort_unstable();
+        for resource in resources {
+            let Some(source) = self.texel_sources.get(&resource).copied() else {
+                continue;
+            };
+            let bytes = source.bound;
+            let address = source.address;
+            let memory = source.memory;
+            let resource_bytes = source.resource_bytes;
+            let copyable = address != 0 && bytes != 0 && read(address, &mut [0u8; 4]);
+            let mut copied = false;
+            let mut first = [0u32; 16];
+            let mut first_nonzero = "none-in-256k".to_owned();
+            if copyable {
+                let mapped =
+                    unsafe { device.map_memory(memory, 0, bytes, vk::MemoryMapFlags::empty()) };
+                if let Ok(mapped) = mapped {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(address as *const u8, mapped.cast::<u8>(), bytes as usize);
+                        let words = mapped.cast::<u32>();
+                        for (i, word) in first.iter_mut().enumerate() {
+                            *word = words.add(i).read_unaligned();
+                        }
+                        let scan = (bytes as usize / 4).min(0x40000 / 4);
+                        for i in 0..scan {
+                            let word = words.add(i).read_unaligned();
+                            if word != 0 {
+                                first_nonzero = format!("off=0x{:x} dword=0x{word:08x}", i * 4);
+                                break;
+                            }
+                        }
+                        device.unmap_memory(memory);
+                    }
+                    copied = true;
+                }
+            }
+            if let Some(last) = self.texel_sources.get_mut(&resource) {
+                last.last_frame = frame;
+                if copied {
+                    last.refreshed = last.refreshed.saturating_add(1);
+                }
+            }
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            let n = SAID.fetch_add(1, Ordering::Relaxed);
+            if n < 16 || n % 600 == 0 {
+                let withheld = resource_bytes.saturating_sub(bytes);
+                let first = first.iter().map(|word| format!("{word:08x}")).collect::<Vec<_>>().join(",");
                 tracing::warn!(
                     resource = format_args!("0x{resource:x}"),
                     frame,
-                    "sample-source: kind=image resource=0x{resource:x} refreshed=no reason=uploaded-once"
+                    address = format_args!("0x{address:x}"),
+                    bound = bytes,
+                    resource_bytes,
+                    beyond_bound = withheld,
+                    copied = if copied { "yes" } else { "no" },
+                    first = %first,
+                    first_nonzero = %first_nonzero,
+                    "texel-refresh: the title's bytes copied into the texel buffer before the submission, and its first dwords"
                 );
             }
-            return;
-        };
-        let age = frame.saturating_sub(source.last_frame);
-        if source.last_frame == frame {
-            return;
-        }
-        let bytes = source.bound;
-        let address = source.address;
-        let memory = source.memory;
-        let resource_bytes = source.resource_bytes;
-        let copyable = address != 0 && bytes != 0 && read(address, &mut [0u8; 4]);
-        let mut copied = false;
-        if copyable {
-            let mapped =
-                unsafe { device.map_memory(memory, 0, bytes, vk::MemoryMapFlags::empty()) };
-            if let Ok(mapped) = mapped {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(address as *const u8, mapped.cast::<u8>(), bytes as usize);
-                    device.unmap_memory(memory);
-                }
-                copied = true;
-            }
-        }
-        if let Some(last) = self.texel_sources.get_mut(&resource) {
-            last.last_frame = frame;
-            if copied {
-                last.refreshed = last.refreshed.saturating_add(1);
-            }
-        }
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
-            let withheld = resource_bytes.saturating_sub(bytes);
-            tracing::warn!(
-                "sample-source: kind=buffer resource=0x{resource:x} refreshed={} age_frames={age} bound={bytes} resource={resource_bytes} beyond_bound={withheld} address=0x{address:x}",
-                if copied { "yes" } else { "no" }
-            );
         }
     }
 
