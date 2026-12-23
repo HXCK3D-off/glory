@@ -33140,6 +33140,9 @@ void PrintFutexProbe() {
         fprintf(park_file, "loader: table holds the park's slot: %s\n",
                 holds_slot ? "yes" : "no");
         unsigned survivors = 0;
+        unsigned f4_hist[5] = {0, 0, 0, 0, 0};
+        unsigned f8_nonzero = 0;
+        unsigned f5f6_nonzero = 0;
         for (unsigned i = 0; i < entry_count && entries != 0; ++i) {
           const uint64_t el = rd64at(entries + i * 8);
           if (el == 0) {
@@ -33150,6 +33153,21 @@ void PrintFutexProbe() {
                          e2 = rdb_at(el + 0xE2), f7 = rdb_at(el + 0xF7);
           const unsigned e4 = rdw_at(el + 0xE4);
           const uint64_t e8 = rd64at(el + 0xE8);
+          const unsigned f4 = rdb_at(el + 0xF4), f5 = rdb_at(el + 0xF5),
+                         f6 = rdb_at(el + 0xF6), f8 = rdb_at(el + 0xF8), c8 = rdb_at(el + 0xC8);
+          const uint64_t first68 = rd64at(el + 0x68), first80 = rd64at(el + 0x80);
+          const unsigned first88 = rd64at(el + 0x88) & 0xFFFFFFFFu;
+          if (f4 <= 3) {
+            ++f4_hist[f4];
+          } else {
+            ++f4_hist[4];
+          }
+          if (f8 != 0) {
+            ++f8_nonzero;
+          }
+          if (f5 != 0 || f6 != 0) {
+            ++f5f6_nonzero;
+          }
           // The countdown pair, read on all 115 rather than a sample: 0x4E53880
           // decrements +0xCB (and +0xCC when its flag argument is 0) and does nothing
           // else while the result is non-zero, and every creator zeroes the dword at
@@ -33190,12 +33208,20 @@ void PrintFutexProbe() {
           InImage(vt, vt_where, sizeof(vt_where));
           fprintf(park_file,
                   "loader:   entry %u 0x%llx vt 0x%llx %s e0 %u e1 %u e2 %u e4 0x%x "
-                  "e8 0x%llx f7 %u cb %u cc %u f0 %u %s\n",
+                  "e8 0x%llx f4 %u f5 %u f6 %u f8 %u f7 %u cb %u cc %u f0 %u c8 %u "
+                  "fn68 0x%llx mgr80 0x%llx idx88 %u %s\n",
                   i, static_cast<unsigned long long>(el),
                   static_cast<unsigned long long>(vt), vt_where, e0, e1, e2, e4,
-                  static_cast<unsigned long long>(e8), f7, cb, cc, f0,
+                  static_cast<unsigned long long>(e8), f4, f5, f6, f8, f7, cb, cc, f0, c8,
+                  static_cast<unsigned long long>(first68),
+                  static_cast<unsigned long long>(first80), first88,
                   pass ? "pass" : "drop");
         }
+        fprintf(park_file,
+                "loader: f4 histogram 0:%u 1:%u 2:%u 3:%u other:%u | f8 non-zero %u | "
+                "f5/f6 non-zero %u\n",
+                f4_hist[0], f4_hist[1], f4_hist[2], f4_hist[3], f4_hist[4], f8_nonzero,
+                f5f6_nonzero);
         const uint64_t key = rd64at(cbase + 0x618);
         const uint64_t release = key != 0 ? rd64at(key + 0x78) : 0;
         char rel_where[48] {};
@@ -33211,6 +33237,7 @@ void PrintFutexProbe() {
         ReportQueueCounters(park_file);
         ReportCountSites(park_file);
         ReportSubmitCounters(park_file);
+        ReportF4Probe(park_file);
         fflush(park_file);
       }
       static bool scanned {};
