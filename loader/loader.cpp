@@ -30718,6 +30718,9 @@ static const TrapExpect kTrapExpect[] = {
     {0x4DA4285, 5, {0xbf, 0x01, 0x00, 0x00, 0x00}},
     {0x4DA42A7, 5, {0x48, 0x8b, 0x44, 0x18, 0x08}},
     {0x4E5358B, 7, {0x48, 0x8b, 0x8e, 0x80, 0x08, 0x00, 0x00}},
+    {0x4E53760, 7, {0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56}},
+    {0x4E53880, 6, {0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20}},
+    {0x1903010, 6, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55}},
     {0x4E53610, 9, {0x41, 0x80, 0xbc, 0x24, 0xf4, 0x00, 0x00, 0x00, 0x00}},
     {0x4E53641, 10, {0xc7, 0x86, 0x7c, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
     {0x4E546D0, 6, {0x41, 0x57, 0x41, 0x56, 0x41, 0x54}},
@@ -30924,6 +30927,9 @@ static const EntryTrap kEntryTraps[] = {
     {0x142E90, 6, "frame tick 0x142E90"},
     {0x141810, 9, "frame update 0x141810"},
     {0x5985820, 6, "frame pump 0x5985820"},
+    {0x4E53760, 7, "waiter notify 0x4E53760", 5},
+    {0x4E53880, 6, "waiter dec 0x4E53880", 5},
+    {0x1903010, 6, "bucket append 0x1903010", 5},
 };
 static uint64_t GEntryTrapBase {};
 
@@ -30981,6 +30987,12 @@ static bool BuildEntryTraps(uint8_t* image, const Pe& pe) {
     memcpy(cave + n, take_arg, sizeof(take_arg)); n += sizeof(take_arg);
     const uint8_t store_arg[] = {0x48, 0x89, 0x7A, 0x08};
     memcpy(cave + n, store_arg, sizeof(store_arg)); n += sizeof(store_arg);
+    if (trap.Ride == 5) {
+      const uint8_t take_rdx[] = {0x48, 0x8B, 0x7C, 0x24, 0x10};
+      memcpy(cave + n, take_rdx, sizeof(take_rdx)); n += sizeof(take_rdx);
+      const uint8_t store_rdx[] = {0x48, 0x89, 0x7A, 0x08};
+      memcpy(cave + n, store_rdx, sizeof(store_rdx)); n += sizeof(store_rdx);
+    }
     cave[jae_at + 1] = static_cast<uint8_t>(n - (jae_at + 2));
     // The rider: the record ring above stops at eight, and the question "is the
     // completion ever handed this container" is a count over all of them. It sits on
@@ -31332,9 +31344,10 @@ static void ReportEntryTraps(FILE* out) {
         reinterpret_cast<const volatile uint64_t*>(GEntryTrapBase + 0x1000 + i * 0x100);
     fprintf(out, "loader: entry %s ran %llu time(s)\n", kEntryTraps[i].Name,
             static_cast<unsigned long long>(slot[0]));
+    const char* argname = kEntryTraps[i].Ride == 5 ? "rdx" : "rcx";
     for (size_t k = 0; k < 8 && k < slot[0]; ++k) {
-      fprintf(out, "loader:   first #%zu ret 0x%llx rcx 0x%llx\n", k,
-              static_cast<unsigned long long>(slot[1 + k * 2]),
+      fprintf(out, "loader:   first #%zu ret 0x%llx %s 0x%llx\n", k,
+              static_cast<unsigned long long>(slot[1 + k * 2]), argname,
               static_cast<unsigned long long>(slot[2 + k * 2]));
     }
   }
@@ -33459,15 +33472,54 @@ void PrintFutexProbe() {
               }
               ++rhits;
             }
+            const uint64_t mgr80 = rd64at(el + 0x80);
+            const unsigned ridx = static_cast<unsigned>(rd64at(el + 0x88) & 0xFFFFFFFFu);
+            const uint64_t m20 = mgr80 != 0 ? rd64at(mgr80 + 0x20) : 0;
+            const uint64_t c20 = rd64at(cbase + 0x20);
+            uint64_t record = 0;
+            if (m20 != 0) {
+              record = rd64at(m20 + static_cast<uint64_t>(ridx) * 8);
+            } else if (c20 != 0) {
+              record = rd64at(c20 + static_cast<uint64_t>(ridx) * 8);
+            }
+            const unsigned bcount = record != 0 ? rdw_at(record + 0xF08) : 0xFFFFu;
+            const uint64_t bfirst = record != 0 ? rd64at(record + 0xF00) : 0;
+            const unsigned wcnt = rdw_at(el + 0x98);
+            const uint64_t wptr = rd64at(el + 0x90);
             fprintf(park_file,
                     "loader:   rentry %u 0x%llx fn50 0x%llx hdc 0x%x f0 %u f4 %u e8 0x%llx "
-                    "idx88 %u submitted %s\n",
+                    "idx88 %u submitted %s | e0 %u e1 %u e2 %u e4 0x%x f6 %u f8 %u c9 %u ca %u "
+                    "cb %u cc %u cd %u p70 %u slotCE %u f5 %u | rec 0x%llx bucket %u first 0x%llx "
+                    "| m20 0x%llx c20 0x%llx waiters %u wptr 0x%llx\n",
                     i, static_cast<unsigned long long>(el),
                     static_cast<unsigned long long>(fn50),
                     static_cast<unsigned>(rd64at(el + 0xDC) & 0xFFFFFFFFu), f0, f4,
-                    static_cast<unsigned long long>(rd64at(el + 0xE8)),
-                    static_cast<unsigned>(rd64at(el + 0x88) & 0xFFFFFFFFu),
-                    in_submitted ? "yes" : "no");
+                    static_cast<unsigned long long>(rd64at(el + 0xE8)), ridx,
+                    in_submitted ? "yes" : "no", rdb_at(el + 0xE0), rdb_at(el + 0xE1),
+                    rdb_at(el + 0xE2), rdw_at(el + 0xE4), rdb_at(el + 0xF6), rdb_at(el + 0xF8),
+                    rdb_at(el + 0xC9), rdb_at(el + 0xCA), rdb_at(el + 0xCB), rdb_at(el + 0xCC),
+                    rdb_at(el + 0xCD), rdw_at(el + 0x70), rdw_at(el + 0xCE), rdb_at(el + 0xF5),
+                    static_cast<unsigned long long>(record), bcount,
+                    static_cast<unsigned long long>(bfirst),
+                    static_cast<unsigned long long>(m20), static_cast<unsigned long long>(c20),
+                    wcnt, static_cast<unsigned long long>(wptr));
+            if (record != 0 && bcount != 0 && bcount != 0xFFFFu && bcount <= 16) {
+              const uint64_t bitems = rd64at(record + 0xF00);
+              for (unsigned q = 0; q < bcount && bitems != 0; ++q) {
+                const uint64_t item = rd64at(bitems + q * 8);
+                if (item == 0) {
+                  continue;
+                }
+                const uint64_t ifn = rd64at(item + 0x50);
+                fprintf(park_file,
+                        "loader:     dep of %u: 0x%llx idx %u hdc 0x%x fn50 0x%llx f0 %u\n", i,
+                        static_cast<unsigned long long>(item),
+                        static_cast<unsigned>(rd64at(item + 0x88) & 0xFFFFFFFFu),
+                        static_cast<unsigned>(rd64at(item + 0xDC) & 0xFFFFFFFFu),
+                        static_cast<unsigned long long>(ifn),
+                        static_cast<unsigned>(rd64at(item + 0xF0) & 0xFFFFFFFFu));
+              }
+            }
           }
           fprintf(park_file,
                   "loader: registry array 0x%llx count %u (submitted %u of them) hits fn50==0x2670F20 "
