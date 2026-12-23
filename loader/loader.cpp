@@ -27609,25 +27609,28 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
       // A slot number is only a name together with its class: the loader records the class of every
       // object it mints, and an arm that answered on the slot alone would answer another provider's
       // method with this one's -- invisibly, because both would print a plausible line. Each arm below
-      // therefore fires only for the loader's own unclassed provider object, and the class is printed
-      // beside the answer so a collision is visible instead of silent.
+      // therefore names the class it belongs to and fires only for that class. The first version of
+      // this gate refused every classed object, and every QueryApiImpl object is classed at creation,
+      // so the arms were unreachable and the title hit the gate instead: slot 4 705 times, slot 33 95
+      // times, slot 9 93 times in the logs on disk. The class ids below are the ones that gate printed.
       const std::string owner = ClassOfObject(Arg(State, 0));
-      if (!owner.empty()) {
-        static std::atomic<uint64_t> said {0};
-        const uint64_t n = said.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (n <= 8) {
-          printf("      hle: QueryApiImpl slot %u on a classed object (%s) -- not answered as a provider\n",
-                 slot, owner.c_str());
-          fflush(stdout);
-        }
-        *result = 0x80004001u; // E_NOTIMPL
-        return true;
-      }
+      // The class each provider's methods belong to, as the title asks for it. A slot
+      // number is only a name together with its class, so an arm fires only when the
+      // object's class is the one that provider was asked for -- not when the slot
+      // happens to match. These ids are the ones the title passes to QueryApiImpl,
+      // read from the gate's own log; the two providers the title never calls have no
+      // id here, and their arms fire only for a class that is none of the known ones.
+      constexpr const char* XUserClass = "01acd177-91f9-4763-a38e-ccbb55ce32e0";
+      constexpr const char* XStorageClass = "3e241977-6237-41e9-8559-102c2d9983f1";
+      constexpr const char* XDisplayClass = "03f0fe74-fdd9-4e5c-b630-f9339c47acc5";
+      constexpr const char* XDisplayClassAlt = "f4faf4d4-2d04-4fce-b3e0-474a713a3e84";
+      const bool known_provider = owner == XUserClass || owner == XStorageClass ||
+                                  owner == XDisplayClass || owner == XDisplayClassAlt;
       const uint64_t a1 = Arg(State, 1);
       const uint64_t a2 = Arg(State, 2);
       const uint64_t a3 = Arg(State, 3);
       const uint64_t a4 = Arg(State, 4);
-      if (slot == 33) {
+      if (slot == 33 && owner == XUserClass) {
         // xuser register: the user change event. VODKA hands back a token and never delivers an event;
         // the title needs the call to succeed, not a notification.
         if (a4 != 0) {
@@ -27638,7 +27641,7 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
         *result = 0;
         return true;
       }
-      if (slot == 39) {
+      if (slot == 39 && !known_provider) {
         // xpackage enumerate: titles enumerate content packages (kind 1); there are none.
         printf("      hle: xpackage enumerate kind=%llu -> S_OK, none installed\n",
                static_cast<unsigned long long>(a1));
@@ -27646,7 +27649,7 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
         *result = 0;
         return true;
       }
-      if (slot == 9) {
+      if (slot == 9 && owner == XStorageClass) {
         // storage path: the folder the title's storage lives in, as a string.
         const char* folder = "D:\\";
         const size_t len = strlen(folder);
@@ -27667,7 +27670,7 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
         *result = buffer != 0 && size > len ? 0 : 0x80004005u;
         return true;
       }
-      if (slot == 15) {
+      if (slot == 15 && !known_provider) {
         // speech create: a synthesizer object. Nothing is spoken offline, so the object answers
         // nothing and every call on it succeeds.
         const uint64_t object = HleObjectNew("XSpeechSynthesizer", 32);
@@ -27679,13 +27682,28 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
         *result = object ? 0 : 0x80004005u;
         return true;
       }
-      if (slot == 4) {
+      if (slot == 4 && (owner == XDisplayClass || owner == XDisplayClassAlt)) {
         // display try_enable_hdr: 2 is disabled (SDR). VODKA answers 1 only when the host display is
         // in HDR, and this port presents SDR.
         printf("      hle: display try_enable_hdr preference=%llu -> 2 (SDR)\n",
                static_cast<unsigned long long>(a1));
         fflush(stdout);
         *result = 2;
+        return true;
+      }
+      // No arm matched. A classed object whose class is not the one an arm names is
+      // another provider's method on the same slot number, and answering it with this
+      // one's answer would be invisible -- both print a plausible line. It reports
+      // unimplemented instead, and the class is printed so the next arm has a name.
+      if (!owner.empty()) {
+        static std::atomic<uint64_t> said {0};
+        const uint64_t n = said.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8) {
+          printf("      hle: QueryApiImpl slot %u on a classed object (%s) -- not answered as a provider\n",
+                 slot, owner.c_str());
+          fflush(stdout);
+        }
+        *result = 0x80004001u; // E_NOTIMPL
         return true;
       }
     }
@@ -29755,6 +29773,15 @@ void* GuestThreadMain(void* raw) {
     printf("loader: thread %u has no stack or TEB\n", thread->Id);
     thread->ExitCode = 0;
     thread->Done = true;
+    // The creator waits on StartCv for Reached, and this thread never reaches an
+    // instruction. Without these two lines it waits the full two seconds and then
+    // reports that the thread never started, which is the wrong diagnosis: the
+    // thread started and could not be given a stack.
+    {
+      std::lock_guard<std::mutex> hold(thread->StartLock);
+      thread->Reached = true;
+    }
+    thread->StartCv.notify_all();
     return nullptr;
   }
   mprotect(callret, GuardPage, PROT_NONE);
