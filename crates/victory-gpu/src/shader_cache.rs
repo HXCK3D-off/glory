@@ -270,10 +270,11 @@ fn encode(s: &HostShader) -> Vec<u8> {
     // The input signature's names and indices: a guessed vertex stage's `VB<kind><n>` fetches
     // carry their slot and byte offset here, and the host's vertex layout is built from them.
     word(&mut out, s.inputs.len() as u32);
-    for (name, index) in &s.inputs {
+    for (name, index, row) in &s.inputs {
         word(&mut out, name.len() as u32);
         out.extend(name.as_bytes());
         word(&mut out, *index);
+        word(&mut out, row.map_or(u32::MAX, |row| row));
     }
     out
 }
@@ -348,7 +349,9 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         let len = r.word()? as usize;
         let name = String::from_utf8(r.take(len)?.to_vec()).ok()?;
-        inputs.push((name, r.word()?));
+        let index = r.word()?;
+        let row = r.word()?;
+        inputs.push((name, index, (row != u32::MAX).then_some(row)));
     }
     r.0.is_empty().then_some(HostShader {
         stage,

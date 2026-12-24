@@ -337,10 +337,11 @@ pub struct HostShader {
     pub stage: HwStage,
     /// The DXIL container, hashed as D3D12 expects.
     pub dxil: Vec<u8>,
-    /// The input signature's elements: each semantic's name and its index. A guessed vertex
-    /// stage's fetches are `VB<kind><n>` of index `slot << 16 | offset`, which the host maps to
-    /// the stream of that slot.
-    pub inputs: Vec<(String, u32)>,
+    /// The input signature's elements: each semantic's name, its index and its row. A guessed
+    /// vertex stage's fetches are `VB<kind><n>` of index `slot << 16 | offset`, which the host
+    /// maps to the stream of that slot; the row is the location its vertex layout must use, and
+    /// a system value has none.
+    pub inputs: Vec<(String, u32, Option<u32>)>,
     /// The user-data dwords the shader reads.
     pub user_data: Vec<UserData>,
     /// Immediate samplers: the four sampler words of `s<n>`.
@@ -960,21 +961,6 @@ fn vertex_output_interpolation(
         }
     }
     Ok(())
-}
-
-/// The input signature's elements of a container: each semantic's name and its index. A guessed
-/// vertex stage's fetches are `VB<kind><n>` of index `slot << 16 | offset`, which the host maps
-/// to the stream of that slot; empty for a container with no `ISG1` part.
-pub fn input_signature(container: &[u8]) -> Vec<(String, u32)> {
-    let Ok(c) = Container::parse(container) else {
-        return Vec::new();
-    };
-    let Some(part) = c.part(FourCC::ISG1) else {
-        return Vec::new();
-    };
-    signature(part.data)
-        .map(|rows| rows.into_iter().map(|e| (e.name, e.index)).collect())
-        .unwrap_or_default()
 }
 
 /// The rows of an `ISG1`/`OSG1` part.

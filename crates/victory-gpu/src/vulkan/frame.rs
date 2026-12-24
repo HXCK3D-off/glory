@@ -17242,10 +17242,14 @@ fn note_storage_contents(
         // `VB<kind><n>` of index `slot << 16 | offset`, and the host maps each to the stream of
         // its slot. The stride is the bound vertex buffer's, which is why the pipeline cache is
         // keyed on the strides as well as the state.
+        // The signature is the translated module's, not the container's: a synthesized console
+        // container's `ISG1` is empty, and the `VB<kind><n>` elements are what the lowering
+        // declared when it turned each vertex buffer table load into a stage-in. The cache makes
+        // this the same translation the pipeline build below asks for.
         if attributes.is_empty()
             && let Some((vertex, _)) = &pieces
-            && let Some((built, extents)) =
-                vertex_fetch_layout(&victory_shader::emit::input_signature(vertex))
+            && let Ok(host) = crate::shader_cache::host_shader(vertex)
+            && let Some((built, extents)) = vertex_fetch_layout(&host.inputs)
         {
             static GUESSED: AtomicU64 = AtomicU64::new(0);
             if GUESSED.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -26858,10 +26862,17 @@ fn guessed_vertex_format(name: &str) -> Option<u32> {
 /// The stride a slot really has is the bound vertex buffer's (`IASetVertexBuffers`), which a
 /// Vulkan pipeline bakes in: [`crate::vulkan::frame`]'s pipeline cache is keyed on the strides
 /// for that reason.
-fn vertex_fetch_layout(signature: &[(String, u32)]) -> Option<(Vec<vk::VertexInputAttributeDescription>, Vec<(u32, u32)>)> {
+fn vertex_fetch_layout(
+    signature: &[(String, u32, Option<u32>)],
+) -> Option<(Vec<vk::VertexInputAttributeDescription>, Vec<(u32, u32)>)> {
     let mut attributes = Vec::new();
     let mut extents: Vec<(u32, u32)> = Vec::new();
-    for (location, (name, index)) in signature.iter().enumerate() {
+    for (name, index, row) in signature {
+        // A system value (`SV_VertexID`, `SV_InstanceID`) is not a stage-in: it has no row, and
+        // the module reads it from the built-in rather than from a vertex stream.
+        let Some(location) = row else {
+            continue;
+        };
         let Some(format) = guessed_vertex_format(name).and_then(format_of) else {
             continue;
         };
@@ -26869,7 +26880,7 @@ fn vertex_fetch_layout(signature: &[(String, u32)]) -> Option<(Vec<vk::VertexInp
         let offset = index & 0xFFFF;
         attributes.push(
             vk::VertexInputAttributeDescription::default()
-                .location(location as u32)
+                .location(*location)
                 .binding(slot)
                 .format(format)
                 .offset(offset),

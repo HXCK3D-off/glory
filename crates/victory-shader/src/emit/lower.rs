@@ -50,9 +50,10 @@ enum Val {
 
 pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
-    /// The input signature's elements: each semantic's name and its index (`slot << 16 | offset`
-    /// for a guessed vertex stage's `VB<kind><n>` fetch).
-    pub inputs: Vec<(String, u32)>,
+    /// The input signature's elements: each semantic's name, its index (`slot << 16 | offset`
+    /// for a guessed vertex stage's `VB<kind><n>` fetch) and its row, which is the location the
+    /// host's vertex layout must use. A system value has no row.
+    pub inputs: Vec<(String, u32, Option<u32>)>,
     /// Bit n: immediate sampler n is a comparison sampler.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -2468,11 +2469,11 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
-        let inputs: Vec<(String, u32)> = self
+        let inputs: Vec<(String, u32, Option<u32>)> = self
             .s
             .inputs
             .iter()
-            .map(|e| (e.name.clone(), e.index))
+            .map(|e| (e.name.clone(), e.index, e.row))
             .collect();
         Ok(Lowered {
             wave_size,
