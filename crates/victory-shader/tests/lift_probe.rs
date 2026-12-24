@@ -72,7 +72,21 @@ fn probe_console_pixel() {
             }
         }
         match victory_shader::emit::translate(&bytes) {
-            Ok(host) => eprintln!("PROBE {path} emit ok stage={:?} user_data={}", host.stage, host.user_data.len()),
+            Ok(host) => {
+                eprintln!("PROBE {path} emit ok stage={:?} user_data={}", host.stage, host.user_data.len());
+                // `PROBE_DXIL=<path>`: the lowered module, so it can be translated to SPIR-V and
+                // disassembled — the only way to read the input locations the driver will see.
+                if let Some(path) = std::env::var_os("PROBE_DXIL") {
+                    let _ = std::fs::write(path, &host.dxil);
+                }
+                for (name, index, row) in &host.inputs {
+                    eprintln!(
+                        "  input {name} index=0x{index:08x} slot={} offset={} row={row:?}",
+                        index >> 16,
+                        index & 0xFFFF
+                    );
+                }
+            }
             Err(error) => eprintln!("PROBE {path} emit err {error:#}"),
         }
     }
