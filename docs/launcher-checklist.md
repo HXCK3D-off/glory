@@ -75,9 +75,13 @@ Each change writes `loader.env` and `loader.args` before the tab redraws.
 
 | control | expected, and the files |
 |---|---|
-| **On-Device** | `loader.args` has `source:local` and no `files:` line |
-| **ADB Stream** | `loader.args` has `files:7002` and `source:stream` |
-| **Hybrid** | `loader.args` has `source:fallback` |
+| **On-Device** | `loader.args` has `content:<the folder in the field>` and `source:local`, and no `files:` line |
+| **ADB Stream** | `loader.args` has `files:7002` and `source:stream`, and no `content:` line |
+| **Hybrid** | `loader.args` has `content:<the folder>`, `files:7002` and `source:fallback` |
+| the content root field, then **Use this folder** | `loader.args` has `content:<what was typed>`; the **Dump** row under it says how many files and how many bytes are in that folder, or `empty or missing` |
+| **Dump** with the dump pushed into the folder | green, the count and the size of what is actually there |
+| **Dump** with nothing pushed | amber, `empty or missing` |
+| **Play** with On-Device and no folder | disabled, says `Content missing`, and the sentence under it names the folder it wanted |
 | host and port, then **Apply** | `loader.args` has `files:<host>:<port>`; a non-numeric port leaves the old one |
 | **Unset** (the default) | `loader.env` has **no** `GDK_CONSOLE` line at all; the Title memory line reads `13.5 GiB (default)` |
 | **Series X** | `loader.env` has `GDK_CONSOLE=series_x` **[script]**; the Title memory line reads `13.5 GiB`, and the bar under it is three quarters green with `10.0 GiB GPU-Optimal` and `3.5 GiB Standard` beside it |

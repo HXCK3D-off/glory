@@ -214,6 +214,15 @@ public final class Settings {
         return streaming != Streaming.LOCAL;
     }
 
+    /**
+     * True when the phone's own files are part of the answer, which is when
+     * {@code content:} means anything. The loader never consults the directory in
+     * {@code source:stream}, so a run in that mode has no local root to name.
+     */
+    public boolean usesLocal() {
+        return streaming != Streaming.STREAM;
+    }
+
     // ---- loader.env ----------------------------------------------------
 
     /**
@@ -353,7 +362,10 @@ public final class Settings {
     /** The {@code loader.args} this model means. */
     public String argumentsText() {
         StringBuilder text = new StringBuilder();
-        if (!contentDirectory.isEmpty()) {
+        // The content root is a local-mode setting. `source:stream` never opens it, so
+        // writing it there would name a directory the run does not read; the value stays
+        // in the model and comes back when a local mode is chosen again.
+        if (usesLocal() && !contentDirectory.isEmpty()) {
             text.append("content:").append(contentDirectory).append('\n');
         }
         if (usesTunnel()) {
@@ -378,9 +390,22 @@ public final class Settings {
 
     /** A fresh model: the configuration this project has actually been running. */
     public static Settings defaults() {
+        return defaults("");
+    }
+
+    /**
+     * A fresh model whose local content root is {@code defaultContentDirectory}.
+     *
+     * <p>The loader has no default directory of its own: {@code source:local} with no
+     * {@code content:} line names nothing, and every read the title makes fails. So the
+     * caller that knows where the phone keeps its files - the app, which owns the
+     * directory - supplies it, and a local run always names a real folder.
+     */
+    public static Settings defaults(String defaultContentDirectory) {
         Settings settings = new Settings();
         settings.readEnvironment("");
         settings.readArguments("files:7002\nsource:stream\n");
+        settings.setContentDirectory(defaultContentDirectory);
         return settings;
     }
 }

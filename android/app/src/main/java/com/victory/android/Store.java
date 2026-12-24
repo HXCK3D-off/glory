@@ -24,12 +24,14 @@ import java.util.Properties;
  */
 public final class Store {
 
+    private final Context context;
     /** The app's private files directory, which is {@code <data>/files}. */
     private final File root;
     /** {@code <files>/victory}, the directory the host calls VICTORY_DATA_DIR. */
     private final File victory;
 
     public Store(Context context) {
+        this.context = context;
         this.root = context.getFilesDir();
         this.victory = new File(root, "victory");
     }
@@ -53,6 +55,25 @@ public final class Store {
     /** Where the title is looked for: {@code <files>/victory/title}. */
     public File titleDir() {
         return new File(victory, "title");
+    }
+
+    /**
+     * Where a phone-local dump goes: {@code <external files>/victory/content}.
+     *
+     * <p>External rather than internal because the dump is 213.6 GB and has to be
+     * pushed with {@code adb push}, which cannot write the app's private directory
+     * without {@code run-as}. This is the app's own scoped-storage folder, so the
+     * loader - same uid, same process - reads it with no permission at all. When the
+     * phone has no external storage the internal directory is the only answer left.
+     */
+    public File contentDir() {
+        File external = context.getExternalFilesDir(null);
+        return new File(external != null ? external : root, "victory/content");
+    }
+
+    /** The folder a local run reads when the person has not named another one. */
+    public String defaultContentDirectory() {
+        return contentDir().getAbsolutePath();
     }
 
     public File titleExecutable() {
@@ -83,7 +104,7 @@ public final class Store {
     }
 
     public Settings load() {
-        Settings settings = Settings.defaults();
+        Settings settings = Settings.defaults(defaultContentDirectory());
         String env = readEnv();
         if (!env.isEmpty()) {
             settings.readEnvironment(env);

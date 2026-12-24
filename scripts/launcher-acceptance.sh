@@ -14,9 +14,9 @@
 #      model, not just the file happening to still be there;
 #   4. a screenshot of the screen it was reading is saved next to the APK.
 #
-# It restores loader.env and launcher.properties before it exits, whatever
-# happens, because the person's live configuration is `files:7002` and losing it
-# would cost a run.
+# It restores loader.env, loader.args and launcher.properties before it exits,
+# whatever happens, because the person's live configuration is `files:7002` and
+# losing it would cost a run.
 #
 # Coordinates come from `uiautomator dump`, not from remembered pixels, so a
 # layout change makes this script fail loudly instead of tapping the wrong thing.
@@ -29,6 +29,7 @@ OUT="${OUT:-I:/tmp/launcher-acceptance}"
 PACKAGE=com.victory.android
 ACTIVITY=$PACKAGE/.LauncherActivity
 BACKUP_FILE="$OUT/loader.env.before"
+ARGS_BACKUP="$OUT/loader.args.before"
 PROPERTIES_BACKUP="$OUT/launcher.properties.before"
 SCREENSHOT="$OUT/launcher-settings.png"
 PROFILE_LABEL="Series S"
@@ -62,8 +63,10 @@ fi
 
 say "back up the live configuration"
 device exec-out run-as $PACKAGE cat files/victory/loader.env > "$BACKUP_FILE" 2>/dev/null || : > "$BACKUP_FILE"
+device exec-out run-as $PACKAGE cat files/victory/loader.args > "$ARGS_BACKUP" 2>/dev/null || : > "$ARGS_BACKUP"
 device exec-out run-as $PACKAGE cat files/victory/launcher.properties > "$PROPERTIES_BACKUP" 2>/dev/null || : > "$PROPERTIES_BACKUP"
 echo "loader.env: $(wc -c < "$BACKUP_FILE") bytes saved to $BACKUP_FILE"
+echo "loader.args: $(wc -c < "$ARGS_BACKUP") bytes saved to $ARGS_BACKUP"
 
 restore() {
     say "restore"
@@ -73,6 +76,15 @@ restore() {
     else
         device shell "run-as $PACKAGE sh -c 'rm -f files/victory/loader.env'"
         echo "loader.env removed (it did not exist before)"
+    fi
+    # The settings taps rewrite loader.args as well as loader.env - the content source
+    # lives there - so the person's live files:/source: lines are restored too.
+    if [ -s "$ARGS_BACKUP" ]; then
+        device shell "run-as $PACKAGE sh -c 'cat > files/victory/loader.args'" < "$ARGS_BACKUP"
+        echo "loader.args restored"
+    else
+        device shell "run-as $PACKAGE sh -c 'rm -f files/victory/loader.args'"
+        echo "loader.args removed (it did not exist before)"
     fi
     if [ -s "$PROPERTIES_BACKUP" ]; then
         device shell "run-as $PACKAGE sh -c 'cat > files/victory/launcher.properties'" < "$PROPERTIES_BACKUP"

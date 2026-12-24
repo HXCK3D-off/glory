@@ -122,6 +122,59 @@ public final class SettingsTest {
     }
 
     @Test
+    public void localModeNamesTheFolderItReads() {
+        Settings settings = Settings.defaults("/sdcard/Android/data/com.victory.android/files/victory/content");
+        settings.setStreaming(Settings.Streaming.LOCAL);
+        assertTrue(settings.usesLocal());
+        assertFalse(settings.usesTunnel());
+        assertEquals("content:/sdcard/Android/data/com.victory.android/files/victory/content\n"
+            + "source:local\n", settings.argumentsText());
+    }
+
+    @Test
+    public void streamModeNamesNoLocalFolder() {
+        // The loader never opens the directory in `source:stream`, so a run in that mode
+        // must not claim one. The value stays in the model for the next local run.
+        Settings settings = Settings.defaults("/sdcard/victory/content");
+        assertFalse(settings.usesLocal());
+        assertTrue(settings.usesTunnel());
+        assertEquals("files:7002\nsource:stream\n", settings.argumentsText());
+        assertEquals("/sdcard/victory/content", settings.contentDirectory());
+    }
+
+    @Test
+    public void hybridNamesTheFolderAndTheTunnel() {
+        Settings settings = Settings.defaults("/sdcard/victory/content");
+        settings.setStreaming(Settings.Streaming.FALLBACK);
+        assertEquals("content:/sdcard/victory/content\nfiles:7002\nsource:fallback\n",
+            settings.argumentsText());
+    }
+
+    @Test
+    public void theFolderSurvivesAModeRoundTrip() {
+        Settings settings = Settings.defaults("/sdcard/victory/content");
+        settings.setStreaming(Settings.Streaming.LOCAL);
+        String local = settings.argumentsText();
+        settings.setStreaming(Settings.Streaming.STREAM);
+        assertEquals("files:7002\nsource:stream\n", settings.argumentsText());
+        settings.setStreaming(Settings.Streaming.LOCAL);
+        assertEquals(local, settings.argumentsText());
+    }
+
+    @Test
+    public void aLocalRunWithNoFolderIsTheConfigurationThatCannotWork() {
+        // `source:local` with no `content:` line leaves the loader with no directory at
+        // all - HasLocal() is false and every read fails - so the app supplies a default
+        // and this test pins the failure the default exists to prevent.
+        Settings settings = Settings.defaults();
+        settings.setStreaming(Settings.Streaming.LOCAL);
+        assertEquals("", settings.contentDirectory());
+        assertEquals("source:local\n", settings.argumentsText());
+        assertTrue(Settings.defaults("/sdcard/victory/content").contentDirectory()
+            .equals("/sdcard/victory/content"));
+    }
+
+    @Test
     public void aBadPortFallsBackAndAnUnparseableResolutionIsLeftAlone() {
         Settings settings = Settings.defaults();
         settings.setTunnelPort(0);

@@ -277,8 +277,13 @@ public final class LauncherActivity extends Activity {
         card.addView(Ui.chips(this, settings.profile().shortLabel, settings.resolutionLabel(),
             settings.usesTunnel() ? ":" + settings.tunnelPort() + " stream" : "on-device"));
         File title = store.titleExecutable();
-        boolean ready = title.isFile();
-        TextView play = Ui.primaryButton(this, ready ? "\u25B8  Play" : "Title missing",
+        // A local run with no folder to read cannot load anything, so it is not a run
+        // worth starting: the same reason a missing title disables the button.
+        boolean contentReady = settings.streaming() != Settings.Streaming.LOCAL
+            || new File(settings.contentDirectory()).isDirectory();
+        boolean ready = title.isFile() && contentReady;
+        TextView play = Ui.primaryButton(this,
+            ready ? "\u25B8  Play" : title.isFile() ? "Content missing" : "Title missing",
             view -> play());
         // A disabled view still looks green: say it is not the action right now.
         play.setEnabled(ready);
@@ -290,8 +295,11 @@ public final class LauncherActivity extends Activity {
         card.addView(note, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         if (!ready) {
-            card.addView(Ui.body(this, "The title goes at " + title.getAbsolutePath()
-                + ". Push it once with adb and it stays across runs.", Ui.WARN));
+            card.addView(Ui.body(this, title.isFile()
+                ? "On-Device reads " + settings.contentDirectory() + ", which is not there. "
+                    + "Push the dump into it, or choose ADB Stream."
+                : "The title goes at " + title.getAbsolutePath()
+                    + ". Push it once with adb and it stays across runs.", Ui.WARN));
         }
         return card;
     }
@@ -311,8 +319,13 @@ public final class LauncherActivity extends Activity {
             card.addView(tunnel);
             probeTunnel(tunnel);
         } else {
-            card.addView(Ui.row(this, Ui.DIM, "Content", settings.contentDirectory().isEmpty()
-                ? "loader default" : settings.contentDirectory(), Ui.TEXT));
+            File content = new File(settings.contentDirectory());
+            boolean there = content.isDirectory();
+            card.addView(Ui.row(this, there ? Ui.ACCENT : Ui.WARN, "Content",
+                settings.contentDirectory().isEmpty() ? "no folder set"
+                    : there ? settings.contentDirectory()
+                    : "missing: " + settings.contentDirectory(),
+                there ? Ui.TEXT : Ui.WARN));
         }
         card.addView(Ui.row(this, settings.safeMode() ? Ui.WARN : Ui.FAINT, "Safe mode",
             settings.safeMode() ? "on" : "off", settings.safeMode() ? Ui.WARN : Ui.TEXT));
@@ -368,6 +381,38 @@ public final class LauncherActivity extends Activity {
             runOnUiThread(() -> row.dot(answer ? Ui.ACCENT : Ui.WARN)
                 .value(answer ? "listening" : "offline", answer ? Ui.ACCENT : Ui.WARN));
         }, "tunnel-probe").start();
+    }
+
+    /**
+     * Whether the folder a local run reads actually holds anything.
+     *
+     * <p>One directory listing on a background thread. The dump is a dozen archives at
+     * the top level, so this is a stat per file and not a walk of 213.6 GB. The row says
+     * what is in the folder rather than that the path was accepted, because a folder
+     * that exists and is empty fails a run exactly as a missing one does.
+     */
+    private void probeContent(Ui.Row row) {
+        String path = settings.contentDirectory();
+        new Thread(() -> {
+            File directory = new File(path);
+            File[] files = directory.isDirectory() ? directory.listFiles() : null;
+            int count = 0;
+            long bytes = 0;
+            if (files != null) {
+                for (File file : files) {
+                    if (file.isFile()) {
+                        count++;
+                        bytes += file.length();
+                    }
+                }
+            }
+            int found = count;
+            long total = bytes;
+            boolean present = found > 0;
+            runOnUiThread(() -> row.dot(present ? Ui.ACCENT : Ui.WARN)
+                .value(present ? found + " files, " + Util.bytes(total) : "empty or missing",
+                    present ? Ui.ACCENT : Ui.WARN));
+        }, "content-probe").start();
     }
 
     private void play() {
@@ -460,8 +505,21 @@ public final class LauncherActivity extends Activity {
         card.addView(endpoint);
 
         card.addView(Ui.divider(this));
-        card.addView(Ui.line(this, "Content root", settings.contentDirectory().isEmpty()
-            ? "loader default" : settings.contentDirectory(), Ui.TEXT));
+        card.addView(Ui.subsection(this, "Phone-local content root"));
+        EditText root = field(settings.contentDirectory(), InputType.TYPE_CLASS_TEXT);
+        card.addView(root);
+        TextView useRoot = Ui.solidButton(this, "Use this folder", view ->
+            change(() -> settings.setContentDirectory(root.getText().toString())));
+        LinearLayout.LayoutParams useParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        useParams.topMargin = Ui.dp(this, 10);
+        card.addView(useRoot, useParams);
+        Ui.Row present = Ui.row(this, Ui.DIM, "Dump", "checking", Ui.DIM);
+        card.addView(present);
+        probeContent(present);
+        card.addView(Ui.caption(this, "On-Device and Hybrid read this folder; ADB Stream never "
+            + "opens it. The dump goes here with adb push <dump>/. The default is the app's own "
+            + "external folder, which needs no permission: " + store.defaultContentDirectory()));
         return card;
     }
 
@@ -560,7 +618,7 @@ public final class LauncherActivity extends Activity {
         card.addView(Ui.mono(this, settings.environmentText(), 12, Ui.TEXT));
         card.addView(Ui.mono(this, settings.argumentsText(), 12, Ui.TEXT));
         TextView reset = Ui.outlineButton(this, "Reset to defaults", view -> {
-            settings = Settings.defaults();
+            settings = Settings.defaults(store.defaultContentDirectory());
             save();
             rebuild();
         });
