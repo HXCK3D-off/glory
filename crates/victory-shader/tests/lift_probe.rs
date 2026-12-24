@@ -76,7 +76,9 @@ fn probe_console_pixel() {
                 eprintln!("PROBE {path} emit ok stage={:?} user_data={}", host.stage, host.user_data.len());
                 // `PROBE_DXIL=<path>`: the lowered module, so it can be translated to SPIR-V and
                 // disassembled — the only way to read the input locations the driver will see.
-                if let Some(path) = std::env::var_os("PROBE_DXIL") {
+                if let Some(path) = std::env::var_os("PROBE_DXIL")
+                    && host.stage == victory_shader::HwStage::Vs
+                {
                     let _ = std::fs::write(path, &host.dxil);
                 }
                 for (name, index, row) in &host.inputs {

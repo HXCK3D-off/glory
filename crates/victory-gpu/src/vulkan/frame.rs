@@ -18688,6 +18688,47 @@ fn note_storage_contents(
                 .unwrap_or((3840.0, 2160.0));
             let before = block_hash(&vertex_words);
             let source = super::screen::position_source(&vertex_words);
+            // The first vertices, read through the descriptor the draw bound, printed beside the
+            // decision. **They are evidence, not a gate.** `0x705ec04000` reads
+            // `(0,0,0) (0,2160,0) (3840,2160,0)` — the surface's own pixels — and its own vertex
+            // module still transforms them: the module multiplies by a matrix it loads from a
+            // constant buffer at rows 23-25. Applying a second transform on top of that put the
+            // whole triangle off screen and the frame went black, which is what the `SCREEN`
+            // window measured. So "the input is in pixels" does not imply "the shader leaves it
+            // alone", and no rule over this data can decide the question.
+            let (pixels, sampled) = match vertex_views.first() {
+                None => (None, "no-vertex-buffer".to_owned()),
+                Some((slot, address, size, stride)) => {
+                    let stride = if *stride == 0 { 24 } else { *stride };
+                    let mut raw = [0u8; 16];
+                    let (mut seen, mut outside, mut values) = (0u32, 0u32, Vec::new());
+                    for index in 0..3u64 {
+                        if *size != 0 && index * stride >= *size {
+                            break;
+                        }
+                        if !read(address + index * stride, &mut raw) {
+                            break;
+                        }
+                        for k in 0..3 {
+                            let value = f32::from_le_bytes(
+                                raw[k * 4..k * 4 + 4].try_into().expect("four bytes"),
+                            );
+                            if !value.is_finite() {
+                                continue;
+                            }
+                            seen += 1;
+                            if value.abs() > 1.0 {
+                                outside += 1;
+                            }
+                            values.push(format!("{value}"));
+                        }
+                    }
+                    (
+                        (seen > 0).then_some(outside > 0),
+                        format!("slot{slot}@0x{address:x}+{size}/{stride} [{}]", values.join(",")),
+                    )
+                }
+            };
             if source != super::screen::PositionSource::Attribute {
                 tracing::warn!(
                     state = format_args!("0x{key:x}"),
@@ -18710,6 +18751,8 @@ fn note_storage_contents(
                         before = format_args!("fnv:0x{before:016x}"),
                         edited = format_args!("fnv:0x{:016x}", block_hash(&edited)),
                         transform = "x*2/W-1, 1-y*2/H, z, w",
+                        pixels = ?pixels,
+                        sampled = %sampled,
                         inputs_before = %format!("{:?}", super::interface::inputs(&vertex_words)),
                         inputs_after = %format!("{:?}", super::interface::inputs(&edited)),
                         outputs_before = %format!("{:?}", super::interface::outputs(&vertex_words)),
