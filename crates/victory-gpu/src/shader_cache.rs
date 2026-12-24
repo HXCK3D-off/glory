@@ -176,7 +176,7 @@ fn cached(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH2";
+const MAGIC: &[u8; 4] = b"VSH3";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -269,6 +269,11 @@ fn encode(s: &HostShader) -> Vec<u8> {
     }
     // The input signature's names and indices: a guessed vertex stage's `VB<kind><n>` fetches
     // carry their slot and byte offset here, and the host's vertex layout is built from them.
+    word(&mut out, s.splits.len() as u32);
+    for (original, split) in &s.splits {
+        word(&mut out, *original);
+        word(&mut out, *split);
+    }
     word(&mut out, s.inputs.len() as u32);
     for (name, index, row) in &s.inputs {
         word(&mut out, name.len() as u32);
@@ -345,6 +350,13 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         });
     }
     let n = r.word()? as usize;
+    let mut splits = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        let original = r.word()?;
+        let split = r.word()?;
+        splits.push((original, split));
+    }
+    let n = r.word()? as usize;
     let mut inputs = Vec::with_capacity(n.min(64));
     for _ in 0..n {
         let len = r.word()? as usize;
@@ -354,9 +366,11 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         inputs.push((name, index, (row != u32::MAX).then_some(row)));
     }
     r.0.is_empty().then_some(HostShader {
+        splits: Vec::new(),
         stage,
         dxil,
         inputs,
+        splits,
         user_data,
         samplers,
         static_samplers,
@@ -374,6 +388,7 @@ mod tests {
     fn shader() -> HostShader {
         HostShader {
             inputs: Vec::new(),
+            splits: Vec::new(),
             stage: HwStage::Ps,
             dxil: b"DXBC and the rest".to_vec(),
             user_data: vec![UserData {

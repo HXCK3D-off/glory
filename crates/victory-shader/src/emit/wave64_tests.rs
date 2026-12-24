@@ -133,6 +133,7 @@ fn lowered_counted(
     lower::TEST_HOST_WAVE.set(was);
     let lowered = lowered?;
     Ok(HostShader {
+        splits: Vec::new(),
         inputs: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
@@ -273,6 +274,7 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
     let lowered = lowered.expect("lower");
     assert_eq!(lowered.wave_size, Some(64));
     let shader = HostShader {
+        splits: Vec::new(),
         inputs: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,

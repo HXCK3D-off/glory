@@ -185,6 +185,7 @@ pub(super) fn build_compute_shader(
         mesh_stride: 0,
     })?;
     let shader = HostShader {
+        splits: Vec::new(),
         inputs: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,

@@ -23,6 +23,7 @@ fn probe() {
     for file in files {
         let name = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let shader = HostShader {
+            splits: Vec::new(),
             inputs: Vec::new(),
             stage: HwStage::Cs,
             dxil: std::fs::read(&file).expect("the file"),

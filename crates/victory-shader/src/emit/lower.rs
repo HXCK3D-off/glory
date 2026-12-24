@@ -54,6 +54,10 @@ pub(crate) struct Lowered {
     /// for a guessed vertex stage's `VB<kind><n>` fetch) and its row, which is the location the
     /// host's vertex layout must use. A system value has no row.
     pub inputs: Vec<(String, u32, Option<u32>)>,
+    /// A generic input interpolated two ways, split onto a fresh semantic index: `(original,
+    /// split)`. The vertex stage has to write the split index with the original's values, or the
+    /// pixel stage reads a varying nothing wrote.
+    pub splits: Vec<(u32, u32)>,
     /// Bit n: immediate sampler n is a comparison sampler.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -305,6 +309,9 @@ struct Lower<'a> {
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    /// A generic input interpolated two ways, split onto a fresh row and semantic index so DXIL
+    /// keeps one interpolation mode per row: `(original, mode)` to the element it was split onto.
+    split_inputs: HashMap<(usize, u8), usize>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
@@ -1709,6 +1716,7 @@ impl<'a> Lower<'a> {
                 m
             },
             handles: HashMap::new(),
+            split_inputs: HashMap::new(),
             strides: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
@@ -2475,6 +2483,11 @@ impl<'a> Lower<'a> {
             .iter()
             .map(|e| (e.name.clone(), e.index, e.row))
             .collect();
+        let splits: Vec<(u32, u32)> = self
+            .split_inputs
+            .iter()
+            .map(|(&(orig, _), &new)| (self.s.inputs[orig].index, self.s.inputs[new].index))
+            .collect();
         Ok(Lowered {
             wave_size,
             cmp_samplers,
@@ -2487,6 +2500,7 @@ impl<'a> Lower<'a> {
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             dxil: self.s.finish(),
             inputs,
+            splits,
             user_data,
             samplers: self.samplers,
         })
@@ -10685,11 +10699,55 @@ impl<'a> Lower<'a> {
             Eval::Mode(mode) => mode,
             Eval::Weights { .. } => 1,
         };
-        let e = &mut self.s.inputs[id];
-        if e.interp != mode && e.usage != 0 {
-            return Err("one input interpolated two ways");
-        }
-        e.interp = mode;
+        // A generic input interpolated two ways is split onto a fresh row and unused semantic
+        // index, so DXIL keeps one interpolation mode per row. The vertex stage only exports the
+        // original semantic index unless it is extended to duplicate it, which is the host's
+        // `copy_params`; the split is reported so it can be.
+        let id = if self.s.inputs[id].interp != mode && self.s.inputs[id].usage != 0 {
+            if self.s.inputs[id].kind != 0 {
+                return Err("one input interpolated two ways");
+            }
+            match self.split_inputs.get(&(id, mode)) {
+                Some(&split) => split,
+                None => {
+                    let orig = self.s.inputs[id].clone();
+                    let next_index = self
+                        .s
+                        .inputs
+                        .iter()
+                        .filter(|x| x.name == orig.name)
+                        .map(|x| x.index + 1)
+                        .max()
+                        .unwrap_or(0);
+                    let free_row = self
+                        .s
+                        .inputs
+                        .iter()
+                        .filter_map(|x| x.row)
+                        .map(|r| r + 1)
+                        .max()
+                        .unwrap_or(0);
+                    self.s.inputs.push(crate::emit::container::SigElement {
+                        name: orig.name,
+                        index: next_index,
+                        kind: orig.kind,
+                        comp: orig.comp,
+                        interp: mode,
+                        row: Some(free_row),
+                        col: orig.col,
+                        cols: orig.cols,
+                        usage: 0,
+                        half: false,
+                    });
+                    let split = self.s.inputs.len() - 1;
+                    self.split_inputs.insert((id, mode), split);
+                    split
+                }
+            }
+        } else {
+            self.s.inputs[id].interp = mode;
+            id
+        };
         let Eval::Weights { p0, i, j } = eval else {
             return match self.load_any_input(id, col) {
                 Val::I32(x) => Ok(x),

@@ -406,6 +406,7 @@ mod tests {
             s.m.terminate(b, Term::Ret);
         }
         let host = |stage, s: Shader| super::super::HostShader {
+            splits: Vec::new(),
             inputs: Vec::new(),
             stage,
             dxil: s.finish(),

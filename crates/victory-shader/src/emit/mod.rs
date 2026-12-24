@@ -342,6 +342,10 @@ pub struct HostShader {
     /// maps to the stream of that slot; the row is the location its vertex layout must use, and
     /// a system value has none.
     pub inputs: Vec<(String, u32, Option<u32>)>,
+    /// A generic input interpolated two ways, split onto a fresh semantic index: `(original,
+    /// split)`. The vertex stage has to write the split index with the original's values, or the
+    /// pixel stage reads a varying nothing wrote.
+    pub splits: Vec<(u32, u32)>,
     /// The user-data dwords the shader reads.
     pub user_data: Vec<UserData>,
     /// Immediate samplers: the four sampler words of `s<n>`.
@@ -880,6 +884,7 @@ fn emit_program(
         stage: native.stage,
         dxil: l.dxil,
         inputs: l.inputs,
+        splits: l.splits,
         user_data: l.user_data,
         static_samplers: l
             .samplers
@@ -1671,6 +1676,7 @@ mod tests {
             }
         };
         let ps = super::HostShader {
+            splits: Vec::new(),
             inputs: Vec::new(),
             stage: crate::HwStage::Ps,
             dxil: constant_color(),
@@ -1684,6 +1690,7 @@ mod tests {
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
+                splits: Vec::new(),
                 inputs: Vec::new(),
                 stage,
                 dxil: std::fs::read(p).unwrap(),
@@ -2294,6 +2301,7 @@ mod tests {
             return;
         };
         let cs = super::HostShader {
+            splits: Vec::new(),
             inputs: Vec::new(),
             stage: super::HwStage::Cs,
             dxil,
@@ -2448,6 +2456,7 @@ mod tests {
         #[cfg(windows)]
         if let Ok(host) = super::host::Host::new(false) {
             let cs = super::HostShader {
+                splits: Vec::new(),
                 inputs: Vec::new(),
                 stage: super::HwStage::Cs,
                 dxil,
@@ -2865,6 +2874,7 @@ mod barycentric_tests {
         }
         s.m.terminate(s.entry, Term::Ret);
         let vs = HostShader {
+            splits: Vec::new(),
             inputs: Vec::new(),
             stage: HwStage::Vs,
             dxil: s.finish(),
