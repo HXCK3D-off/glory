@@ -7941,14 +7941,18 @@ fn note_storage_contents(
                             static BINDS: AtomicU64 = AtomicU64::new(0);
                             let binds = BINDS.fetch_add(1, Ordering::Relaxed) + 1;
                             let mut seen = SET.lock().expect("the rtv-target lock");
-                            if !seen.contains(&resource) && seen.len() < 8 {
-                                seen.push(resource);
+                            let watched = seen.is_empty() || seen.first().copied() == Some(resource);
+                            if watched || (!seen.contains(&resource) && seen.len() < 8) {
+                                if !seen.contains(&resource) {
+                                    seen.push(resource);
+                                }
                                 tracing::warn!(
                                     resource = format_args!("0x{resource:x}"),
                                     extent = %format!("{}x{}", entry.width(), entry.height()),
                                     format = entry.format(),
                                     image_already = self.targets.contains_key(&resource),
                                     binds,
+                                    watched,
                                     "rtv-target: this bind made the resource the list's target"
                                 );
                             }
