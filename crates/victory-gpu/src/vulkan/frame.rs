@@ -20628,7 +20628,17 @@ fn note_storage_contents(
                                 continue;
                             };
                             if images_here {
-                                let Some((id, resource)) = containing_id(resources, address) else {
+                                // An exact match first, containment second: a 33 MB render target
+                                // swallows an address that belongs to the 2048x2048 atlas, and the
+                                // window showed exactly that -- the image heap resolved to a
+                                // 3840x2160 format-28 target whose head was all zero, while the
+                                // atlas sat at its own address in the same run. This is the order
+                                // `heap_entry_buffer` already uses for buffers.
+                                let Some((id, resource)) = resources
+                                    .get(&address)
+                                    .map(|entry| (address, entry))
+                                    .or_else(|| containing_id(resources, address))
+                                else {
                                     continue;
                                 };
                                 let Ok(made) = (unsafe { self.texture(device, memory, resource) })
@@ -20656,6 +20666,33 @@ fn note_storage_contents(
                                 images.push(made);
                                 filled += 1;
                                 resolved = how;
+                                // What the atlas actually holds: a bound sample that returns zero
+                                // is either an empty image or a wrong index, and the two look the
+                                // same in the frame. The source bytes decide it.
+                                static ATLAS: AtomicU64 = AtomicU64::new(0);
+                                if ATLAS.fetch_add(1, Ordering::Relaxed) < 8 {
+                                    let mut head = [0u8; 64];
+                                    let readable = read(resource.address, &mut head);
+                                    let nonzero = head.iter().filter(|byte| **byte != 0).count();
+                                    let mut whole = vec![0u8; (resource.bytes as usize).min(1 << 20)];
+                                    let scanned = read(resource.address, &mut whole);
+                                    let total = whole.iter().filter(|byte| **byte != 0).count();
+                                    tracing::warn!(
+                                        state = format_args!("0x{key:x}"),
+                                        binding = binding.binding,
+                                        element = first + element,
+                                        resource = format_args!("0x{id:x}"),
+                                        format = resource.format(),
+                                        extent = format!("{}x{}", resource.width(), resource.height()),
+                                        bytes = resource.bytes,
+                                        head_readable = readable,
+                                        head_nonzero = nonzero,
+                                        head = %head.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                                        scanned = scanned,
+                                        nonzero_bytes = total,
+                                        "atlas: the bytes the image heap uploaded, and whether they hold anything"
+                                    );
+                                }
                                 // The shader indexes the heap with the title's root constant, and
                                 // this title sets no root constants at all, so the index reads
                                 // zero. The first entry that resolves is therefore written at
@@ -20668,7 +20705,10 @@ fn note_storage_contents(
                                     else {
                                         continue;
                                     };
-                                    let Some((id, resource)) = containing_id(resources, address)
+                                    let Some((id, resource)) = resources
+                                        .get(&address)
+                                        .map(|entry| (address, entry))
+                                        .or_else(|| containing_id(resources, address))
                                     else {
                                         continue;
                                     };
