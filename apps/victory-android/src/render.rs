@@ -5029,7 +5029,7 @@ impl Renderer {
 /// own `files/victory/`, rewritten at most twice a second, plus one log line whenever the count moves.
 /// `done / (done + in flight)` is the only honest fraction while the host compiles serially inside the
 /// draw path; `state=idle` with `done=0` is a real reading, not a placeholder.
-fn publish_compile_progress() {
+fn publish_compile_progress(title_total: u64) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static LAST_MS: AtomicU64 = AtomicU64::new(0);
     static LAST_DONE: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -5042,8 +5042,12 @@ fn publish_compile_progress() {
         return;
     }
     LAST_MS.store(now, Ordering::Relaxed);
-    let total = done + in_flight;
-    let state = if in_flight > 0 {
+    // The title's own table is the denominator: `done + in_flight` is only what this host has
+    // compiled so far, and a compile that runs synchronously inside the draw leaves in_flight at
+    // zero when this is published. The table count is the number the title actually has to get
+    // through, and the state is compiling while it still has entries this host has not built.
+    let total = if title_total > 0 { title_total } else { done + in_flight };
+    let state = if in_flight > 0 || (title_total > 0 && done < title_total) {
         "compiling"
     } else if done > 0 {
         "done"
@@ -5077,7 +5081,7 @@ fn publish_compile_progress() {
 
     pub fn draw(&mut self, size: (u32, u32)) -> Result<Frame> {
         FRAME_ID.fetch_add(1, Ordering::Relaxed);
-        Self::publish_compile_progress();
+        Self::publish_compile_progress(self.tables.pipelines.len() as u64);
         if size.0 == 0 || size.1 == 0 {
             return Ok(Frame::Presented);
         }
