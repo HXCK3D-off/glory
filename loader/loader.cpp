@@ -27412,14 +27412,20 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
           // +0x10 completion callback. That callback is 0x2219490, and it calls
           // `XUserAddAsyncResult` (0x55de1b8, slot 8) for the handle.
           //
-          // Nothing is written into the block. The 0x20 bytes at +0x18 are the
-          // runtime's own bookkeeping and what the title's XAsyncGetStatus reads
-          // there is not confirmed, so a write there could corrupt the title's
-          // stack. The callback is the title's own and runs on this thread,
-          // because the queue the block names at +0x00 is a task queue this
-          // loader does not have; its call tree does not take the lock the caller
-          // holds across this call (0x8a835f0), so running it here does not
-          // deadlock.
+          // Nothing is written into the block, and nothing needs to be: the title
+          // never reads the 0x20 bytes at +0x18. The wrapper at 0x1dbc550
+          // heap-allocates the block, passes it here and keeps no pointer to it,
+          // and the completion callback at 0x2219490 frees it with
+          // operator delete(block, 0x38) after calling slot 8. No code holds the
+          // block once the callback returns, so no code can poll it.
+          //
+          // The callback runs on this thread because the queue at +0x00 is a task
+          // queue this loader does not have. It re-enters the mutex the caller
+          // holds across this call -- block->context is 0x9ab3020 and the
+          // dispatcher locks [context+0x5d0], which is the caller's 0x9ab35f0 --
+          // and that is safe only because the lock at RVA 0x4b40 is recursive: it
+          // compares the owner thread id at [lock+0x1c] with the current thread
+          // and increments [lock+0x10] on a match.
           const uint64_t block = a2;
           uint64_t callback = 0;
           const bool read = block != 0 && GuestRead(block + 0x10, &callback, sizeof(callback));
