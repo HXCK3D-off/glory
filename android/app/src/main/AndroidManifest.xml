@@ -75,6 +75,13 @@
         <service
             android:name=".OverlayService"
             android:exported="false" />
+
+        <!-- The test harness panel: the stats line, the on-screen buttons, the
+             scrolling log pane and the gamepad overlay, over the title's own
+             live surface. -->
+        <service
+            android:name=".HarnessService"
+            android:exported="false" />
     </application>
 
 </manifest>

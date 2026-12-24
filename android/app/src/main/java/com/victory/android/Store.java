@@ -52,6 +52,11 @@ public final class Store {
         return new File(victory, "launcher.properties");
     }
 
+    /** Where the host publishes its pipeline compile count, twice a second. */
+    public File compileProgress() {
+        return new File(victory, "compile-progress");
+    }
+
     /** Where the title is looked for: {@code <files>/victory/title}. */
     public File titleDir() {
         return new File(victory, "title");

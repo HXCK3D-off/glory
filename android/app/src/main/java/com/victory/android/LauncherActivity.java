@@ -112,6 +112,7 @@ public final class LauncherActivity extends Activity {
             // that. Only a finished run stops the watching.
             if (!"running".equals(store.properties().getProperty("run.state"))) {
                 stopService(OverlayService.stopIntent(this));
+                stopService(HarnessService.stopIntent(this));
             }
             reset();
             setTab(tab);
@@ -423,6 +424,9 @@ public final class LauncherActivity extends Activity {
         lastRun.started();
         if (!settings.safeMode() && overlayEnabled() && Diagnostics.overlayPermission(this)) {
             startService(OverlayService.startIntent(this));
+        }
+        if (!settings.safeMode() && Diagnostics.overlayPermission(this)) {
+            startService(HarnessService.startIntent(this));
         }
         launchedGame = true;
         startActivity(new Intent(this, GameActivity.class));
