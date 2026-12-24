@@ -41,10 +41,26 @@ use dxil_spirv_sys as ffi;
 /// CBV/SRV/UAV handles in set 1 (`ROOT_CBV_SPACE`) and immediate samplers in
 /// set 0 (`SAMPLER_SPACE`), so set 2 is free for the heaps.
 pub const HEAP_SET: u32 = 2;
-/// The binding of the resource heap (constant buffers, sampled images, buffers).
-pub const HEAP_BINDING: u32 = 0;
+/// The resource heap, **split by descriptor type**. A Vulkan descriptor array holds one type, and
+/// a D3D12 heap holds whatever type each range declared, so one array cannot express it: every
+/// global-heap reference used to map to one binding, and the layout could only give that slot the
+/// first type it saw. The state that writes the frame declares its vertex fetch stream as a texel
+/// buffer and its UI atlas as a sampled image, both through the heap, so the atlas was never bound
+/// and the pixel stage sampled nothing.
+///
+/// The numbers are fixed and the host binds the same ones
+/// (`victory_gpu::vulkan::reflect::HEAP_*`); the two crates do not depend on each other, so the
+/// tests on both sides pin them.
+pub const HEAP_CONSTANTS: u32 = 0; // kind 13
+pub const HEAP_SAMPLERS: u32 = 1; // kind 14
+pub const HEAP_IMAGES: u32 = 2; // kinds 1..=9
+pub const HEAP_BUFFERS: u32 = 3; // kinds 11, 12
+pub const HEAP_TEXELS: u32 = 4; // kinds 10, 15
+/// The binding of the resource heap's constant buffers, which is the one every module that reads
+/// the heap declares today.
+pub const HEAP_BINDING: u32 = HEAP_CONSTANTS;
 /// The binding of the sampler heap.
-pub const SAMPLER_HEAP_BINDING: u32 = 1;
+pub const SAMPLER_HEAP_BINDING: u32 = HEAP_SAMPLERS;
 
 const TRUE: ffi::dxil_spv_bool = 1;
 
@@ -68,13 +84,13 @@ fn identity(binding: &ffi::dxil_spv_d3d_binding, out: &mut ffi::dxil_spv_vulkan_
 
 /// A global-heap reference: the heap's runtime array, indexed by the heap index
 /// the shader computes, with no constant offset and no push-constant index.
-fn heap(sampler: bool, out: &mut ffi::dxil_spv_vulkan_binding) {
+fn heap(sampler: bool, kind: u32, out: &mut ffi::dxil_spv_vulkan_binding) {
     out.bindless.use_heap = TRUE;
     out.set = HEAP_SET;
     out.binding = if sampler {
         SAMPLER_HEAP_BINDING
     } else {
-        HEAP_BINDING
+        heap_binding(kind)
     };
     // No constant offset: the index the shader computes is the heap index.
     out.bindless.heap_root_offset = 0;
@@ -85,6 +101,20 @@ fn heap(sampler: bool, out: &mut ffi::dxil_spv_vulkan_binding) {
         ffi::dxil_spv_vulkan_descriptor_type_DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_IDENTITY;
 }
 
+/// The heap array a resource kind belongs in: one array per Vulkan descriptor type, because a
+/// descriptor array holds one type and the heap holds several. Kinds are
+/// `dxil_spv_resource_kind`: 1..=9 textures, 10 typed buffer, 11 raw buffer, 12 structured buffer,
+/// 13 constant buffer, 14 sampler, 15 tbuffer.
+fn heap_binding(kind: u32) -> u32 {
+    match kind {
+        1..=9 => HEAP_IMAGES,
+        10 | 15 => HEAP_TEXELS,
+        11 | 12 => HEAP_BUFFERS,
+        14 => SAMPLER_HEAP_BINDING,
+        _ => HEAP_CONSTANTS,
+    }
+}
+
 fn remap(
     binding: &ffi::dxil_spv_d3d_binding,
     sampler: bool,
@@ -92,7 +122,7 @@ fn remap(
 ) {
     *out = ffi::dxil_spv_vulkan_binding::default();
     if is_global_heap(binding) {
-        heap(sampler, out);
+        heap(sampler, binding.kind as u32, out);
         static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
             tracing::info!(
@@ -146,7 +176,7 @@ unsafe extern "C" fn remap_uav(
     // when the buffer is in the heap and in the next space when it is not.
     if binding.has_counter != 0 {
         if is_global_heap(&binding.d3d_binding) {
-            heap(false, &mut out.counter_binding);
+            heap(false, binding.d3d_binding.kind as u32, &mut out.counter_binding);
         } else {
             out.counter_binding.set = binding.d3d_binding.register_space + 1;
             out.counter_binding.binding = binding.d3d_binding.register_index;

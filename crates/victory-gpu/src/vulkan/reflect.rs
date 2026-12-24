@@ -71,8 +71,30 @@ pub const UNBOUNDED_CAP: u32 = 8;
 /// not depend on each other, so the numbers are named twice and the tests on
 /// both sides pin them).
 pub const HEAP_SET: u32 = 2;
-/// The binding of the resource heap, beside [`HEAP_SET`].
-pub const HEAP_BINDING: u32 = 0;
+/// The resource heap, split by descriptor type. A Vulkan descriptor array holds one type and a
+/// D3D12 heap holds whatever type each range declared, so one array cannot express it: every
+/// global-heap reference used to map to one binding, and the layout could only give that slot the
+/// first type it saw. The state that writes the frame declares its vertex fetch stream as a texel
+/// buffer and its UI atlas as a sampled image, both through the heap, so the atlas was never bound.
+///
+/// These are `victory_dxil::bindless::HEAP_*`, named again because the two crates do not depend on
+/// each other; the tests on both sides pin them.
+pub const HEAP_CONSTANTS: u32 = 0;
+pub const HEAP_SAMPLERS: u32 = 1;
+pub const HEAP_IMAGES: u32 = 2;
+pub const HEAP_BUFFERS: u32 = 3;
+pub const HEAP_TEXELS: u32 = 4;
+/// The binding of the resource heap's constant buffers, which is the one every module that reads
+/// the heap declares today.
+pub const HEAP_BINDING: u32 = HEAP_CONSTANTS;
+/// Every binding the heap occupies, in the order the host binds them.
+pub const HEAP_BINDINGS: [u32; 5] = [
+    HEAP_CONSTANTS,
+    HEAP_SAMPLERS,
+    HEAP_IMAGES,
+    HEAP_BUFFERS,
+    HEAP_TEXELS,
+];
 
 /// How many descriptors the heap binding reserves.
 ///
@@ -136,7 +158,7 @@ impl Binding {
     /// the module's own: the remapper's set and binding, with no length
     /// declared, which is the shape `dx.op.createHandleFromHeap` leaves behind.
     pub fn heap(self) -> bool {
-        self.set == HEAP_SET && self.binding == HEAP_BINDING && self.count == 0
+        self.set == HEAP_SET && HEAP_BINDINGS.contains(&self.binding) && self.count == 0
     }
 
     /// Whether this binding is an array rather than one descriptor.
@@ -884,8 +906,13 @@ mod tests {
         assert_eq!(heap.reserve(), UNBOUNDED_CAP);
         super::set_heap_cap(372_470);
         assert_eq!(heap.reserve(), 372_470);
+        // Every array the heap occupies is the heap: one per descriptor type, because a Vulkan
+        // descriptor array holds one type and the heap holds several.
+        for binding in HEAP_BINDINGS {
+            assert!(Binding { binding, ..heap }.heap(), "binding {binding} is a heap array");
+        }
         // A table of the module's own at another position is not the heap.
-        let table = Binding { binding: 1, ..heap };
+        let table = Binding { binding: 5, ..heap };
         assert!(!table.heap());
         assert_eq!(table.reserve(), UNBOUNDED_CAP);
         super::set_heap_cap(0);

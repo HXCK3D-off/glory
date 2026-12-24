@@ -20600,7 +20600,15 @@ fn note_storage_contents(
                     let mut first_address = 0u64;
                     let mut first_dwords = String::from("unreadable");
                     let mut entry_raw = String::from("unreadable");
-                    if binding.kind == super::reflect::Kind::UniformBuffer {
+                    // The image heap and the constant heap are the same table read two ways: the
+                    // split gave each descriptor type its own array, so this one can hold images.
+                    // Before it, one binding held every type and the layout gave it the first.
+                    let images_here = matches!(
+                        binding.kind,
+                        super::reflect::Kind::SampledImage
+                            | super::reflect::Kind::CombinedImageSampler
+                    );
+                    if binding.kind == super::reflect::Kind::UniformBuffer || images_here {
                         if let Some(table) = table {
                             if let Some((heap, _, index)) = heap_containing(table) {
                                 first = index;
@@ -20619,6 +20627,37 @@ fn note_storage_contents(
                             else {
                                 continue;
                             };
+                            if images_here {
+                                let Some((id, resource)) = containing_id(resources, address) else {
+                                    continue;
+                                };
+                                let Ok(made) = (unsafe { self.texture(device, memory, resource) })
+                                else {
+                                    continue;
+                                };
+                                image_infos.push(
+                                    vk::DescriptorImageInfo::default()
+                                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                                        .image_view(made.view)
+                                        .sampler(made.sampler),
+                                );
+                                kinds.push((
+                                    index,
+                                    binding.binding,
+                                    vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                                    (first + element) as u32,
+                                ));
+                                sampled.push((
+                                    index as u32,
+                                    binding.binding,
+                                    id,
+                                    vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                                ));
+                                images.push(made);
+                                filled += 1;
+                                resolved = how;
+                                continue;
+                            }
                             let size = bytes.clamp(16, 0x10000);
                             let (buffer, allocated) =
                                 unsafe { self.uniform(device, memory, address, size)? };
@@ -24176,7 +24215,11 @@ fn note_storage_contents(
         memory: &vk::PhysicalDeviceMemoryProperties,
         entry: &Resource,
     ) -> Result<Image> {
-        if entry.format() != 28 && entry.format() != 87 {
+        // 65 is `A8_UNORM` (`d3d12_xs.h:277`), the account picker's UI atlas: one byte per texel,
+        // and the byte is the glyph's coverage. Expanded to `(v, v, v, v)` it is a grey image whose
+        // alpha is that coverage, which is what the text pipelines blend with.
+        let single = entry.format() == 65;
+        if entry.format() != 28 && entry.format() != 87 && !single {
             bail!(
                 "a texture of format {} is not RGBA8, and no decoder for it is wired yet",
                 entry.format()
@@ -24187,14 +24230,22 @@ fn note_storage_contents(
         if width == 0 || height == 0 {
             bail!("a texture of {}x{} has no texels", width, height);
         }
-        let bytes = width as usize * height as usize * 4;
+        let bytes = width as usize * height as usize * if single { 1 } else { 4 };
         let pixels = unsafe { std::slice::from_raw_parts(entry.address as *const u8, bytes) };
         // Format 87 is B8G8R8A8_UNORM: the same four bytes per texel in the other order. Uploaded as
         // RGBA8 it swaps red and blue, which is a picture that looks wrong rather than black -- the
         // kind of defect that reads as a shader fault for a day. The swap is done on a copy, so the
         // title's own memory is never written.
+        let expanded;
         let swapped;
-        let pixels = if entry.format() == 87 {
+        let pixels = if single {
+            let mut copy = Vec::with_capacity(pixels.len() * 4);
+            for value in pixels {
+                copy.extend_from_slice(&[*value, *value, *value, *value]);
+            }
+            expanded = copy;
+            expanded.as_slice()
+        } else if entry.format() == 87 {
             let mut copy = pixels.to_vec();
             for texel in copy.chunks_exact_mut(4) {
                 texel.swap(0, 2);
