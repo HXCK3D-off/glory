@@ -366,7 +366,6 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         inputs.push((name, index, (row != u32::MAX).then_some(row)));
     }
     r.0.is_empty().then_some(HostShader {
-        splits: Vec::new(),
         stage,
         dxil,
         inputs,
