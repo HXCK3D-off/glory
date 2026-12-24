@@ -11597,6 +11597,143 @@ impl<'a> Lower<'a> {
         })
     }
 
+    /// The vertex buffer slot (the 16-byte descriptor's index) a descriptor is, when it is loaded
+    /// from a guessed graphics description's vertex buffer table
+    /// ([`crate::emit::graphics::VERTEX_TABLE`]).
+    fn vertex_table_slot(&self, src: &Source) -> Option<u32> {
+        let Source::Loaded { load, first } = src else {
+            return None;
+        };
+        let a = self.scalar.get(load)?;
+        let param = self.x.native.layout.get(a.param)?;
+        (param.slot == crate::emit::graphics::VERTEX_TABLE && a.dynamic.is_none())
+            .then(|| (a.offset + 4 * u32::from(*first)) / 16)
+    }
+
+    /// A buffer load through a vertex buffer table descriptor, as the vertex attribute it is: a
+    /// stage-in element `VB<kind><n>` of index `slot << 16 | offset` (kind F float, U uint, N
+    /// unorm8; n channels) the host maps to the stream of that slot.
+    ///
+    /// shortcut: one index per vertex (the load's index is not examined), so no per-instance
+    /// streams; formats are those the host's vertex layout has. The reference project's
+    /// rectangle-list corners are not ported: this title draws triangle lists.
+    #[allow(clippy::too_many_arguments)]
+    fn vertex_fetch(
+        &mut self,
+        inst: &Inst,
+        slot: u32,
+        typed: bool,
+        count: u32,
+        format: Option<u8>,
+        offset: u16,
+        by_index: bool,
+        guard: Option<V>,
+    ) -> Result<(), Why> {
+        let Fields::Buffer {
+            data: Some(Operand::Vector { reg, .. }),
+            ..
+        } = &inst.fields
+        else {
+            return Err("a vertex fetch without a result");
+        };
+        if !by_index || offset >= 0x1000 {
+            return Err("a vertex fetch that is not indexed or has a large offset");
+        }
+        let scaled = match (typed, format.and_then(buffer_format)) {
+            (true, Some((_, Numeric::Uscaled))) => Some(Cast::UiToFp),
+            (true, Some((_, Numeric::Sscaled))) => Some(Cast::SiToFp),
+            _ => None,
+        };
+        let (kind, comp, channels) = match (typed, format.and_then(buffer_format)) {
+            (false, _) if inst.name() == "buffer_load_ubyte" => ('B', 5, 1),
+            (false, _) if inst.name() == "buffer_load_sbyte" => ('C', 4, 1),
+            (false, _) if inst.name() == "buffer_load_ushort" => ('W', 5, 1),
+            (false, _) if inst.name() == "buffer_load_sshort" => ('K', 4, 1),
+            (false, _) if (1..=4).contains(&count) => (
+                if count == 1 { 'U' } else { 'F' },
+                if count == 1 { 5 } else { 9 },
+                count,
+            ),
+            (true, Some((w, num)))
+                if !inst.name().contains("_format_d16_") && w.len() >= count as usize =>
+            {
+                let (k, c) = match (w, num) {
+                    ([32] | [32, 32] | [32, 32, 32] | [32, 32, 32, 32], Numeric::Float) => {
+                        ('F', 9)
+                    }
+                    ([32] | [32, 32] | [32, 32, 32] | [32, 32, 32, 32], Numeric::Uint) => ('U', 5),
+                    ([32] | [32, 32] | [32, 32, 32] | [32, 32, 32, 32], Numeric::Sint) => ('I', 4),
+                    ([16] | [16, 16] | [16, 16, 16, 16], Numeric::Float) => ('H', 9),
+                    ([16] | [16, 16] | [16, 16, 16, 16], Numeric::Unorm) => ('M', 9),
+                    ([16] | [16, 16] | [16, 16, 16, 16], Numeric::Snorm) => ('S', 9),
+                    ([16] | [16, 16] | [16, 16, 16, 16], Numeric::Uint) => ('W', 5),
+                    ([16] | [16, 16] | [16, 16, 16, 16], Numeric::Sint) => ('K', 4),
+                    ([8] | [8, 8] | [8, 8, 8, 8], Numeric::Unorm) => ('N', 9),
+                    ([8] | [8, 8] | [8, 8, 8, 8], Numeric::Snorm) => ('Q', 9),
+                    ([8] | [8, 8] | [8, 8, 8, 8], Numeric::Uint | Numeric::Uscaled) => ('B', 5),
+                    ([8] | [8, 8] | [8, 8, 8, 8], Numeric::Sint | Numeric::Sscaled) => ('C', 4),
+                    ([10, 10, 10, 2], Numeric::Unorm) => ('P', 9),
+                    ([10, 10, 10, 2], Numeric::Snorm) => ('T', 9),
+                    ([11, 11, 10], Numeric::Float) => ('G', 9),
+                    _ => return Err("a vertex fetch format the host's vertex layout lacks"),
+                };
+                (k, c, w.len() as u32)
+            }
+            _ => return Err("a vertex fetch format the host's vertex layout lacks"),
+        };
+        let name = format!("VB{kind}{channels}");
+        let index = slot << 16 | u32::from(offset);
+        let id = match self
+            .s
+            .inputs
+            .iter()
+            .position(|e| e.name == name && e.index == index)
+        {
+            Some(id) => id,
+            None => {
+                let row = self
+                    .s
+                    .inputs
+                    .iter()
+                    .filter_map(|e| e.row)
+                    .map(|r| r + 1)
+                    .max()
+                    .unwrap_or(0);
+                self.s.inputs.push(SigElement {
+                    name: name.clone(),
+                    index,
+                    kind: 0,
+                    comp,
+                    interp: 0,
+                    row: Some(row),
+                    col: 0,
+                    cols: channels as u8,
+                    usage: 0,
+                    half: false,
+                });
+                self.s.inputs.len() - 1
+            }
+        };
+        let cols = &mut self.s.inputs[id].cols;
+        *cols = (*cols).max(count as u8);
+        for k in 0..count {
+            let Val::I32(v) = self.load_any_input(id, k as u8) else {
+                return Err("a vertex input");
+            };
+            // Fetch scaled formats through the existing integer vertex layout, then convert
+            // their numeric value (not normalize or reinterpret the bits).
+            let v = if let Some(cast) = scaled {
+                let f32t = self.s.t.f32;
+                let f = self.s.m.cast(self.cur, cast, v, f32t);
+                self.as_int(f)
+            } else {
+                v
+            };
+            self.write(inst, Reg::V(reg + k as u8), v, guard);
+        }
+        Ok(())
+    }
+
     fn buffer(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         self.root_copy = None;
         let Fields::Buffer {
@@ -11698,6 +11835,20 @@ impl<'a> Lower<'a> {
             .get(&(site, false))
             .copied()
             .ok_or("an untracked buffer")?;
+        // A descriptor loaded from a guessed graphics description's vertex buffer table is a
+        // vertex attribute, not a buffer read: the host maps it to the stream of its slot.
+        if let Some(slot) = self.vertex_table_slot(src) {
+            return self.vertex_fetch(
+                inst,
+                slot,
+                typed,
+                count,
+                *format,
+                *offset,
+                index.is_some() && !*offen,
+                guard,
+            );
+        }
         let used = self.used_kind(src);
         let (base, extra) = self.built_offset(src)?;
         if base != 0 {
