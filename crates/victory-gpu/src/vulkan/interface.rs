@@ -504,19 +504,76 @@ fn ps_main(input: Input) -> @location(0) vec4<f32> {{
 /// The fullscreen triangle this host draws with when it wants to prove that recording into
 /// a target works at all: three vertices from `vertex_index`, position only.
 pub fn stand_in_vertex() -> Option<(Vec<u32>, String)> {
-    let source = r#"
-struct VertexOutput {
+    stand_in_vertex_with(&[], &[])
+}
+
+/// The same triangle, declaring the input attributes `inputs` and writing the varyings
+/// `varyings` (each `(location, components)`), so it is a drop-in replacement for the stage it
+/// replaces.
+///
+/// A Vulkan pipeline's vertex input layout has to match the module's declared inputs, and its
+/// fragment inputs have to be written by the vertex stage. A stand-in that declares neither leaves
+/// every state it is bound into unpiped — which is what the first two `VICTORY_DEBUG_VS_TRI`
+/// windows measured: `unpiped=3`, `with_draws=0`, nothing drawn, and the refusal
+/// `creating the graphics pipeline: ... (VkResult -13)` with `vertex_in_module=in:i@builtin,
+/// out:f4@Position` beside `pixel_in_module=in:f4@loc0,in:f4@loc1`.
+///
+/// The control is only a control when it is a drop-in replacement: it declares the interface the
+/// guessed pipeline expects — the same locations, the same types, the same count — and writes every
+/// varying the fragment stage reads. The positions are still ours, from `vertex_index`; a varying
+/// whose location is also an attribute forwards that attribute, and one that is not is written as
+/// `1.0`, which is what a control that is not measuring the varyings should write.
+pub fn stand_in_vertex_with(
+    inputs: &[(u32, u32)],
+    varyings: &[(u32, u32)],
+) -> Option<(Vec<u32>, String)> {
+    let ty = |components: u32| match components {
+        2 => "vec2<f32>",
+        3 => "vec3<f32>",
+        _ => "vec4<f32>",
+    };
+    let mut parameters = String::new();
+    for (location, components) in inputs {
+        parameters.push_str(&format!(
+            ",
+  @location({location}) a{location}: {}",
+            ty(*components)
+        ));
+    }
+    let mut fields = String::new();
+    let mut assignments = String::new();
+    for (location, components) in varyings {
+        fields.push_str(&format!(
+            "  @location({location}) v{location}: {},
+",
+            ty(*components)
+        ));
+        let source = match inputs.iter().find(|(at, _)| at == location) {
+            Some((_, have)) if have == components => format!("a{location}"),
+            _ => format!("{}(1.0)", ty(*components)),
+        };
+        assignments.push_str(&format!("  out.v{location} = {source};
+"));
+    }
+    let source = format!(
+        r#"
+struct VertexOutput {{
   @builtin(position) position: vec4<f32>,
-};
+{fields}}};
 
 @vertex
-fn vs_main(@builtin(vertex_index) index: u32) -> VertexOutput {
+fn vs_main(@builtin(vertex_index) index: u32{parameters}) -> VertexOutput {{
   let corner = vec2<f32>(f32((index << 1u) & 2u), f32(index & 2u));
   var out: VertexOutput;
   out.position = vec4<f32>(corner * 2.0 - 1.0, 0.0, 1.0);
-  return out;
-}
-"#;
+{assignments}  return out;
+}}
+"#,
+        fields = fields,
+        parameters = parameters,
+        assignments = assignments,
+    );
+    let source = source.as_str();
     let module = naga::front::wgsl::parse_str(source).ok()?;
     let info = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
@@ -1293,6 +1350,15 @@ mod tests {
         let (vertex, vertex_entry) = stand_in_vertex().expect("a probe triangle");
         assert_eq!(vertex_entry, "vs_main");
         assert!(inputs(&vertex).is_empty());
+        // The same triangle declaring the interface a guessed pipeline provides: the locations and
+        // the component counts are the pipeline's, so the module can be bound into it. Without
+        // this the first `VICTORY_DEBUG_VS_TRI` window measured `unpiped=3` and drew nothing.
+        let (declaring, _) =
+            stand_in_vertex_with(&[(2, 3), (3, 4), (4, 2)], &[(0, 4), (1, 4)]).expect("a declared triangle");
+        assert_eq!(inputs(&declaring), vec![(2, 3), (3, 4), (4, 2)]);
+        // And it writes every varying the fragment stage reads, or the pipeline is refused with
+        // `VkResult -13`: a fragment input no vertex output writes is not a pipeline.
+        assert_eq!(outputs(&declaring), vec![(0, 4), (1, 4)]);
         let (pixel, _) = stand_in_pixel([1.0, 0.0, 1.0], &outputs(&vertex)).expect("a pixel");
         // The probe's two stages share one interface with nothing in it but the position.
         assert!(inputs(&pixel).is_empty());

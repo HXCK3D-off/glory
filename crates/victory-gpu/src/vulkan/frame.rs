@@ -17740,12 +17740,41 @@ fn note_storage_contents(
                 },
             },
         };
+        let (pixel_words, pixel_entry, pixel_cached) = match pixel_baked {
+            Some((words, entry)) => (words, entry, false),
+            None => match record_pixel {
+                Some((words, entry)) => (words, entry, false),
+                None => match translate(pixel) {
+                    Ok(pair) => pair,
+                    Err(error)
+                        if victory_shader::carries_console_code(pixel)
+                            || !translatable(pixel)
+                            || record_programs =>
+                    {
+                        let (words, entry) = standing(false, &format!("{error:#}"))?;
+                        (words, entry, false)
+                    }
+                    Err(error) => return Err(error).context("translating the pixel stage"),
+                },
+            },
+        };
         // `VICTORY_VS_STANDIN=1`: a control, not a measurement. The title's own draws run with the title's own fragment
         // stage through a pass-through vertex stage of ours that writes a full-screen triangle from `VertexIndex`. It
         // separates "the vertex stage's output is the fault" from "the fault is downstream of it", which is the one
         // thing no counter on either side of the pipeline can tell apart on its own.
         let (vertex_words, vertex_entry, vertex_cached) = if vs_standin() {
-            match super::interface::stand_in_vertex() {
+            // The stand-in declares the interface this pipeline provides, or the pipeline is not
+            // built at all: the first `VICTORY_DEBUG_VS_TRI` window measured `unpiped=3`,
+            // `with_draws=0` and nothing drawn, because a module that declares no input cannot be
+            // bound into a pipeline that declares three.
+            let declared: Vec<(u32, u32)> = attributes
+                .iter()
+                .map(|attribute| (attribute.location, components_of(attribute.format)))
+                .collect();
+            // And the varyings the fragment stage reads, or the pipeline is refused with
+            // `VkResult -13`: a fragment input no vertex output writes is not a pipeline.
+            let written = super::interface::inputs(&pixel_words);
+            match super::interface::stand_in_vertex_with(&declared, &written) {
                 Some((words, entry)) => {
                     static VS: AtomicU64 = AtomicU64::new(0);
                     if VS.fetch_add(1, Ordering::Relaxed) < 16 {
@@ -17755,7 +17784,17 @@ fn note_storage_contents(
                             positions = "ours",
                             clip = "full-screen",
                             triangle = "(-1,-1) (3,-1) (-1,3)",
-                            inputs = 0,
+                            inputs = declared.len(),
+                            declared = %declared
+                                .iter()
+                                .map(|(at, n)| format!("{at}:{n}"))
+                                .collect::<Vec<_>>()
+                                .join(","),
+                            varyings = %written
+                                .iter()
+                                .map(|(at, n)| format!("{at}:{n}"))
+                                .collect::<Vec<_>>()
+                                .join(","),
                             applied = "yes",
                             title_wrote = "no",
                             CONTROL = "yes",
@@ -17777,24 +17816,6 @@ fn note_storage_contents(
             }
         } else {
             (vertex_words, vertex_entry, vertex_cached)
-        };
-        let (pixel_words, pixel_entry, pixel_cached) = match pixel_baked {
-            Some((words, entry)) => (words, entry, false),
-            None => match record_pixel {
-                Some((words, entry)) => (words, entry, false),
-                None => match translate(pixel) {
-                    Ok(pair) => pair,
-                    Err(error)
-                        if victory_shader::carries_console_code(pixel)
-                            || !translatable(pixel)
-                            || record_programs =>
-                    {
-                        let (words, entry) = standing(false, &format!("{error:#}"))?;
-                        (words, entry, false)
-                    }
-                    Err(error) => return Err(error).context("translating the pixel stage"),
-                },
-            },
         };
         // `VICTORY_FORCE_STANDIN_VERTEX=1`: draw with this host's own fullscreen triangle
         // instead of the state's emitted vertex module, keeping the state's pixel stage and
