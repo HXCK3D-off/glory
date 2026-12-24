@@ -427,6 +427,11 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     if part.starts_with(b"FSPX") {
         return Ok(vec![fspx_program(part)?]);
     }
+    // A guessed graphics program: the console's 0x1c8 description gives a stage's GFX10 code and
+    // metadata with no container around them, and `emit::graphics` carries them in an `FSPG` part.
+    if part.starts_with(crate::emit::graphics::MAGIC) {
+        return Ok(vec![crate::emit::graphics::program(part)?]);
+    }
     if part.get(XDAT_OFFSET..XDAT_OFFSET + 4) != Some(b"XDAT") {
         return Ok(Vec::new());
     }
@@ -563,6 +568,258 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         }),
         code: code.to_vec(),
     })
+}
+
+/// The root layout and used resources of the tagged records of an FSPX metadata blob, from byte
+/// `first` (compute: 0x18; graphics, whose header is 0x10 bytes: [`crate::emit::graphics`]);
+/// `constants`: the user-data dwords of the root constants of a slot, or why they are refused.
+pub(crate) fn metadata_resources(
+    meta: &[u8],
+    first: usize,
+    constants: impl Fn(u8) -> Result<u32, &'static str>,
+) -> Result<(Vec<RootParam>, Vec<UsedResource>), ShaderError> {
+    let mut layout: Vec<RootParam> = Vec::new();
+    let mut used = Vec::new();
+    for e in meta.get(first..).unwrap_or(&[]).as_chunks::<FSPX_RECORD>().0 {
+        match e[0] {
+            0x41 => {}
+            0x42 => continue,
+            0x43 => break,
+            _ => return Err(Malformed("unknown FSPX metadata record")),
+        }
+        let root = RootType::from_raw(e[5].into());
+        let u = UsedResource {
+            kind: match e[4] {
+                0 => ResourceType::Srv,
+                1 => ResourceType::Sampler,
+                2 => ResourceType::Cbv,
+                3 => ResourceType::Uav,
+                n => ResourceType::Other(n),
+            },
+            root,
+            table_offset_dwords: le32(e, 8),
+            lower_bound: le32(e, 12),
+            stride: 0,
+            dwords: e[20],
+            user_data: e[21],
+            slot: e[22],
+        };
+        let sgprs = match root {
+            RootType::Table => 1,
+            RootType::Descriptor => 2,
+            // Each record names its first user-data dword, so the count only says which SGPRs
+            // after it are the constant's: 1 for graphics (observed: the sampler index, b500)
+            // and compute without a root signature, widened by `expand_constants`; compute's
+            // root signature count otherwise.
+            RootType::Constants => constants(u.slot).map_err(Malformed)?,
+            // The code holds its words; no user data.
+            RootType::ImmediateSampler => 0,
+            refused => {
+                return Err(Malformed(match refused {
+                    RootType::ResourceHeap | RootType::SamplerHeap => {
+                        "an FSPX resource of a descriptor heap (SM 6.6 dynamic resources)"
+                    }
+                    _ => "an FSPX resource of an unknown root type",
+                }));
+            }
+        };
+        if sgprs > 0 && !layout.iter().any(|p| p.slot == u.slot) {
+            layout.push(RootParam {
+                root,
+                table_offset_dwords: 0,
+                sgprs,
+                base_register: u.lower_bound,
+                user_data: u.user_data,
+                slot: u.slot,
+            });
+        }
+        used.push(u);
+    }
+    Ok((layout, used))
+}
+
+/// Guess (graphics, and compute without a readable root signature): multi-dword root constants
+/// are only expanded when the immediately following root signature slot (`slot + 1`) is also
+/// present in metadata; a trailing multi-dword constant block stays 1 SGPR until the register
+/// image is decoded.
+pub(crate) fn expand_constants(layout: &mut [RootParam]) {
+    for i in 0..layout.len() {
+        if layout[i].root != RootType::Constants {
+            continue;
+        }
+        let (slot, start) = (layout[i].slot, layout[i].user_data);
+        if let Some(next) =
+            layout.iter().find(|p| p.slot == slot.wrapping_add(1) && p.user_data > start)
+        {
+            let span = u32::from(next.user_data - start);
+            if span > layout[i].sgprs && span <= 32 {
+                layout[i].sgprs = span;
+            }
+        }
+    }
+}
+
+/// The serialized root signature of a blob (`RTS0`, bare or the part of a DXBC container), if it
+/// has a version this reader knows: 1.0 to 1.2 (1 to 3) share the header (version, parameter
+/// count and offset, static sampler count and offset, flags), the parameter headers (type,
+/// shader visibility, payload offset) and the root constants' payload. Not the rest: 1.1 adds
+/// flags to descriptor ranges and root descriptors, 1.2 a field to static samplers.
+fn rts0(blob: &[u8]) -> Option<&[u8]> {
+    let rts0 = if blob.starts_with(b"DXBC") {
+        crate::Container::parse(blob)
+            .ok()?
+            .part(crate::FourCC::RTS0)?
+            .data
+    } else {
+        blob
+    };
+    (1..=3).contains(&u32_at(rts0, 0).ok()?).then_some(rts0)
+}
+
+/// `D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`: the shaders index the CBV/SRV/UAV
+/// heap themselves (SM 6.6 `ResourceDescriptorHeap`).
+const ROOT_RESOURCE_HEAP_INDEXED: u32 = 0x400;
+/// `D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED`: the same for the sampler heap
+/// (`SamplerDescriptorHeap`).
+const ROOT_SAMPLER_HEAP_INDEXED: u32 = 0x800;
+
+/// The `D3D12_ROOT_SIGNATURE_FLAGS` of a root signature blob (bare `RTS0` or a DXBC container):
+/// the header's sixth dword (+20), at the same place in every version [`rts0`] reads; `None` for
+/// a blob too short, not a root signature, or of another version.
+fn root_signature_flags(blob: &[u8]) -> Option<u32> {
+    u32_at(rts0(blob)?, 20).ok()
+}
+
+/// The user-data dwords a root signature blob's parameters take (bare `RTS0` or a DXBC
+/// container): a descriptor table 1 (its 32-bit heap address), root constants their
+/// `Num32BitValues`, a root CBV, SRV or UAV 2 (its address). `None` for a blob [`rts0`] does not
+/// read, a parameter it cannot read, or a parameter of another type.
+fn root_signature_dwords(blob: &[u8]) -> Option<u32> {
+    root_parameters(blob)?.iter().try_fold(0u32, |sum, p| sum.checked_add(p.dwords))
+}
+
+/// One parameter of a root signature blob, as [`root_parameters`] reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RootParameter {
+    /// `D3D12_SHADER_VISIBILITY` (0 is ALL).
+    visibility: u32,
+    /// The user-data dwords it takes, as [`root_signature_dwords`] counts them.
+    dwords: u32,
+}
+
+/// The parameters of a root signature blob, in order: the one reader behind
+/// [`root_signature_dwords`] and [`graphics_heaps`]. `None` as for [`root_signature_dwords`].
+fn root_parameters(blob: &[u8]) -> Option<Vec<RootParameter>> {
+    let rts0 = rts0(blob)?;
+    let word = |at: usize| u32_at(rts0, at).ok();
+    let (count, at) = (word(4)?.min(256) as usize, word(8)? as usize);
+    (0..count)
+        .map(|i| {
+            // Each parameter: type, visibility, offset of its body.
+            let param = at.checked_add(12 * i)?;
+            let dwords = match word(param)? {
+                0 => 1,
+                // D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS: register, space, Num32BitValues.
+                1 => word((word(param + 8)? as usize).checked_add(8)?)?,
+                2..=4 => 2,
+                _ => return None,
+            };
+            Some(RootParameter { visibility: word(param + 4)?, dwords })
+        })
+        .collect()
+}
+
+/// The user-data dwords in which a root signature with `flags` passes its descriptor heaps'
+/// 32-bit addresses, each with its heap kind: one per heap the flags let the shaders index
+/// ([`ROOT_RESOURCE_HEAP_INDEXED`], [`ROOT_SAMPLER_HEAP_INDEXED`]), from `params_end` (the dword
+/// after the root signature's parameters, as [`graphics_heaps`] counts it), the resource heap
+/// before the sampler heap. None at all unless they end the program's `user_sgprs` exactly and no
+/// root parameter of `layout` holds one of them: otherwise the guess does not fit the program.
+///
+/// Guess (#11): the console compiler puts them there; the evidence for graphics programs is at
+/// [`graphics_heaps`], its one caller.
+fn flagged_heaps(
+    flags: u32,
+    params_end: u32,
+    layout: &[RootParam],
+    user_sgprs: u8,
+) -> Vec<(u8, RootType)> {
+    let kinds: Vec<RootType> = [
+        (ROOT_RESOURCE_HEAP_INDEXED, RootType::ResourceHeap),
+        (ROOT_SAMPLER_HEAP_INDEXED, RootType::SamplerHeap),
+    ]
+    .into_iter()
+    .filter(|&(flag, _)| flags & flag != 0)
+    .map(|(_, kind)| kind)
+    .collect();
+    if params_end.checked_add(kinds.len() as u32) != Some(u32::from(user_sgprs)) {
+        return Vec::new();
+    }
+    let held = |d: u8| {
+        let d = u32::from(d);
+        layout
+            .iter()
+            .any(|p| d >= u32::from(p.user_data) && d < u32::from(p.user_data) + p.sgprs)
+    };
+    // Below `user_sgprs`, so within a u8.
+    let heaps: Vec<(u8, RootType)> = (params_end as u8..).zip(kinds).collect();
+    if heaps.iter().any(|&(d, _)| held(d)) {
+        return Vec::new();
+    }
+    heaps
+}
+
+/// The user-data dwords of a guessed graphics program (vertex, mesh or pixel) before its root
+/// parameters': user data 8 (s8 of a vertex or pixel program, s16 of a mesh program). Guess
+/// (#11), observed: every metadata record of the 18,697 guessed graphics containers with records
+/// in a corpus dumped with their root signatures sits at 8 plus the dwords of the parameters
+/// before its slot.
+const GRAPHICS_RESERVED_USER_DATA: u32 = 8;
+
+/// The heaps a guessed graphics program's root signature `blob` lets its shaders index
+/// ([`flagged_heaps`]), as user-data dwords: right after the root parameters, which start at
+/// [`GRAPHICS_RESERVED_USER_DATA`]. None unless every metadata record of `layout` sits where the
+/// root signature lays its parameter out from there (each record's dword is 8 plus the dwords of
+/// the parameters before its slot), every parameter is visible to all stages, and the heaps end
+/// the program's user SGPRs: `user_sgprs` when the register image gives them (a pixel program's,
+/// [`crate::emit::graphics::ps_user_sgprs`]); else, for a vertex or mesh program, they are taken
+/// to (at most 32).
+///
+/// Guess (#11), the graphics side of [`flagged_heaps`]. Observed on that corpus: every pixel
+/// program's user SGPR count (9,959) is 8 plus its root signature's parameter dwords plus one per
+/// flagged heap, and every heap inferred from its use (`hi == 0`; 20,962: 13,523 in pixel programs,
+/// 6,880 in mesh programs, 559 in vertex programs) sits where this places it; no counterexample. A
+/// vertex or mesh program's own user SGPR count is not known (the register image words that matched
+/// it are copies of the pixel program's, which shares the root signature), so for those the
+/// placement rests on the heaps inferred from use alone. Every parameter in that corpus was visible
+/// to all stages: how the console lays out one visible to some stages only is not known, so such a
+/// root signature places nothing.
+pub(crate) fn graphics_heaps(blob: &[u8], layout: &[RootParam], user_sgprs: Option<u8>) -> Vec<(u8, RootType)> {
+    let (Some(flags), Some(params)) = (root_signature_flags(blob), root_parameters(blob)) else {
+        return Vec::new();
+    };
+    if params.iter().any(|p| p.visibility != 0) {
+        return Vec::new();
+    }
+    let laid = |p: &RootParam| {
+        params.get(..usize::from(p.slot)).is_some_and(|before| {
+            u32::from(p.user_data) == GRAPHICS_RESERVED_USER_DATA + before.iter().map(|q| q.dwords).sum::<u32>()
+        })
+    };
+    if !layout.iter().all(laid) {
+        return Vec::new();
+    }
+    let Some(dwords) = root_signature_dwords(blob) else { return Vec::new() };
+    let params_end = GRAPHICS_RESERVED_USER_DATA + dwords;
+    let heaps = u32::from(flags & ROOT_RESOURCE_HEAP_INDEXED != 0) + u32::from(flags & ROOT_SAMPLER_HEAP_INDEXED != 0);
+    let user_sgprs = match user_sgprs {
+        Some(n) => n,
+        None => match u8::try_from(params_end + heaps) {
+            Ok(n) if n <= 32 => n,
+            _ => return Vec::new(),
+        },
+    };
+    flagged_heaps(flags, params_end, layout, user_sgprs)
 }
 
 fn u16_at(data: &[u8], at: usize) -> Result<u16, ShaderError> {

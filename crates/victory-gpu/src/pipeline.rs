@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::mem::offset_of;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
+use crate::object::{self, E_INVALIDARG, E_NOTIMPL, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
 const PIPELINE_IIDS: [Iid; 4] = [
@@ -649,6 +649,96 @@ pub(crate) extern "system" fn create_compute_x(
     out: *mut This,
 ) -> HRESULT {
     create_compute(this, desc, iid, out)
+}
+
+/// Device method 0x1c8: a graphics pipeline whose description gives each stage's GFX10 code and
+/// metadata as (pointer, size) pairs, with no container around them. The shaders are inferred
+/// from the pieces ([`victory_shader::emit::graphics`]), as the reference project does.
+///
+/// `VICTORY_GUESS_GRAPHICS=1` turns it on; without it the call fails as it always did. The
+/// register image's pipeline state is not decoded, so the default state is used, and the root
+/// signature blob at +0 is not read: the heaps are inferred from the code's own descriptor loads.
+pub(crate) fn create_pieces(desc: *const u8, iid: *const Iid, out: *mut This) -> HRESULT {
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: the title passes a description of this layout: the root signature pointer at +0,
+    // then sixteen (pointer, size) pairs from +8.
+    let pairs: [(usize, usize); 16] = unsafe {
+        std::array::from_fn(|i| {
+            (
+                desc.add(8 + 16 * i).cast::<usize>().read_unaligned(),
+                desc.add(16 + 16 * i).cast::<usize>().read_unaligned(),
+            )
+        })
+    };
+    // SAFETY: the pieces are the title's, of the size it gives.
+    match unsafe { graphics_containers(&pairs) } {
+        Ok(shaders) => hand_out(
+            shaders,
+            #[cfg(windows)]
+            Some(Box::new(host::GraphicsState::default())),
+            iid,
+            out,
+        ),
+        Err(reason) => {
+            static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+                tracing::warn!(reason, pairs = format_args!("{pairs:x?}"), "a graphics description whose shader pieces could not be inferred");
+            }
+            E_NOTIMPL
+        }
+    }
+}
+
+/// The vertex and pixel shader containers of a graphics description's pairs (pairs 4/5 VS or 6/7
+/// GS, and 2/3 PS: code and metadata), each with the signatures inferred from its code. An empty
+/// stage list is a slot without a vertex piece.
+///
+/// # Safety
+/// Each pair's pointer is the title's piece of its size.
+unsafe fn graphics_containers(pairs: &[(usize, usize); 16]) -> Result<Vec<Arc<Shader>>, &'static str> {
+    use victory_shader::HwStage;
+    let piece = |pair: usize| -> Option<&[u8]> {
+        let (ptr, size) = pairs[pair];
+        // SAFETY: as the caller says; the pieces are the title's, of the size it gives.
+        unsafe {
+            (ptr != 0 && size != 0 && size <= 1 << 22)
+                .then(|| std::slice::from_raw_parts(ptr as *const u8, size))
+        }
+    };
+    // The pixel program's input enables and user SGPR count, from the register image (pair 0).
+    let ps_input = piece(0).and_then(victory_shader::emit::graphics::ps_input_ena);
+    let ps_user_sgprs = piece(0).and_then(victory_shader::emit::graphics::ps_user_sgprs);
+    let make = |stage, name, code, meta| {
+        match victory_shader::emit::graphics::container_with_root(
+            stage, code, meta, ps_input, ps_user_sgprs, None,
+        ) {
+            Ok(c) => Ok(shader(name, &c)),
+            Err(e) => {
+                tracing::warn!(stage = name, error = %e, "a guessed graphics piece is no program");
+                Err("a graphics piece whose shader could not be inferred")
+            }
+        }
+    };
+    // The vertex program is the VS stage (pair 4/5), or the GS stage (pair 6/7) when that is
+    // empty: GFX10 runs vertex work in the GS stage as NGG primitive shaders.
+    let (code, meta) = match (piece(4), piece(5)) {
+        (Some(code), Some(meta)) => (code, meta),
+        _ => match (piece(6), piece(7)) {
+            (Some(code), Some(meta)) => (code, meta),
+            _ if (4..8).all(|pair| pairs[pair] == (0, 0)) => return Ok(Vec::new()),
+            _ => return Err("missing or invalid vertex code or metadata"),
+        },
+    };
+    let vs = make(HwStage::Vs, "vertex", code, meta)?;
+    let mut shaders = vec![vs];
+    match (piece(2), piece(3)) {
+        (Some(code), Some(meta)) => shaders.push(make(HwStage::Ps, "pixel", code, meta)?),
+        _ if pairs[2] == (0, 0) && pairs[3] == (0, 0) => {}
+        _ => return Err("missing or invalid pixel code or metadata"),
+    }
+    Ok(shaders)
 }
 
 /// A pipeline described as a stream: its size and the subobjects, each a

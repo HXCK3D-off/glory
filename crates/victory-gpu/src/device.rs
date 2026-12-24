@@ -365,9 +365,14 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 extern "system" fn unknown_pipeline<const SLOT: usize>(
     _: This,
     desc: *const u8,
-    _iid: *const Iid,
+    iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    // `VICTORY_GUESS_GRAPHICS=1`: a graphics pipeline from the description's (pointer, size)
+    // pieces, with the shaders inferred from them ([`crate::pipeline::create_pieces`]).
+    if SLOT == 0x1c8 && crate::switch::on("VICTORY_GUESS_GRAPHICS") {
+        return crate::pipeline::create_pieces(desc, iid, out);
+    }
     use std::sync::atomic::{AtomicU32, Ordering};
     static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
     let calls = CALLS[usize::from(SLOT == 0x218)].fetch_add(1, Ordering::Relaxed) + 1;

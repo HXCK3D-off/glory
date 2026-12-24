@@ -254,7 +254,12 @@ pub static FRAME_SUBMITS: AtomicU64 = AtomicU64::new(0);
 
 pub fn vs_standin() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VS_STANDIN").is_some())
+    // `VICTORY_DEBUG_VS_TRI` is the reference project's name for this control: its vertex stage
+    // is replaced with a full-screen triangle so a black frame says whether the vertex path drew.
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_VS_STANDIN").is_some()
+            || std::env::var_os("VICTORY_DEBUG_VS_TRI").is_some()
+    })
 }
 
 /// `VICTORY_PC_PATTERN=ones|triangle`: a control, not a measurement. The push block is replaced with a known pattern
@@ -17385,8 +17390,34 @@ fn note_storage_contents(
                 );
             }
         }
-        let vertex = unsafe { guest(vertex_at, vertex_len) }?;
-        let pixel = unsafe { guest(pixel_at, pixel_len) }?;
+        // The console's own graphics description (device slot 0x1c8) is not the PC layout the
+        // two slots above assume: it is a root signature pointer, then slots of sixteen
+        // (pointer, size) pairs from +0x08. When it is one, the programs are the pieces of its
+        // first slot, and a container is synthesized for each stage from the code and metadata
+        // ([`console_pieces`]). `VICTORY_GUESS_GRAPHICS=0` turns that off.
+        let pieces = if crate::switch::on("VICTORY_GUESS_GRAPHICS") {
+            console_pieces(description, read)
+        } else {
+            None
+        };
+        let (vertex, pixel) = match &pieces {
+            Some((vertex, pixel)) => {
+                static PIECES: AtomicU64 = AtomicU64::new(0);
+                if PIECES.fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::info!(
+                        state = format_args!("0x{key:x}"),
+                        vertex = vertex.len(),
+                        pixel = pixel.len(),
+                        "a console graphics description: containers synthesized from its pieces"
+                    );
+                }
+                (&vertex[..], &pixel[..])
+            }
+            None => (
+                unsafe { guest(vertex_at, vertex_len) }?,
+                unsafe { guest(pixel_at, pixel_len) }?,
+            ),
+        };
         // For the states created from the title's cached record, the two slots
         // above are not its programs: the payload's pairs are shader objects, and
         // for exactly these states the pair at +0x08/+0x18 holds signature
@@ -20414,6 +20445,9 @@ fn note_storage_contents(
                     let mut entries = 0u64;
                     let mut at = None;
                     let mut resolved = "none";
+                    let mut first_address = 0u64;
+                    let mut first_dwords = String::from("unreadable");
+                    let mut entry_raw = String::from("unreadable");
                     if binding.kind == super::reflect::Kind::UniformBuffer {
                         if let Some(table) = table {
                             if let Some((heap, _, index)) = heap_containing(table) {
@@ -20451,6 +20485,35 @@ fn note_storage_contents(
                             buffers.push((buffer, allocated));
                             filled += 1;
                             resolved = how;
+                            if first_address == 0 {
+                                first_address = address;
+                                let mut raw = [0u8; 32];
+                                if read(entry, &mut raw) {
+                                    entry_raw = raw
+                                        .chunks_exact(4)
+                                        .map(|word| {
+                                            format!(
+                                                "{:08x}",
+                                                u32::from_le_bytes([word[0], word[1], word[2], word[3]])
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join(",");
+                                }
+                                let mut head = [0u8; 48];
+                                if read(address, &mut head) {
+                                    first_dwords = head
+                                        .chunks_exact(4)
+                                        .map(|word| {
+                                            format!(
+                                                "{:08x}",
+                                                u32::from_le_bytes([word[0], word[1], word[2], word[3]])
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join(",");
+                                }
+                            }
                         }
                         // The index the shader computes is the title's root
                         // constant, and this title sets no root constants at all
@@ -20494,6 +20557,9 @@ fn note_storage_contents(
                         entries,
                         filled,
                         resolved,
+                        address = format_args!("0x{first_address:x}"),
+                        dwords = %first_dwords,
+                        entry = %entry_raw,
                         table = table.map(|at| format!("0x{at:x}")).unwrap_or_else(|| "none".to_owned()),
                         "heap-array: the bindless heap's runtime array, sized to the state's table and filled from it"
                     );
@@ -24612,6 +24678,80 @@ pub struct Summary {
 
 /// A description of one of the title's pipeline states, as `D3D12_GRAPHICS_PIPELINE_STATE_DESC`
 /// lays it out.
+
+/// The console's graphics description (device slot 0x1c8): a root signature pointer at +0, then
+/// slots of sixteen (pointer, size) pairs from +0x08. A slot's pair 0 is the register image
+/// (starting `08d80540` or `00d80540`), pair 1 the input signature blob, pairs 2/3 the pixel
+/// program's code and metadata, pairs 4/5 the vertex program's, and pairs 6/7 a second vertex
+/// program (the NGG primitive shader, used when 4/5 is empty).
+///
+/// Returns the vertex and pixel containers synthesized from the first slot's pieces
+/// ([`victory_shader::emit::graphics::container_with_root`]), or `None` when the description is
+/// not one of these. The root signature blob at +0 is not read: the heaps are inferred from the
+/// code's own descriptor loads.
+fn console_pieces(
+    description: &[u8],
+    read: &dyn Fn(u64, &mut [u8]) -> bool,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let quad = |at: usize| -> u64 {
+        description
+            .get(at..at + 8)
+            .map(|bytes| u64::from_le_bytes(bytes.try_into().expect("eight bytes")))
+            .unwrap_or(0)
+    };
+    let pair = |n: usize| -> (u64, u64) { (quad(0x08 + 16 * n), quad(0x10 + 16 * n)) };
+    // The register image's first word is the console's own tag; a PC description's +0x08 is a
+    // program pointer, whose first word is `DXBC` or code.
+    let (image_at, image_len) = pair(0);
+    if image_at == 0 || image_len == 0 || image_len > 0x1000 {
+        return None;
+    }
+    let mut head = [0u8; 4];
+    if !read(image_at, &mut head) || (head != [0x08, 0xd8, 0x05, 0x40] && head != [0x00, 0xd8, 0x05, 0x40]) {
+        return None;
+    }
+    let piece = |n: usize| -> Option<Vec<u8>> {
+        let (at, len) = pair(n);
+        if at == 0 || len == 0 || len > 1 << 22 {
+            return None;
+        }
+        let mut bytes = vec![0u8; len as usize];
+        read(at, &mut bytes).then_some(bytes)
+    };
+    let image = piece(0)?;
+    let ps_input = victory_shader::emit::graphics::ps_input_ena(&image);
+    let ps_user_sgprs = victory_shader::emit::graphics::ps_user_sgprs(&image);
+    let container = |stage, code: &[u8], meta: &[u8]| {
+        victory_shader::emit::graphics::container_with_root(
+            stage, code, meta, ps_input, ps_user_sgprs, None,
+        )
+        .ok()
+    };
+    let (code, meta) = match (piece(4), piece(5)) {
+        (Some(code), Some(meta)) => (code, meta),
+        _ => (piece(6)?, piece(7)?),
+    };
+    let vertex = container(victory_shader::HwStage::Vs, &code, &meta)?;
+    let (code, meta) = (piece(2)?, piece(3)?);
+    let pixel = container(victory_shader::HwStage::Ps, &code, &meta)?;
+    // `VICTORY_DUMP_PIECES=<dir>`: the description and both synthesized containers, so a refusal
+    // can be worked on offline instead of through windows.
+    if let Some(dir) = std::env::var_os("VICTORY_DUMP_PIECES") {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let dir = std::path::Path::new(&dir);
+        let _ = std::fs::create_dir_all(dir);
+        for (name, bytes) in [
+            ("desc", description),
+            ("vertex", &vertex[..]),
+            ("pixel", &pixel[..]),
+        ] {
+            let _ = std::fs::write(dir.join(format!("pieces-{n:03}-{name}.bin")), bytes);
+        }
+    }
+    Some((vertex, pixel))
+}
+
 pub struct Description<'a> {
     pub bytes: &'a [u8],
 }
@@ -25521,7 +25661,13 @@ pub fn uav_census() -> (u64, u64, u64) {
 fn standin_colour_override() -> Option<[f32; 3]> {
     static ONCE: std::sync::OnceLock<Option<[f32; 3]>> = std::sync::OnceLock::new();
     *ONCE.get_or_init(|| {
-        let text = std::env::var("VICTORY_STANDIN_COLOUR").ok()?;
+        // `VICTORY_DEBUG_PS_RED` is the reference project's name for the other half: the pixel
+        // stage draws red, so a black frame says whether the pixel path drew.
+        let text = match std::env::var("VICTORY_STANDIN_COLOUR").ok() {
+            Some(text) => text,
+            None if std::env::var_os("VICTORY_DEBUG_PS_RED").is_some() => "red".to_owned(),
+            None => return None,
+        };
         let named = text.trim().to_ascii_lowercase();
         let hex = match named.as_str() {
             "magenta" => "ff00ff",

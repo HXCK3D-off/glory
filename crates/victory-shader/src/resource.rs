@@ -150,6 +150,10 @@ pub struct Resources {
     /// User SGPRs holding root parameters: value on entry, layout index,
     /// dword within the parameter.
     pub params: Vec<(Value, usize, u32)>,
+    /// Live-in SGPRs an address was taken in that no root parameter fills
+    /// (each pairs with the next); their addresses track as title memory
+    /// ([`MEMORY`]).
+    pub memory_inputs: Vec<u8>,
     /// Scalar loads of one descriptor the code keeps per lane in VGPRs
     /// ([`Tracer::lane_copies`]): they read one address, so their dwords
     /// stand in for each other.
@@ -344,6 +348,7 @@ pub fn track(
     // The proof needs the per-lane form. Without it nothing is emitted, and
     // its failure is the one to report, so the reads stay unproven here.
     if t.lanes.is_none() {
+        out.memory_inputs = collect_memory_inputs(&t);
         return Ok(out);
     }
     for (block, (accesses, mut reads)) in first_lane_at {
@@ -377,7 +382,14 @@ pub fn track(
         .iter()
         .filter_map(|d| t.root_indexed_view(d, &out.scalar))
         .collect();
+    out.memory_inputs = collect_memory_inputs(&t);
     Ok(out)
+}
+
+fn collect_memory_inputs(t: &Tracer) -> Vec<u8> {
+    let mut v: Vec<u8> = t.memory_inputs.borrow().iter().copied().collect();
+    v.sort_unstable();
+    v
 }
 
 /// A dword after copy propagation.
@@ -419,6 +431,8 @@ struct Tracer<'a> {
     rpo: Vec<usize>,
     /// The instruction site of the access being traced ([`Self::live`]).
     at: std::cell::Cell<Option<Site>>,
+    /// See [`Resources::memory_inputs`].
+    memory_inputs: std::cell::RefCell<std::collections::BTreeSet<u8>>,
 }
 
 /// What lanes are known to satisfy: each [`Bool`] where its flag is set,
@@ -486,6 +500,7 @@ impl<'a> Tracer<'a> {
             meets: Default::default(),
             rpo,
             at: Default::default(),
+            memory_inputs: Default::default(),
         };
         t.origin = t.propagate_copies(n)?;
         Ok(t)
@@ -1003,6 +1018,11 @@ impl<'a> Tracer<'a> {
     fn high_half(&self, hi: Term, high: Option<Value>) -> bool {
         let want = high.map_or(Term::Const(0), Term::Value);
         hi == want
+            // The high half cut to a 40-bit address (`s_bfe_u32 hi, hi, 8 bits from 0`): the
+            // console compiler's vertex fetch masks the table address's bit 32 this way before
+            // loading a descriptor from it (the reference project's `high_half` clause).
+            || matches!(hi, Term::Value(v) if self.sop2(v, &["s_bfe_u32"])
+                .is_some_and(|(_, [a, b])| a == want && b == Term::Const(0x8_0000)))
             || matches!(hi, Term::Value(v) if self.sop2(v, &["s_addc_u32"]).is_some_and(
                 |(_, [a, b])| a == want && b == Term::Const(0) || b == want && a == Term::Const(0)
             ))
@@ -1067,7 +1087,10 @@ impl<'a> Tracer<'a> {
         let Some(v) = dynamic else {
             return "a constant address";
         };
-        if self.inputs[v.0 as usize].is_some() {
+        if let Some(reg) = self.inputs[v.0 as usize] {
+            if let Reg::S(n) = reg {
+                self.memory_inputs.borrow_mut().insert(n);
+            }
             return "an address in an SGPR that is no root parameter";
         }
         if self
@@ -2408,7 +2431,7 @@ impl Tracer<'_> {
 }
 
 /// A lane select given as a constant.
-fn lane_of(op: Operand) -> Option<u32> {
+pub(crate) fn lane_of(op: Operand) -> Option<u32> {
     match op {
         Operand::Const(c) => inline(c),
         Operand::Literal(x) => Some(x),
@@ -2476,6 +2499,440 @@ pub(crate) fn inline(code: u8) -> Option<u32> {
         247 => float(-4.0),
         248 => Some(0x3E22_F983),
         _ => None,
+    }
+}
+
+/// The root parameters a guessed graphics program's code implies, and its vertex buffer table
+/// ([`infer_roots_placed`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct InferredRoots {
+    /// Entry SGPRs used as 32-bit descriptor heap bases (`hi == 0`), as `ResourceHeap` or
+    /// `SamplerHeap`.
+    pub heaps: Vec<(u8, RootType)>,
+    /// For a vertex shader: an even entry SGPR pair used as a 64-bit vertex buffer descriptor
+    /// table (`s_load_dwordx4` feeding only indexed `buffer_load`/`tbuffer_load`).
+    pub vertex_table: Option<u8>,
+}
+
+/// [`infer_roots_placed`] with no heap SGPRs from a root signature.
+pub(crate) fn infer_roots(
+    p: &Program,
+    layout: &[RootParam],
+    stage: HwStage,
+) -> Result<InferredRoots, ShaderError> {
+    infer_roots_placed(p, layout, stage, &[])
+}
+
+/// Infers undeclared SM 6.6 heap base SGPRs (`ResourceHeap` / `SamplerHeap`, 32-bit with `hi == 0`)
+/// and (for vertex shaders) an undeclared 64-bit vertex buffer table SGPR pair from `p`'s
+/// descriptor loads. Only called by [`crate::emit::graphics`] for guessed pipelines; genuinely
+/// unknown SGPR addresses (non-descriptor loads or 64-bit pointers) are left uninferred.
+pub(crate) fn infer_roots_placed(
+    p: &Program,
+    layout: &[RootParam],
+    stage: HwStage,
+    heap_sgprs: &[(u8, RootType)],
+) -> Result<InferredRoots, ShaderError> {
+    let t = Tracer::new(p, layout, stage, None)?;
+    // Per descriptor load site: (used_as_resource, used_as_sampler, only_indexed_buffer).
+    let mut loads: std::collections::BTreeMap<Site, (bool, bool, bool)> =
+        std::collections::BTreeMap::new();
+    let mut record = |inst: &Inst, op: &Operand, role: Role, indexed_buf: bool| {
+        let Operand::Scalar { code, dwords } = *op else {
+            return;
+        };
+        let words: Vec<Term> = (0..dwords)
+            .filter_map(|k| inst.read(Reg::S(code + k)).map(|v| t.origin(v)))
+            .collect();
+        let mut sites = Vec::new();
+        t.collect_descriptor_loads(&words, &mut Vec::new(), &mut sites);
+        for site in sites {
+            let entry = loads.entry(site).or_insert((false, false, true));
+            match role {
+                Role::Resource => entry.0 = true,
+                Role::Sampler => entry.1 = true,
+            }
+            entry.2 &= indexed_buf;
+        }
+    };
+    for block in &p.blocks {
+        for inst in &block.insts {
+            match &inst.fields {
+                Fields::Image { rsrc, sampler, .. } if !inst.name().starts_with("image_bvh") => {
+                    record(inst, rsrc, Role::Resource, false);
+                    if let Some(s) = sampler {
+                        record(inst, s, Role::Sampler, false);
+                    }
+                }
+                Fields::Buffer { rsrc, idxen, .. } if !inst.name().ends_with("_inv") => {
+                    record(inst, rsrc, Role::Resource, *idxen);
+                }
+                Fields::Smem { base, .. } if inst.name().starts_with("s_buffer_") => {
+                    record(inst, base, Role::Resource, false);
+                }
+                _ => {}
+            }
+        }
+    }
+    // Per undeclared entry SGPR: (seen_as_resource_heap, seen_as_sampler_heap).
+    let mut heap_roles: std::collections::BTreeMap<u8, (bool, bool)> =
+        std::collections::BTreeMap::new();
+    let mut vt_candidates: Vec<u8> = Vec::new();
+    for (site, (res, smp, only_idx_buf)) in loads {
+        let inst = t.inst(site);
+        match &inst.fields {
+            Fields::Smem {
+                base: Operand::Scalar { code, .. },
+                offset,
+                soffset,
+                ..
+            } if inst.name().starts_with("s_load_dword") => {
+                let (Some(lo), Some(hi)) = (
+                    inst.read(Reg::S(*code)).map(|v| t.origin(v)),
+                    inst.read(Reg::S(code + 1)).map(|v| t.origin(v)),
+                ) else {
+                    continue;
+                };
+                // The high half is 0, or, in a compute program, the carry of the add that makes
+                // the low half (a heap index the program computes: `s_add_u32 lo, base, index;
+                // s_add_u32 hi, 0, src_scc`, as `Tracer::scc_carry` takes it for a declared heap).
+                // In a graphics program the carry is taken only at an SGPR the root signature's
+                // flags place a heap in (`heap_sgprs`, `Tracer::heap_carry`). The guessed layouts
+                // may size root constants wrongly, so an SGPR no record names may be a root
+                // constant's words, not a heap. Guess (#11): the heaps sit where the root
+                // signature's flags place them.
+                let carried = t.heap_carry(lo, hi, heap_sgprs, res, smp);
+                if t.high_half(hi, None) || carried.is_some() {
+                    if let Some(n) = carried.or_else(|| t.undeclared_entry_sgpr(lo)) {
+                        let e = heap_roles.entry(n).or_default();
+                        e.0 |= res;
+                        e.1 |= smp;
+                    }
+                } else if stage == HwStage::Vs
+                    && inst.name() == "s_load_dwordx4"
+                    && res
+                    && !smp
+                    && only_idx_buf
+                    && *offset >= 0
+                    && *offset % 16 == 0
+                    && matches!(t.term(inst, soffset), Some(Term::Const(0)))
+                    && let (Some(n), Term::Value(hv)) = (t.undeclared_entry_sgpr(lo), hi)
+                    && n % 2 == 0
+                    && n < 105
+                    && t.inputs[hv.0 as usize] == Some(Reg::S(n + 1))
+                    && t.param_of(Reg::S(n + 1)).is_none()
+                    && !vt_candidates.contains(&n)
+                {
+                    vt_candidates.push(n);
+                }
+            }
+            Fields::Flat {
+                addr: Some(Operand::Vector { reg, .. }),
+                saddr,
+                ..
+            } if inst.name().starts_with("global_load_dword") => {
+                let pair = match saddr {
+                    Some(Operand::Scalar { code, .. }) if *code != NULL => inst
+                        .read(Reg::S(*code))
+                        .map(|v| t.origin(v))
+                        .zip(inst.read(Reg::S(code + 1)).map(|v| t.origin(v))),
+                    _ => inst
+                        .read(Reg::V(*reg))
+                        .map(|v| t.vorigin(v))
+                        .zip(inst.read(Reg::V(reg + 1)).map(|v| t.vorigin(v))),
+                };
+                if let Some((lo, hi)) = pair
+                    && t.high_half(hi, None)
+                    && let Some(n) = t.undeclared_entry_sgpr(lo)
+                {
+                    let e = heap_roles.entry(n).or_default();
+                    e.0 |= res;
+                    e.1 |= smp;
+                }
+            }
+            _ => {}
+        }
+    }
+    let heaps: Vec<(u8, RootType)> = heap_roles
+        .into_iter()
+        .filter_map(|(n, (res, smp))| match (res, smp) {
+            (true, false) => Some((n, RootType::ResourceHeap)),
+            (false, true) => Some((n, RootType::SamplerHeap)),
+            _ => None,
+        })
+        .collect();
+    let vertex_table = match vt_candidates.as_slice() {
+        &[n] if !heaps.iter().any(|&(h, _)| h == n || h == n + 1) => Some(n),
+        _ => None,
+    };
+    Ok(InferredRoots {
+        heaps,
+        vertex_table,
+    })
+}
+
+/// Whether shifting a guessed vertex layout explains an otherwise unbound address. The alternate
+/// layout must agree with existing root-address uses and cannot move a live-in away from an
+/// existing root unless the code identifies that pair as the vertex fetch table.
+pub(crate) fn vertex_roots_match_rebased(
+    p: &Program,
+    absolute: &[RootParam],
+    relative: &[RootParam],
+) -> Result<bool, ShaderError> {
+    let old = Tracer::new(p, absolute, HwStage::Vs, None)?;
+    let new = Tracer::new(p, relative, HwStage::Vs, None)?;
+    if p.inputs.iter().any(|&(reg, _)| old.param_of(reg).is_some()) {
+        let vt = infer_roots(p, relative, HwStage::Vs)?.vertex_table;
+        if p.inputs.iter().any(|&(reg, _)| {
+            old.param_of(reg) != new.param_of(reg)
+                && old.param_of(reg).is_some()
+                && !vt.is_some_and(|n| reg == Reg::S(n) || reg == Reg::S(n + 1))
+        }) {
+            return Ok(false);
+        }
+    }
+    let mut found = false;
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            let address = |t: &Tracer<'_>| match &inst.fields {
+                Fields::Smem { base, offset, soffset, .. } if inst.name().starts_with("s_load_") => {
+                    t.smem_address(inst, base, *offset, soffset).map(Some)
+                }
+                Fields::Flat { addr, saddr, offset, .. } if inst.name().starts_with("global_") => {
+                    t.flat_address(inst, addr.as_ref(), saddr.as_ref(), *offset).map(Some)
+                }
+                Fields::Smem { base: rsrc, .. } | Fields::Buffer { rsrc, .. }
+                    if inst.name().starts_with("s_buffer_")
+                        || inst.name().starts_with("buffer_load_")
+                        || inst.name().starts_with("tbuffer_load_") =>
+                {
+                    t.descriptor(inst, rsrc, (b, i)).map(|src| match src {
+                        Source::Built { address, .. } => Some(address),
+                        _ => None,
+                    })
+                }
+                _ => Ok(None),
+            };
+            match (address(&old), address(&new)) {
+                (Ok(Some(a)), after) if a.param < absolute.len() && after != Ok(Some(a)) => {
+                    return Ok(false);
+                }
+                // The old layout leaves the pair undeclared, so its address
+                // is title memory; the rebased one binds it to a table or
+                // descriptor parameter.
+                (Ok(Some(old_a)), Ok(Some(new_a)))
+                    if old_a.param == MEMORY
+                        && relative.get(new_a.param).is_some_and(|r|
+                            matches!(r.root, RootType::Table | RootType::Descriptor)) =>
+                {
+                    found = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(found)
+}
+
+impl Tracer<'_> {
+    /// The root parameter dword `v` holds, if it is one. The reference also reads values spilled
+    /// to a VGPR lane and restored; this tracer keeps those in [`Resources::restored_lanes`]
+    /// instead, so a spilled dword is not recognized here.
+    fn param_value(&self, v: Value) -> Option<(usize, u32)> {
+        self.inputs[v.0 as usize].and_then(|reg| self.param_of(reg))
+    }
+
+    /// `hi` is `s_add_u32 0, src_scc` (or `src_scc, 0`) reading the carry `SCC` left by
+    /// `s_add_u32 lo, <base>, <offset>` for a table or heap `base` (`#258`).
+    fn scc_carry(&self, lo: Term, hi: Term, base: Value) -> bool {
+        let (Term::Value(lo_v), Term::Value(hi_v)) = (lo, hi) else {
+            return false;
+        };
+        let Some((lo_inst, [la, lb])) = self.sop2(lo_v, &["s_add_u32"]) else {
+            return false;
+        };
+        if la != Term::Value(base) && lb != Term::Value(base) {
+            return false;
+        }
+        let Some(lo_scc) = lo_inst.write(Reg::Scc) else {
+            return false;
+        };
+        let Some(hi_inst) = self.def(hi_v) else {
+            return false;
+        };
+        if hi_inst.name() != "s_add_u32"
+            || hi_inst.writes.first().map(|w| w.1) != Some(hi_v)
+            || hi_inst.read(Reg::Scc) != Some(lo_scc)
+        {
+            return false;
+        }
+        let Fields::Sop { src, .. } = &hi_inst.fields else {
+            return false;
+        };
+        let [a, b] = src.as_slice() else {
+            return false;
+        };
+        let is_zero = |op: &Operand| self.term(hi_inst, op) == Some(Term::Const(0));
+        *a == Operand::Const(253) && is_zero(b) || *b == Operand::Const(253) && is_zero(a)
+    }
+
+    /// The entry SGPR of `lo = s_add_u32 sN, <offset>` whose carry `hi` is ([`Self::scc_carry`]),
+    /// if `heap_sgprs` places a heap of the kind the load is used as (`res`, `smp`) in `sN` and no
+    /// root parameter holds it: the heap address a waterfall loop adds the first lane's byte
+    /// offset to (`s_add_u32 lo, heap, off` then `s_add_u32 hi, 0, src_scc`), as the title's
+    /// mesh programs load per-lane descriptors (#11). Only for flag-placed SGPRs: in a graphics
+    /// program, an undeclared SGPR is not a heap by that use alone (#11).
+    fn heap_carry(
+        &self,
+        lo: Term,
+        hi: Term,
+        heap_sgprs: &[(u8, RootType)],
+        res: bool,
+        smp: bool,
+    ) -> Option<u8> {
+        let Term::Value(lo_v) = lo else { return None };
+        let (_, terms) = self.sop2(lo_v, &["s_add_u32"])?;
+        terms.into_iter().find_map(|x| {
+            let Term::Value(v) = x else { return None };
+            let Some(Reg::S(n)) = self.inputs[v.0 as usize] else { return None };
+            let kind = heap_sgprs.iter().find(|&&(s, _)| s == n)?.1;
+            let used_as = match (res, smp) {
+                (true, false) => RootType::ResourceHeap,
+                (false, true) => RootType::SamplerHeap,
+                _ => return None,
+            };
+            (kind == used_as && self.param_value(v).is_none() && self.scc_carry(lo, hi, v))
+                .then_some(n)
+        })
+    }
+
+    /// If `t` is an additive expression containing exactly one undeclared entry SGPR (`< 106`,
+    /// not in `layout`) and no declared address base or PC, returns that SGPR's code.
+    fn undeclared_entry_sgpr(&self, t: Term) -> Option<u8> {
+        let mut found: Option<u8> = None;
+        let mut stack = vec![t];
+        let mut seen = Vec::new();
+        while let Some(cur) = stack.pop() {
+            let Term::Value(v) = cur else { continue };
+            if seen.contains(&v) || seen.len() >= 64 {
+                continue;
+            }
+            seen.push(v);
+            if self.inputs[v.0 as usize].is_some() {
+                match self.param_value(v) {
+                    Some((p, 0))
+                        if matches!(
+                            self.layout[p].root,
+                            RootType::Table
+                                | RootType::Descriptor
+                                | RootType::ResourceHeap
+                                | RootType::SamplerHeap
+                        ) =>
+                    {
+                        return None;
+                    }
+                    Some(_) => continue,
+                    None => {
+                        let Some(Reg::S(n)) = self.inputs[v.0 as usize] else {
+                            continue;
+                        };
+                        if n >= 106 || found.is_some() {
+                            return None;
+                        }
+                        found = Some(n);
+                    }
+                }
+                continue;
+            }
+            if self.getpc(v).is_some() {
+                return None;
+            }
+            if let Some((_, [a, b])) = self.sop2(v, &["s_add_u32", "s_add_i32"]) {
+                stack.extend([a, b]);
+            } else if let Some((_, [_, unshifted])) = self.sop2(
+                v,
+                &[
+                    "s_lshl1_add_u32",
+                    "s_lshl2_add_u32",
+                    "s_lshl3_add_u32",
+                    "s_lshl4_add_u32",
+                ],
+            ) {
+                stack.push(unshifted);
+            } else if let Some([a, b]) = self.vadd(v) {
+                stack.extend([a, b]);
+            } else if let Some(lane) = self.first_lane_source(v) {
+                stack.push(self.vorigin(lane));
+            }
+        }
+        found
+    }
+
+    /// Collects `s_load_dword*` and `global_load_dword*` sites feeding descriptor `words`.
+    fn collect_descriptor_loads(
+        &self,
+        words: &[Term],
+        seen: &mut Vec<Value>,
+        out: &mut Vec<Site>,
+    ) {
+        for &w in words {
+            let Term::Value(v) = w else { continue };
+            if seen.contains(&v) || seen.len() >= 256 {
+                continue;
+            }
+            seen.push(v);
+            if let Some((b, i)) = self.phis[v.0 as usize] {
+                let args: Vec<Term> = self.p.blocks[b].phis[i]
+                    .args
+                    .iter()
+                    .map(|&a| self.origin(a))
+                    .collect();
+                self.collect_descriptor_loads(&args, seen, out);
+            } else if let Some((_, a, b)) = self.picked(v) {
+                self.collect_descriptor_loads(&[a, b], seen, out);
+            } else if let Some(lane_v) = self.first_lane_source(v) {
+                let lt = self.lane_term(Term::Value(lane_v));
+                self.collect_lane_descriptor_loads(lt, seen, out);
+            } else if let Some(site) = self.defs[v.0 as usize] {
+                let name = self.inst(site).name();
+                if (name.starts_with("s_load_dword") || name.starts_with("global_load_dword"))
+                    && !out.contains(&site)
+                {
+                    out.push(site);
+                }
+            }
+        }
+    }
+
+    /// Follows per-lane descriptor values (VGPRs from `global_load_dword*`, `v_cndmask_b32`, phis).
+    fn collect_lane_descriptor_loads(
+        &self,
+        t: Term,
+        seen: &mut Vec<Value>,
+        out: &mut Vec<Site>,
+    ) {
+        let Term::Value(v) = self.lane_term(t) else {
+            return;
+        };
+        if seen.contains(&v) || seen.len() >= 256 {
+            return;
+        }
+        seen.push(v);
+        if let Some((b, i)) = self.phis[v.0 as usize] {
+            for &a in &self.p.blocks[b].phis[i].args {
+                self.collect_lane_descriptor_loads(Term::Value(a), seen, out);
+            }
+        } else if let Some((_, a, b)) = self.lane_picked(v) {
+            self.collect_lane_descriptor_loads(a, seen, out);
+            self.collect_lane_descriptor_loads(b, seen, out);
+        } else if let Some(site) = self.defs[v.0 as usize] {
+            let name = self.inst(site).name();
+            if (name.starts_with("s_load_dword") || name.starts_with("global_load_dword"))
+                && !out.contains(&site)
+            {
+                out.push(site);
+            }
+        }
     }
 }
 

@@ -33,7 +33,7 @@
 
 use crate::ShaderError;
 use crate::gfx10::{Fields, Operand};
-use crate::ir::{Exit, Inst, Program, Reg, Value, operand_reads};
+use crate::ir::{Exit, Inst, Phi, Program, Reg, Value, operand_reads};
 use crate::native::{HwStage, NativeProgram, PsInput, StageIo, Usage};
 use crate::resource::Site;
 
@@ -647,6 +647,301 @@ impl Halves<'_> {
             }
         }
         Ok(())
+    }
+}
+
+/// Indexed SSA phi and instruction readers of a [`Program`], built once and shared across entry
+/// SGPR queries ([`PrimMaskUses::is_prim_mask_only`]): scanning every block and instruction per
+/// popped value was quadratic across spilled SGPRs in large pixel shaders.
+pub(crate) struct PrimMaskUses<'a> {
+    wave64: bool,
+    phis: std::collections::HashMap<Value, Vec<&'a Phi>>,
+    insts: std::collections::HashMap<Value, Vec<&'a Inst>>,
+    /// The instruction writing each value.
+    defs: std::collections::HashMap<Value, &'a Inst>,
+    #[cfg(test)]
+    visits: std::cell::Cell<usize>,
+}
+
+/// A lane selector of `op`, masked to the wave size.
+fn lane_of(op: Operand, wave64: bool) -> Option<u32> {
+    crate::resource::lane_of(op).map(|l| l & if wave64 { 63 } else { 31 })
+}
+
+impl<'a> PrimMaskUses<'a> {
+    pub(crate) fn new(p: &'a Program) -> Self {
+        let mut phis: std::collections::HashMap<Value, Vec<&'a Phi>> = Default::default();
+        let mut insts: std::collections::HashMap<Value, Vec<&'a Inst>> = Default::default();
+        let mut defs: std::collections::HashMap<Value, &'a Inst> = Default::default();
+        for block in &p.blocks {
+            for phi in &block.phis {
+                for (i, &arg) in phi.args.iter().enumerate() {
+                    if !phi.args[..i].contains(&arg) {
+                        phis.entry(arg).or_default().push(phi);
+                    }
+                }
+            }
+            for inst in &block.insts {
+                for (i, &(_, val)) in inst.reads.iter().enumerate() {
+                    if !inst.reads[..i].iter().any(|r| r.1 == val) {
+                        insts.entry(val).or_default().push(inst);
+                    }
+                }
+                for &(_, val) in &inst.writes {
+                    defs.insert(val, inst);
+                }
+            }
+        }
+        Self {
+            wave64: p.wave64,
+            phis,
+            insts,
+            defs,
+            #[cfg(test)]
+            visits: Default::default(),
+        }
+    }
+
+    fn phis_of(&self, v: Value) -> &[&'a Phi] {
+        self.phis.get(&v).map_or(&[], Vec::as_slice)
+    }
+
+    fn insts_of(&self, v: Value) -> &[&'a Inst] {
+        self.insts.get(&v).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether `init_v` (a live-in SGPR) flows only through copies / `v_writelane`+`v_readlane`
+    /// spills into `m0`, and every consumer of those `m0` values is `v_interp_*` (or the benign
+    /// `MSG_ORDERED_PS_DONE` sendmsg, which ignores `m0` in hardware).
+    // shortcut: guessed shaders may also mask, shift or extract bits on the way to M0, extend the
+    // recognised scalar operations if a new compiler pattern still uses the value only for M0.
+    pub(crate) fn is_prim_mask_only(&self, init_v: Value, guessed: bool) -> bool {
+        let m0 = crate::ir::M0;
+        let mut scalar_vals: std::collections::HashSet<Value> = Default::default();
+        scalar_vals.insert(init_v);
+        let mut scalar_q = vec![init_v];
+        let mut spilled: std::collections::HashSet<(Value, u32)> = Default::default();
+        let mut spill_q: Vec<(Value, u32)> = Vec::new();
+        let mut m0_vals: std::collections::HashSet<Value> = Default::default();
+        let mut m0_q: Vec<Value> = Vec::new();
+
+        while !scalar_q.is_empty() || !spill_q.is_empty() {
+            while let Some(v) = scalar_q.pop() {
+                for &phi in self.phis_of(v) {
+                    #[cfg(test)]
+                    self.visits.set(self.visits.get() + 1);
+                    // A join of the mask with a value the program made from other data (a load
+                    // into the register after the mask's last use) is the register reused: the
+                    // mask is dead on that path, so the phi's readers read the program's value.
+                    let foreign = |a: &Value| {
+                        self.defs.get(a).is_some_and(|d| {
+                            !d.reads.iter().any(|(_, r)| scalar_vals.contains(r) || spilled.iter().any(|s| s.0 == *r))
+                        })
+                    };
+                    if matches!(phi.reg, Reg::S(_)) && phi.args.iter().any(foreign) {
+                        continue;
+                    }
+                    match phi.reg {
+                        Reg::S(d) if d < 106 => {
+                            if scalar_vals.insert(phi.value) {
+                                scalar_q.push(phi.value);
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+                for &inst in self.insts_of(v) {
+                    #[cfg(test)]
+                    self.visits.set(self.visits.get() + 1);
+                    match (inst.name(), &inst.fields) {
+                        (
+                            name,
+                            Fields::Sop {
+                                dst: Some(Operand::Scalar { code: d, .. }),
+                                src,
+                                ..
+                            },
+                        ) if (name == "s_mov_b32"
+                            && matches!(src.first(), Some(&Operand::Scalar { code: s, .. }) if inst.read(Reg::S(s)) == Some(v)))
+                            || (guessed && matches!(name, "s_and_b32" | "s_or_b32" | "s_lshl_b32" | "s_lshr_b32" | "s_bfe_u32")) =>
+                        {
+                            // The mask bits have no host use, including through SCC.
+                            if let Some(scc) = inst.write(Reg::Scc)
+                                && (!self.phis_of(scc).is_empty()
+                                    || self.insts_of(scc).iter().any(|u| u.read(Reg::Scc) == Some(scc)))
+                            {
+                                return false;
+                            }
+                            let Some(dv) = inst.write(Reg::S(*d)) else {
+                                return false;
+                            };
+                            if *d == m0 {
+                                if m0_vals.insert(dv) {
+                                    m0_q.push(dv);
+                                }
+                            } else if *d < 106 {
+                                if scalar_vals.insert(dv) {
+                                    scalar_q.push(dv);
+                                }
+                            } else {
+                                return false;
+                            }
+                        }
+                        ("v_writelane_b32", Fields::Valu(f))
+                            if matches!(
+                                (f.dst, f.src.as_slice()),
+                                (
+                                    Some(Operand::Vector { .. }),
+                                    [Operand::Scalar { code: s, .. }, _]
+                                ) if inst.read(Reg::S(*s)) == Some(v)
+                            ) =>
+                        {
+                            let Some(Operand::Vector { reg, .. }) = f.dst else {
+                                return false;
+                            };
+                            let Some(lane) = lane_of(f.src[1], self.wave64) else {
+                                return false;
+                            };
+                            let Some(vv) = inst.write(Reg::V(reg)) else {
+                                return false;
+                            };
+                            if spilled.insert((vv, lane)) {
+                                spill_q.push((vv, lane));
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+
+            while let Some((vv, lane)) = spill_q.pop() {
+                for &phi in self.phis_of(vv) {
+                    #[cfg(test)]
+                    self.visits.set(self.visits.get() + 1);
+                    match phi.reg {
+                        Reg::V(_) => {
+                            if spilled.insert((phi.value, lane)) {
+                                spill_q.push((phi.value, lane));
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+                for &inst in self.insts_of(vv) {
+                    #[cfg(test)]
+                    self.visits.set(self.visits.get() + 1);
+                    match (inst.name(), &inst.fields) {
+                        ("v_readlane_b32", Fields::Valu(f))
+                            if matches!(
+                                (f.dst, f.src.as_slice()),
+                                (
+                                    Some(Operand::Scalar { .. }),
+                                    [Operand::Vector { reg, .. }, _]
+                                ) if inst.read(Reg::V(*reg)) == Some(vv)
+                            ) =>
+                        {
+                            let Some(read_lane) = lane_of(f.src[1], self.wave64) else {
+                                return false;
+                            };
+                            if read_lane == lane {
+                                let Some(Operand::Scalar { code: d, .. }) = f.dst else {
+                                    return false;
+                                };
+                                let Some(dv) = inst.write(Reg::S(d)) else {
+                                    return false;
+                                };
+                                if d == m0 {
+                                    if m0_vals.insert(dv) {
+                                        m0_q.push(dv);
+                                    }
+                                } else if d < 106 {
+                                    if scalar_vals.insert(dv) {
+                                        scalar_q.push(dv);
+                                    }
+                                } else {
+                                    return false;
+                                }
+                            }
+                        }
+                        ("v_writelane_b32", Fields::Valu(f))
+                            if matches!(f.dst, Some(Operand::Vector { reg, .. }) if inst.read(Reg::V(reg)) == Some(vv)) =>
+                        {
+                            let Some(Operand::Vector { reg, .. }) = f.dst else {
+                                return false;
+                            };
+                            let Some(write_lane) = f.src.get(1).and_then(|o| lane_of(*o, self.wave64)) else {
+                                return false;
+                            };
+                            if write_lane != lane {
+                                let Some(nv) = inst.write(Reg::V(reg)) else {
+                                    return false;
+                                };
+                                if spilled.insert((nv, lane)) {
+                                    spill_q.push((nv, lane));
+                                }
+                            }
+                        }
+                        _ => {
+                            // Allow a full overwrite of the spill VGPR where `vv` is only read
+                            // as the IR's implicit old-value tie.
+                            let tie_only = inst
+                                .reads
+                                .iter()
+                                .filter(|r| r.1 == vv)
+                                .all(|(r, _)| inst.write(*r).is_some())
+                                && !match &inst.fields {
+                                    Fields::Valu(f) => f.src.iter().any(|s| {
+                                        matches!(*s, Operand::Vector { reg, dwords }
+                                            if (0..dwords).any(|k| inst.read(Reg::V(reg + k)) == Some(vv)))
+                                    }),
+                                    _ => true,
+                                };
+                            if !tie_only {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if m0_vals.is_empty() {
+            return false;
+        }
+        while let Some(mv) = m0_q.pop() {
+            for &phi in self.phis_of(mv) {
+                #[cfg(test)]
+                self.visits.set(self.visits.get() + 1);
+                if phi.reg == Reg::S(m0) {
+                    if m0_vals.insert(phi.value) {
+                        m0_q.push(phi.value);
+                    }
+                } else {
+                    return false;
+                }
+            }
+        }
+        let mut saw_interp = false;
+        for &mv in &m0_vals {
+            for &inst in self.insts_of(mv) {
+                #[cfg(test)]
+                self.visits.set(self.visits.get() + 1);
+                if matches!(inst.fields, Fields::Vintrp { .. }) || inst.name().starts_with("v_interp_")
+                {
+                    saw_interp = true;
+                } else if matches!(
+                    inst.fields,
+                    Fields::Sopp { imm }
+                        if matches!(inst.name(), "s_sendmsg" | "s_sendmsghalt") && imm & 0xF == 7
+                ) {
+                    // `MSG_ORDERED_PS_DONE` ignores `m0` in hardware (`ir.rs` adds `m0` read for
+                    // all `s_sendmsg`).
+                } else {
+                    return false;
+                }
+            }
+        }
+        saw_interp
     }
 }
 
