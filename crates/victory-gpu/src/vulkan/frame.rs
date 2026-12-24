@@ -20656,6 +20656,48 @@ fn note_storage_contents(
                                 images.push(made);
                                 filled += 1;
                                 resolved = how;
+                                // The shader indexes the heap with the title's root constant, and
+                                // this title sets no root constants at all, so the index reads
+                                // zero. The first entry that resolves is therefore written at
+                                // element zero as well -- the first entry that resolves, not the
+                                // table's first entry, which is not always the descriptor the
+                                // shader is after.
+                                if first != 0 && cap > 0 && filled == 1 {
+                                    let Some((address, _, how)) =
+                                        heap_entry_buffer(read, resources, entry)
+                                    else {
+                                        continue;
+                                    };
+                                    let Some((id, resource)) = containing_id(resources, address)
+                                    else {
+                                        continue;
+                                    };
+                                    let Ok(made) = (unsafe { self.texture(device, memory, resource) })
+                                    else {
+                                        continue;
+                                    };
+                                    image_infos.push(
+                                        vk::DescriptorImageInfo::default()
+                                            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                                            .image_view(made.view)
+                                            .sampler(made.sampler),
+                                    );
+                                    kinds.push((
+                                        index,
+                                        binding.binding,
+                                        vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                                        0,
+                                    ));
+                                    sampled.push((
+                                        index as u32,
+                                        binding.binding,
+                                        id,
+                                        vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                                    ));
+                                    images.push(made);
+                                    filled += 1;
+                                    resolved = how;
+                                }
                                 continue;
                             }
                             let size = bytes.clamp(16, 0x10000);
@@ -20714,34 +20756,6 @@ fn note_storage_contents(
                         // goes in at element zero as well: the draw reads the
                         // descriptor its table names whether the index is the
                         // table's own or zero.
-                        if images_here && first != 0 && cap > 0 {
-                            if let Some((address, _, how)) = heap_entry_buffer(read, resources, table)
-                                && let Some((id, resource)) = containing_id(resources, address)
-                                && let Ok(made) = (unsafe { self.texture(device, memory, resource) })
-                            {
-                                image_infos.push(
-                                    vk::DescriptorImageInfo::default()
-                                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                                        .image_view(made.view)
-                                        .sampler(made.sampler),
-                                );
-                                kinds.push((
-                                    index,
-                                    binding.binding,
-                                    vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                                    0,
-                                ));
-                                sampled.push((
-                                    index as u32,
-                                    binding.binding,
-                                    id,
-                                    vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                                ));
-                                images.push(made);
-                                filled += 1;
-                                resolved = how;
-                            }
-                        }
                         if !images_here && first != 0 && cap > 0 {
                             let entry = table;
                             if let Some((address, bytes, how)) = heap_entry_buffer(read, resources, entry) {
@@ -25652,7 +25666,13 @@ fn heap_array_cap(table: Option<u64>) -> u32 {
             .min(heap.descriptors),
         None => heaps.iter().map(|heap| heap.descriptors).max().unwrap_or(0),
     };
-    want.min(HEAP_CAP_MAX).min(u64::from(u32::MAX)) as u32
+    // The clamp must never cut the array below the table it was sized for: a constant here is
+    // wrong the first time a title's heap is larger than it, and this one's was — the table's
+    // index reached 1228533 against a cap of 1048576, so `entries` came out zero and the array
+    // could not reach the table at all. The bound is the table's own extent, and `HEAP_CAP_MAX`
+    // only applies when nothing named a table.
+    let ceiling = if table.is_some() { u64::from(u32::MAX) } else { HEAP_CAP_MAX };
+    want.min(ceiling).min(u64::from(u32::MAX)) as u32
 }
 
 /// The buffer a heap entry names, and how it was resolved.
