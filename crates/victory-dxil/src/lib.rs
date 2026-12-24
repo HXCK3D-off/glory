@@ -135,6 +135,31 @@ pub fn version() -> (u32, u32, u32) {
     (major, minor, patch)
 }
 
+/// The converter's own messages, forwarded to the log.
+///
+/// `dxil-spirv` reports why it refused a program through a thread-local
+/// callback; without one its message goes to a tag the window does not
+/// capture, and a refusal reads as a bare `code -2`.
+unsafe extern "C" fn converter_log(
+    _userdata: *mut std::ffi::c_void,
+    level: ffi::dxil_spv_log_level,
+    message: *const std::os::raw::c_char,
+) {
+    if message.is_null() {
+        return;
+    }
+    let text = unsafe { std::ffi::CStr::from_ptr(message) }.to_string_lossy();
+    let text = text.trim_end();
+    if level >= ffi::dxil_spv_log_level_DXIL_SPV_LOG_LEVEL_ERROR {
+        tracing::error!(target: "dxil_spirv", "{}", text);
+    } else {
+        tracing::warn!(target: "dxil_spirv", "{}", text);
+    }
+    if std::env::var_os("VICTORY_DXIL_LOG").is_some() {
+        eprintln!("dxil-spirv: {text}");
+    }
+}
+
 /// Translates one DXIL container — the DXBC container `dxc -Fo` writes, with
 /// its `DXIL` part — into the SPIR-V module for its stage.
 pub fn translate(container: &[u8]) -> Result<Translation> {
@@ -146,6 +171,10 @@ pub fn translate(container: &[u8]) -> Result<Translation> {
     // its guard in declaration order, so the converter releases before the
     // parsed blob it points into.
     unsafe {
+        // The converter says why it refused a program through a thread-local
+        // callback; without one its message goes to a tag the window does not
+        // capture, and a refusal reads as a bare `code -2`.
+        ffi::dxil_spv_set_thread_log_callback(Some(converter_log), std::ptr::null_mut());
         let mut blob = std::ptr::null_mut();
         check(
             ffi::dxil_spv_parse_dxil_blob(container.as_ptr().cast(), container.len(), &mut blob),
