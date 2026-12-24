@@ -3834,6 +3834,10 @@ struct Built {
     /// `element -> location`, as the pipeline was built: the state's declaration on the left and
     /// what this host handed the driver on the right.
     input_map: Vec<String>,
+    /// The vertex buffer strides this pipeline was built with, by slot. A Vulkan pipeline bakes
+    /// the stride in, and a guessed vertex stage's stride is the bound vertex buffer's
+    /// (`IASetVertexBuffers`), so a state drawn with another stride has to be built again.
+    strides: Vec<(u32, u32)>,
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
     /// The storage slots this set filled, by `(set, binding)`: what a later `VICTORY_RESOURCE_BUFFERS` bind re-points
@@ -9536,11 +9540,20 @@ fn note_storage_contents(
         // draw, so the table is the cache and the build is the cost of the first
         // frame that names a state.
         let mut wanted: Vec<u64> = Vec::new();
+        // The strides the vertex buffers are bound with now: a pipeline built with another set
+        // has to be built again, because the stride is baked into it.
+        let strides_now: Vec<(u32, u32)> = vertex_views
+            .iter()
+            .map(|(slot, _, _, stride)| (*slot, *stride as u32))
+            .collect();
         for pending in &draws {
             if let Some(key) = pending.state
-                && !self.pipelines.contains_key(&key)
                 && !self.failed_states.contains_key(&key)
                 && !wanted.contains(&key)
+                && self
+                    .pipelines
+                    .get(&key)
+                    .is_none_or(|made| made.strides != strides_now)
             {
                 wanted.push(key);
             }
@@ -16599,6 +16612,11 @@ fn note_storage_contents(
         let state = Description { bytes: description };
         let (vertex_at, vertex_len) = state.vertex();
         let (pixel_at, pixel_len) = state.pixel();
+        let pieces = if crate::switch::on("VICTORY_GUESS_GRAPHICS") {
+            console_pieces(description, read)
+        } else {
+            None
+        };
         static HEADERS: AtomicU64 = AtomicU64::new(0);
         if HEADERS.fetch_add(1, Ordering::Relaxed) < 4 {
             // The offsets below are the ones this host assumes. The description's own
@@ -17220,6 +17238,36 @@ fn note_storage_contents(
                 attributes = built;
             }
         }
+        // A guessed vertex stage fetches its own vertices: its signature's inputs are
+        // `VB<kind><n>` of index `slot << 16 | offset`, and the host maps each to the stream of
+        // its slot. The stride is the bound vertex buffer's, which is why the pipeline cache is
+        // keyed on the strides as well as the state.
+        if attributes.is_empty()
+            && let Some((vertex, _)) = &pieces
+            && let Some((built, extents)) =
+                vertex_fetch_layout(&victory_shader::emit::input_signature(vertex))
+        {
+            static GUESSED: AtomicU64 = AtomicU64::new(0);
+            if GUESSED.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::info!(
+                    state = format_args!("0x{key:x}"),
+                    attributes = built.len(),
+                    slots = ?extents.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(),
+                    strides = ?extents
+                        .iter()
+                        .map(|(slot, _)| (slot, view_strides.get(slot).copied()))
+                        .collect::<Vec<_>>(),
+                    "vertex-fetch: the layout a guessed vertex stage's own signature names"
+                );
+            }
+            attributes = built;
+            for (slot, extent) in extents {
+                let entry = needed.entry(slot).or_insert(0);
+                if extent > *entry {
+                    *entry = extent;
+                }
+            }
+        }
         let mut bindings: Vec<vk::VertexInputBindingDescription> = Vec::new();
         let mut slots: Vec<u32> = needed.keys().copied().collect();
         slots.sort_unstable();
@@ -17395,11 +17443,6 @@ fn note_storage_contents(
         // (pointer, size) pairs from +0x08. When it is one, the programs are the pieces of its
         // first slot, and a container is synthesized for each stage from the code and metadata
         // ([`console_pieces`]). `VICTORY_GUESS_GRAPHICS=0` turns that off.
-        let pieces = if crate::switch::on("VICTORY_GUESS_GRAPHICS") {
-            console_pieces(description, read)
-        } else {
-            None
-        };
         let (vertex, pixel) = match &pieces {
             Some((vertex, pixel)) => {
                 static PIECES: AtomicU64 = AtomicU64::new(0);
@@ -22975,6 +23018,10 @@ fn note_storage_contents(
         }
         let built = Built {
             input_map,
+            strides: vertex_views
+                .iter()
+                .map(|(slot, _, _, stride)| (*slot, *stride as u32))
+                .collect(),
             pipeline,
             layout: layouts.pipeline,
             push_constants: layouts.push_constants,
@@ -26748,6 +26795,95 @@ fn by_address<'a>(resources: &'a HashMap<u64, Resource>, address: u64) -> Option
 /// `R8G8B8A8_SRGB` (`D24_UNORM_S8_UINT`), 49 `R8_UNORM` (`R8G8_UNORM`) and 88
 /// `B8G8R8A8_UNORM` (`B8G8R8X8_UNORM`) — every one of them a wrong number fed to a
 /// vertex element, not a naming quibble. The unit test below pins all of them.
+/// A guessed vertex semantic `VB<tag><n>` as its DXGI format number (the reference project's
+/// `guessed_vertex_format`): the tag is the format family and `n` the channel count. `T4`
+/// (`Snorm1010102`) has no PC DXGI number and is 0 here, which [`format_of`] does not know.
+fn guessed_vertex_format(name: &str) -> Option<u32> {
+    let [b'V', b'B', tag, ch] = name.as_bytes() else {
+        return None;
+    };
+    Some(match (tag, ch) {
+        (b'F', b'1') => 41,
+        (b'F', b'2') => 16,
+        (b'F', b'3') => 6,
+        (b'F', b'4') => 2,
+        (b'U', b'1') => 42,
+        (b'U', b'2') => 17,
+        (b'U', b'3') => 7,
+        (b'U', b'4') => 3,
+        (b'I', b'1') => 43,
+        (b'I', b'2') => 18,
+        (b'I', b'3') => 8,
+        (b'I', b'4') => 4,
+        (b'H', b'1') => 54,
+        (b'H', b'2') => 34,
+        (b'H', b'4') => 10,
+        (b'M', b'1') => 56,
+        (b'M', b'2') => 35,
+        (b'M', b'4') => 11,
+        (b'S', b'1') => 58,
+        (b'S', b'2') => 37,
+        (b'S', b'4') => 13,
+        (b'W', b'1') => 57,
+        (b'W', b'2') => 36,
+        (b'W', b'4') => 12,
+        (b'K', b'1') => 59,
+        (b'K', b'2') => 38,
+        (b'K', b'4') => 14,
+        (b'N', b'1') => 61,
+        (b'N', b'2') => 49,
+        (b'N', b'4') => 28,
+        (b'Q', b'1') => 63,
+        (b'Q', b'2') => 51,
+        (b'Q', b'4') => 31,
+        (b'B', b'1') => 62,
+        (b'B', b'2') => 50,
+        (b'B', b'4') => 30,
+        (b'C', b'1') => 64,
+        (b'C', b'2') => 52,
+        (b'C', b'4') => 32,
+        (b'P', b'4') => 24,
+        (b'T', b'4') => 0,
+        (b'G', b'3') => 26,
+        _ => return None,
+    })
+}
+
+/// The vertex input layout a guessed vertex stage's `VB<kind><n>` signature names: each
+/// element's binding is its slot (the index's high half), its offset the low half, and its
+/// format the kind and channel count. Returns the attributes and each slot's packed extent,
+/// which is the stride when the title bound none. `None` when the signature names no such
+/// element.
+///
+/// The stride a slot really has is the bound vertex buffer's (`IASetVertexBuffers`), which a
+/// Vulkan pipeline bakes in: [`crate::vulkan::frame`]'s pipeline cache is keyed on the strides
+/// for that reason.
+fn vertex_fetch_layout(signature: &[(String, u32)]) -> Option<(Vec<vk::VertexInputAttributeDescription>, Vec<(u32, u32)>)> {
+    let mut attributes = Vec::new();
+    let mut extents: Vec<(u32, u32)> = Vec::new();
+    for (location, (name, index)) in signature.iter().enumerate() {
+        let Some(format) = guessed_vertex_format(name).and_then(format_of) else {
+            continue;
+        };
+        let slot = index >> 16;
+        let offset = index & 0xFFFF;
+        attributes.push(
+            vk::VertexInputAttributeDescription::default()
+                .location(location as u32)
+                .binding(slot)
+                .format(format)
+                .offset(offset),
+        );
+        let width = dxgi_element_bytes(guessed_vertex_format(name).unwrap_or(0)) as u32;
+        let end = offset.saturating_add(width);
+        match extents.iter_mut().find(|(s, _)| *s == slot) {
+            Some((_, extent)) => *extent = (*extent).max(end),
+            None => extents.push((slot, end)),
+        }
+    }
+    (!attributes.is_empty()).then_some((attributes, extents))
+}
+
 pub fn format_of(format: u32) -> Option<vk::Format> {
     Some(match format {
         2 => vk::Format::R32G32B32A32_SFLOAT,  // R32G32B32A32_FLOAT

@@ -337,6 +337,10 @@ pub struct HostShader {
     pub stage: HwStage,
     /// The DXIL container, hashed as D3D12 expects.
     pub dxil: Vec<u8>,
+    /// The input signature's elements: each semantic's name and its index. A guessed vertex
+    /// stage's fetches are `VB<kind><n>` of index `slot << 16 | offset`, which the host maps to
+    /// the stream of that slot.
+    pub inputs: Vec<(String, u32)>,
     /// The user-data dwords the shader reads.
     pub user_data: Vec<UserData>,
     /// Immediate samplers: the four sampler words of `s<n>`.
@@ -874,6 +878,7 @@ fn emit_program(
     let shader = HostShader {
         stage: native.stage,
         dxil: l.dxil,
+        inputs: l.inputs,
         user_data: l.user_data,
         static_samplers: l
             .samplers
@@ -955,6 +960,21 @@ fn vertex_output_interpolation(
         }
     }
     Ok(())
+}
+
+/// The input signature's elements of a container: each semantic's name and its index. A guessed
+/// vertex stage's fetches are `VB<kind><n>` of index `slot << 16 | offset`, which the host maps
+/// to the stream of that slot; empty for a container with no `ISG1` part.
+pub fn input_signature(container: &[u8]) -> Vec<(String, u32)> {
+    let Ok(c) = Container::parse(container) else {
+        return Vec::new();
+    };
+    let Some(part) = c.part(FourCC::ISG1) else {
+        return Vec::new();
+    };
+    signature(part.data)
+        .map(|rows| rows.into_iter().map(|e| (e.name, e.index)).collect())
+        .unwrap_or_default()
 }
 
 /// The rows of an `ISG1`/`OSG1` part.
@@ -1665,6 +1685,7 @@ mod tests {
             }
         };
         let ps = super::HostShader {
+            inputs: Vec::new(),
             stage: crate::HwStage::Ps,
             dxil: constant_color(),
             user_data: Vec::new(),
@@ -1677,6 +1698,7 @@ mod tests {
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
+                inputs: Vec::new(),
                 stage,
                 dxil: std::fs::read(p).unwrap(),
                 user_data: Vec::new(),
@@ -2286,6 +2308,7 @@ mod tests {
             return;
         };
         let cs = super::HostShader {
+            inputs: Vec::new(),
             stage: super::HwStage::Cs,
             dxil,
             user_data: l.user_data,
@@ -2439,6 +2462,7 @@ mod tests {
         #[cfg(windows)]
         if let Ok(host) = super::host::Host::new(false) {
             let cs = super::HostShader {
+                inputs: Vec::new(),
                 stage: super::HwStage::Cs,
                 dxil,
                 user_data: l.user_data,
@@ -2855,6 +2879,7 @@ mod barycentric_tests {
         }
         s.m.terminate(s.entry, Term::Ret);
         let vs = HostShader {
+            inputs: Vec::new(),
             stage: HwStage::Vs,
             dxil: s.finish(),
             user_data: Vec::new(),

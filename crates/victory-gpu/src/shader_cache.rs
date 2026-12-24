@@ -176,7 +176,7 @@ fn cached(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -267,6 +267,14 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    // The input signature's names and indices: a guessed vertex stage's `VB<kind><n>` fetches
+    // carry their slot and byte offset here, and the host's vertex layout is built from them.
+    word(&mut out, s.inputs.len() as u32);
+    for (name, index) in &s.inputs {
+        word(&mut out, name.len() as u32);
+        out.extend(name.as_bytes());
+        word(&mut out, *index);
+    }
     out
 }
 
@@ -335,9 +343,17 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let n = r.word()? as usize;
+    let mut inputs = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        let len = r.word()? as usize;
+        let name = String::from_utf8(r.take(len)?.to_vec()).ok()?;
+        inputs.push((name, r.word()?));
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
+        inputs,
         user_data,
         samplers,
         static_samplers,
@@ -354,6 +370,7 @@ mod tests {
 
     fn shader() -> HostShader {
         HostShader {
+            inputs: Vec::new(),
             stage: HwStage::Ps,
             dxil: b"DXBC and the rest".to_vec(),
             user_data: vec![UserData {

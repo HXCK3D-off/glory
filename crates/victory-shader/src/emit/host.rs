@@ -599,6 +599,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         .collect();
     s.m.terminate(b, Term::Ret);
     HostShader {
+        inputs: Vec::new(),
         stage: if pixel {
             crate::native::HwStage::Ps
         } else {
