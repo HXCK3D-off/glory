@@ -17259,7 +17259,7 @@ fn note_storage_contents(
         // container's `ISG1` is empty, and the `VB<kind><n>` elements are what the lowering
         // declared when it turned each vertex buffer table load into a stage-in.
         if attributes.is_empty()
-            && let Some((vertex, _)) = &pieces
+            && let Some((vertex, _, _)) = &pieces
             && let Ok(host) = victory_shader::emit::translate(vertex)
             && let Some((built, extents)) = vertex_fetch_layout(&host.inputs)
         {
@@ -17460,7 +17460,7 @@ fn note_storage_contents(
         // first slot, and a container is synthesized for each stage from the code and metadata
         // ([`console_pieces`]). `VICTORY_GUESS_GRAPHICS=0` turns that off.
         let (vertex, pixel) = match &pieces {
-            Some((vertex, pixel)) => {
+            Some((vertex, pixel, _)) => {
                 static PIECES: AtomicU64 = AtomicU64::new(0);
                 if PIECES.fetch_add(1, Ordering::Relaxed) < 8 {
                     tracing::info!(
@@ -19652,7 +19652,36 @@ fn note_storage_contents(
                 );
             }
         }
-        if let Some(blend) = state.blend(0) {
+        // A console description carries no `D3D12_BLEND_DESC`, so `state.blend` reads garbage for
+        // it; the eight `CB_BLEND<n>_CONTROL` registers of its register image are where the
+        // console's blend actually is. The reference's account of the account picker says the
+        // text pipelines "write the vertex colour unmultiplied and the atlas coverage in alpha,
+        // so they need blending: guessed pipelines had none, and every glyph quad wrote a solid
+        // box into the UI target's colour while its alpha held the right glyph".
+        let console_blend = pieces.as_ref().and_then(|(_, _, blend)| *blend).map(|targets| targets[0]);
+        if let Some(blend) = console_blend.map(|control| pipeline::D3d12Blend {
+            enable: control.enable,
+            source_colour: control.source_colour,
+            destination_colour: control.destination_colour,
+            operation_colour: control.operation_colour,
+            source_alpha: control.source_alpha,
+            destination_alpha: control.destination_alpha,
+            operation_alpha: control.operation_alpha,
+        }) {
+            pipeline_state.targets[0].blend = pipeline::Blend::d3d12(blend).unwrap_or(Output::opaque(formats[0]).blend);
+            pipeline_state.targets[0].blend.enable = blend.enable;
+            static CONSOLE_BLEND: AtomicU64 = AtomicU64::new(0);
+            if CONSOLE_BLEND.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(
+                    state = format_args!("0x{key:x}"),
+                    enable = blend.enable,
+                    source = blend.source_colour,
+                    destination = blend.destination_colour,
+                    operation = blend.operation_colour,
+                    "blend: the console's own CB_BLEND0_CONTROL, decoded from the register image"
+                );
+            }
+        } else if let Some(blend) = state.blend(0) {
             pipeline_state.targets[0].blend = pipeline::Blend::d3d12(blend).unwrap_or(Output::opaque(formats[0]).blend);
             pipeline_state.targets[0].blend.enable = blend.enable;
         }
@@ -24819,7 +24848,7 @@ pub struct Summary {
 fn console_pieces(
     description: &[u8],
     read: &dyn Fn(u64, &mut [u8]) -> bool,
-) -> Option<(Vec<u8>, Vec<u8>)> {
+) -> Option<(Vec<u8>, Vec<u8>, Option<[victory_shader::emit::graphics::BlendControl; 8]>)> {
     let quad = |at: usize| -> u64 {
         description
             .get(at..at + 8)
@@ -24848,6 +24877,10 @@ fn console_pieces(
     let image = piece(0)?;
     let ps_input = victory_shader::emit::graphics::ps_input_ena(&image);
     let ps_user_sgprs = victory_shader::emit::graphics::ps_user_sgprs(&image);
+    // The eight `CB_BLEND<n>_CONTROL` registers of the same image. A console description carries
+    // no `D3D12_BLEND_DESC`, so `Description::blend` reads garbage for it; the register image is
+    // where the console's blend actually is.
+    let blend = victory_shader::emit::graphics::blend_targets(&image);
     let container = |stage, code: &[u8], meta: &[u8]| {
         victory_shader::emit::graphics::container_with_root(
             stage, code, meta, ps_input, ps_user_sgprs, None,
@@ -24876,7 +24909,7 @@ fn console_pieces(
             let _ = std::fs::write(dir.join(format!("pieces-{n:03}-{name}.bin")), bytes);
         }
     }
-    Some((vertex, pixel))
+    Some((vertex, pixel, blend))
 }
 
 pub struct Description<'a> {
@@ -26985,6 +27018,15 @@ pub fn format_of(format: u32) -> Option<vk::Format> {
         45 => vk::Format::D24_UNORM_S8_UINT,   // D24_UNORM_S8_UINT
         49 => vk::Format::R8G8_UNORM,          // R8G8_UNORM
         54 => vk::Format::R16_SFLOAT,          // R16_FLOAT
+        // The menu formats, from `d3d12_xs.h` (Scarlett): 56 is `R16_UNORM` (:269), 61 is
+        // `R8_UNORM` (:273) and 65 is `A8_UNORM` (:277). The account picker's UI atlas is a
+        // 2048x2048 `A8_UNORM`, and a target of a format this table does not know cannot be made
+        // at all, so the pixel stage that samples it reads zero. Vulkan has no `A8_UNORM`: the
+        // reference's atlas reached its host as a single-channel 8-bit texture, which is
+        // `R8_UNORM` here.
+        56 => vk::Format::R16_UNORM,           // R16_UNORM
+        61 => vk::Format::R8_UNORM,            // R8_UNORM
+        65 => vk::Format::R8_UNORM,            // A8_UNORM (no Vulkan spelling)
         87 => vk::Format::B8G8R8A8_UNORM,      // B8G8R8A8_UNORM
         // ash 0.38 has no B8G8R8X8 constant; VK_FORMAT_B8G8R8X8_UNORM is 51.
         88 => vk::Format::from_raw(51),        // B8G8R8X8_UNORM
@@ -27095,9 +27137,10 @@ mod format_numbers {
     /// packed formats here would be a wrong number, not a fallback.
     #[test]
     fn the_unnamed_numbers_stay_unnamed() {
-        for number in [
-            0u32, 1, 9, 27, 33, 35, 36, 48, 50, 53, 55, 56, 89, 90, 92, 116,
-        ] {
+        // 56 left this list when the menu formats were added: `d3d12_xs.h` names it
+        // `DXGI_FORMAT_R16_UNORM` at :269, unambiguously, and the account picker's UI atlas needs
+        // the single-channel formats this table was refusing.
+        for number in [0u32, 1, 9, 27, 33, 35, 36, 48, 50, 53, 55, 89, 90, 92, 116] {
             assert_eq!(
                 format_of(number),
                 None,
