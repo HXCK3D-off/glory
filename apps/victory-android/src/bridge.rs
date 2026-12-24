@@ -414,6 +414,10 @@ fn record_pipeline(handle: u64, description: *const u8, bytes: u32, kind: Pipeli
     // for the duration of that call. This is the one place in the port where "read it now or lose it" is literal.
     let reader = read_guest as fn(u64, &mut [u8]) -> bool;
     let layout = victory_gpu::vulkan::frame::snapshot_layout(&text, kind, &reader).unwrap_or_default();
+    // The shader containers the state names are copied here for the same reason the layout is: the title frees or
+    // reuses them after the create call, and a rebuild that re-reads them from guest memory reads whatever is there
+    // now. One window showed a state's own 1100-byte vertex container turn into UTF-16 text on the rebuild.
+    let containers = victory_gpu::vulkan::frame::snapshot_containers(&text, kind, &reader);
     // The semantic names, read here because here is the only place they are valid. The title's
     // `SemanticName` is an `LPCSTR` it owns and only promises for the duration of this call, and
     // the port binds the layout's element **index** to the shader's location because it never read
@@ -482,7 +486,7 @@ fn record_pipeline(handle: u64, description: *const u8, bytes: u32, kind: Pipeli
     pending_pipelines()
         .lock()
         .unwrap()
-        .push((handle, PipelineState { bytes: text, kind, layout }));
+        .push((handle, PipelineState { bytes: text, kind, layout, containers }));
     TABLE_VERSION.fetch_add(1, Ordering::Release);
 }
 

@@ -1887,6 +1887,53 @@ pub fn snapshot_layout(bytes: &[u8], kind: PipelineKind, read: Reader<'_>) -> Op
     Some(out)
 }
 
+/// Copies the shader containers a state names, and does it **now**.
+///
+/// `CreatePipelineState` promises the stream, description and record it is handed are valid only for the duration of
+/// the call, and the title frees or reuses the containers they point at afterwards. This host used to re-read them
+/// from guest memory at build time, which is fine until a rebuild: the window showed a state's own 1100-byte vertex
+/// container turning into UTF-16 text between the first build and the rebuild, and the stand-in colour covering the
+/// frame. The snapshot is keyed by the pointer the state holds, so the build can find the bytes the title meant.
+pub fn snapshot_containers(bytes: &[u8], kind: PipelineKind, read: Reader<'_>) -> Vec<(u64, Vec<u8>)> {
+    let description = match kind {
+        PipelineKind::Stream => unsafe { stream_description(bytes, read) }.ok(),
+        PipelineKind::Description | PipelineKind::Record => Some(bytes.to_vec()),
+        PipelineKind::Unknown => None,
+    };
+    let Some(description) = description else {
+        return Vec::new();
+    };
+    let offsets: Vec<usize> = match kind {
+        PipelineKind::Record => (0..13).map(|index| 0x08 + index * 16).collect(),
+        _ => vec![0x08, 0x18, 0x28, 0x38, 0x48],
+    };
+    let mut out: Vec<(u64, Vec<u8>)> = Vec::new();
+    for offset in offsets {
+        if offset + 16 > description.len() {
+            continue;
+        }
+        let at = u64::from_le_bytes(description[offset..offset + 8].try_into().expect("eight bytes"));
+        let len = u64::from_le_bytes(description[offset + 8..offset + 16].try_into().expect("eight bytes"));
+        if at <= 0x10000 || len < 0x40 || len > 0x100_000 {
+            continue;
+        }
+        if out.iter().any(|(seen, _)| *seen == at) {
+            continue;
+        }
+        let mut buffer = vec![0u8; len as usize];
+        if !read(at, &mut buffer) {
+            continue;
+        }
+        let dxbc = buffer.starts_with(b"DXBC");
+        let parses = victory_shader::container_digest(&buffer).is_some();
+        let console = victory_shader::carries_console_code(&buffer);
+        if dxbc || parses || console {
+            out.push((at, buffer));
+        }
+    }
+    out
+}
+
 /// The semantic each element carries, in layout order: `(name, semantic index)`. Empty when the
 /// snapshot predates the name being copied, which is a fallback the caller must print rather than
 /// assume away.
@@ -2007,6 +2054,12 @@ pub struct PipelineState {
     /// The input-layout element array this state's description pointed at, copied while the title's create call was
     /// still on the stack. Empty when the state names no layout this host can find. See `snapshot_layout`.
     pub layout: Vec<u8>,
+    /// The shader containers this state's stream, description or record named, copied while the title's create call
+    /// was still on the stack, keyed by the pointer the state holds. The title frees or reuses those blobs after
+    /// creating the pipeline, so a rebuild that re-reads them from guest memory reads whatever is there now — the
+    /// window that showed a state's own program turning into UTF-16 text and its stand-in colour covering the
+    /// frame. See `snapshot_containers`.
+    pub containers: Vec<(u64, Vec<u8>)>,
 }
 
 /// Which of the two forms a pipeline blob arrived in.
@@ -17476,10 +17529,28 @@ fn note_storage_contents(
                 }
                 (&vertex[..], &pixel[..])
             }
-            None => (
-                unsafe { guest(vertex_at, vertex_len) }?,
-                unsafe { guest(pixel_at, pixel_len) }?,
-            ),
+            None => {
+                // The containers the state names were copied while the title's create call was still on the stack.
+                // A rebuild that re-reads them from guest memory reads whatever the title left there: one window
+                // showed a state's own 1100-byte vertex container turn into UTF-16 text between the first build
+                // and the rebuild, and the stand-in colour cover the frame.
+                let snapshot = |at: u64| -> Option<&[u8]> {
+                    pipeline
+                        .containers
+                        .iter()
+                        .find(|(pointer, _)| *pointer == at)
+                        .map(|(_, bytes)| &bytes[..])
+                };
+                let vertex = match snapshot(vertex_at) {
+                    Some(bytes) => bytes,
+                    None => unsafe { guest(vertex_at, vertex_len) }?,
+                };
+                let pixel = match snapshot(pixel_at) {
+                    Some(bytes) => bytes,
+                    None => unsafe { guest(pixel_at, pixel_len) }?,
+                };
+                (vertex, pixel)
+            }
         };
         // For the states created from the title's cached record, the two slots
         // above are not its programs: the payload's pairs are shader objects, and
@@ -17626,8 +17697,19 @@ fn note_storage_contents(
                 if skip != "container" && (skip == "empty" || skip == "low address" || skip == "short") {
                     continue;
                 }
-                let Ok(bytes) = (unsafe { guest(at, len) }) else {
-                    continue;
+                let bytes = match pipeline
+                    .containers
+                    .iter()
+                    .find(|(pointer, _)| *pointer == at)
+                    .map(|(_, bytes)| &bytes[..])
+                {
+                    Some(bytes) => bytes,
+                    None => {
+                        let Ok(bytes) = (unsafe { guest(at, len) }) else {
+                            continue;
+                        };
+                        bytes
+                    }
                 };
                 // A pair whose head is not `DXBC` can still be a container this host
                 // reads - one whose parts are laid out differently, or one carrying
@@ -20612,7 +20694,11 @@ fn note_storage_contents(
                         super::reflect::Kind::SampledImage
                             | super::reflect::Kind::CombinedImageSampler
                     );
-                    if binding.kind == super::reflect::Kind::UniformBuffer || images_here {
+                    // A texel-buffer heap is the same table read as buffer SRVs: the UI draw's vertex
+                    // stage declares `set2:b3(SampledTexelBuffer)` and its vertices come from the heap,
+                    // so the arm that only handled constants and images left it with no address to read.
+                    let texel_here = matches!(binding.kind, super::reflect::Kind::SampledTexelBuffer);
+                    if binding.kind == super::reflect::Kind::UniformBuffer || images_here || texel_here {
                         if let Some(table) = table {
                             if let Some((heap, _, index)) = heap_containing(table) {
                                 first = index;
@@ -20631,6 +20717,92 @@ fn note_storage_contents(
                             else {
                                 continue;
                             };
+                            if texel_here {
+                                let Some((id, resource)) = resources
+                                    .get(&address)
+                                    .map(|entry| (address, entry))
+                                    .or_else(|| containing_id(resources, address))
+                                else {
+                                    continue;
+                                };
+                                let fetch = super::interface::texel_fetch(
+                                    &vertex_words,
+                                    index as u32,
+                                    binding.binding,
+                                )
+                                .or_else(|| {
+                                    super::interface::texel_fetch(
+                                        &pixel_words,
+                                        index as u32,
+                                        binding.binding,
+                                    )
+                                });
+                                let format = declared_texel_format(binding.format).or_else(|| {
+                                    fetch.and_then(|(components, kind)| {
+                                        texel_view_format(components, kind)
+                                    })
+                                });
+                                let Some(format) = format else {
+                                    continue;
+                                };
+                                let size = resource.bytes.max(4);
+                                let made = unsafe {
+                                    self.texel(device, memory, resource.address, size, false)
+                                }
+                                .and_then(|(buffer, allocated)| {
+                                    let view = unsafe {
+                                        device.create_buffer_view(
+                                            &vk::BufferViewCreateInfo::default()
+                                                .buffer(buffer)
+                                                .format(format)
+                                                .offset(0)
+                                                .range(size),
+                                            None,
+                                        )
+                                    }
+                                    .context("a texel buffer view")?;
+                                    Ok((buffer, allocated, view))
+                                });
+                                let Ok((buffer, allocated, view)) = made else {
+                                    continue;
+                                };
+                                texel_views.push(view);
+                                buffers.push((buffer, allocated));
+                                kinds.push((
+                                    index,
+                                    binding.binding,
+                                    vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+                                    (first + element) as u32,
+                                ));
+                                texel_sampled.push(id);
+                                filled += 1;
+                                resolved = how;
+                                if first != 0 && cap > 0 && filled == 1 {
+                                    // The shader indexes the heap with the title's root constant, and
+                                    // this title sets no root constants, so the index reads zero: the
+                                    // first entry that resolves is written at element zero as well.
+                                    if let Ok(view) = unsafe {
+                                        device.create_buffer_view(
+                                            &vk::BufferViewCreateInfo::default()
+                                                .buffer(buffer)
+                                                .format(format)
+                                                .offset(0)
+                                                .range(size),
+                                            None,
+                                        )
+                                    } {
+                                        texel_views.push(view);
+                                        kinds.push((
+                                            index,
+                                            binding.binding,
+                                            vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+                                            0,
+                                        ));
+                                        filled += 1;
+                                    }
+                                }
+                                continue;
+                            }
                             if images_here {
                                 // An exact match first, containment second: a 33 MB render target
                                 // swallows an address that belongs to the 2048x2048 atlas, and the

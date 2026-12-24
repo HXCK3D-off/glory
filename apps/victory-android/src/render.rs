@@ -4628,6 +4628,7 @@ impl Renderer {
                 bytes: state.clone(),
                 kind: vulkan::frame::PipelineKind::Description,
                 layout: Vec::new(),
+                containers: Vec::new(),
             },
         );
         let translate = |bytes: &[u8]| -> Result<(Vec<u32>, String, bool)> {
@@ -4830,6 +4831,7 @@ impl Renderer {
                 bytes: state.clone(),
                 kind: PipelineKind::Description,
                 layout: Vec::new(),
+                containers: Vec::new(),
             },
         );
         for (at, bytes) in copies.drain(..).enumerate() {
@@ -4839,6 +4841,7 @@ impl Renderer {
                     bytes,
                     kind: PipelineKind::Description,
                     layout: Vec::new(),
+                    containers: Vec::new(),
                 },
             );
         }
