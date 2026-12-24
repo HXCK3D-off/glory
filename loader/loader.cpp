@@ -27403,8 +27403,48 @@ bool Dispatch(const Import& import, FEXCore::Core::CPUState& State, uint64_t* re
         case 5: // compare(a, b)
           *result = a1 != a2 ? 1 : 0;
           return true;
-        case 7:  // add_async(options, block)
-        case 8:  // add_result(block, out)
+        case 7: { // add_async(options, block)
+          // The block is the title's own XAsyncBlock, and its layout is read from
+          // the title's code rather than assumed. `XUserAddAsync` at 0x55de140
+          // calls this slot as (options, block) and then releases the object; the
+          // Xbox Live wrapper that builds the block at 0x1dbc550 allocates 0x38
+          // bytes, zeroes +0x18..+0x37, and fills +0x00 queue, +0x08 context and
+          // +0x10 completion callback. That callback is 0x2219490, and it calls
+          // `XUserAddAsyncResult` (0x55de1b8, slot 8) for the handle.
+          //
+          // Nothing is written into the block. The 0x20 bytes at +0x18 are the
+          // runtime's own bookkeeping and what the title's XAsyncGetStatus reads
+          // there is not confirmed, so a write there could corrupt the title's
+          // stack. The callback is the title's own and runs on this thread,
+          // because the queue the block names at +0x00 is a task queue this
+          // loader does not have; its call tree does not take the lock the caller
+          // holds across this call (0x8a835f0), so running it here does not
+          // deadlock.
+          const uint64_t block = a2;
+          uint64_t callback = 0;
+          const bool read = block != 0 && GuestRead(block + 0x10, &callback, sizeof(callback));
+          printf("      hle: XUser add_async options 0x%llx block 0x%llx callback 0x%llx\n",
+                 static_cast<unsigned long long>(a1), static_cast<unsigned long long>(block),
+                 static_cast<unsigned long long>(callback));
+          fflush(stdout);
+          if (block == 0) {
+            *result = 0x80070057u; // E_INVALIDARG
+            return true;
+          }
+          if (read && callback != 0) {
+            CallGuest(callback, block, 0, 0, 0);
+          }
+          *result = 0;
+          return true;
+        }
+        case 8: // add_result(block, out)
+          // The completion callback calls this for the handle: the one user, the
+          // same value every other slot answers.
+          if (a2 != 0) {
+            Put64(a2, user);
+          }
+          *result = 0;
+          return true;
         case 21: // resolve_privilege_async
         case 22: // resolve_privilege_result
         case 23: // token_async
