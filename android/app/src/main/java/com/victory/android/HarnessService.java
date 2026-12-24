@@ -124,7 +124,7 @@ public final class HarnessService extends Service {
             return lines;
         }
         for (String line : logcat.split("\n")) {
-            if (line.contains(" I victory") || line.contains(" W victory")) {
+            if (line.contains(" I/victory") || line.contains(" W/victory")) {
                 lines.add(line.length() > 160 ? line.substring(0, 160) : line);
             }
         }

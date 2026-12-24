@@ -122,6 +122,15 @@ final class HarnessView extends View {
     }
 
     @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        int width = MeasureSpec.getSize(widthMeasureSpec);
+        float height = logTop() + lineHeight() * 8
+            + (pad ? padHeight() + Ui.dp(getContext(), 8) : 0)
+            + Ui.dp(getContext(), 8);
+        setMeasuredDimension(width, (int) Math.ceil(height));
+    }
+
+    @Override
     protected void onDraw(Canvas canvas) {
         float padPx = Ui.dp(getContext(), 10);
         bounds.set(0, 0, getWidth(), getHeight());
