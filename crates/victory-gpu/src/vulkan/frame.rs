@@ -20714,7 +20714,35 @@ fn note_storage_contents(
                         // goes in at element zero as well: the draw reads the
                         // descriptor its table names whether the index is the
                         // table's own or zero.
-                        if first != 0 && cap > 0 {
+                        if images_here && first != 0 && cap > 0 {
+                            if let Some((address, _, how)) = heap_entry_buffer(read, resources, table)
+                                && let Some((id, resource)) = containing_id(resources, address)
+                                && let Ok(made) = (unsafe { self.texture(device, memory, resource) })
+                            {
+                                image_infos.push(
+                                    vk::DescriptorImageInfo::default()
+                                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                                        .image_view(made.view)
+                                        .sampler(made.sampler),
+                                );
+                                kinds.push((
+                                    index,
+                                    binding.binding,
+                                    vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                                    0,
+                                ));
+                                sampled.push((
+                                    index as u32,
+                                    binding.binding,
+                                    id,
+                                    vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                                ));
+                                images.push(made);
+                                filled += 1;
+                                resolved = how;
+                            }
+                        }
+                        if !images_here && first != 0 && cap > 0 {
                             let entry = table;
                             if let Some((address, bytes, how)) = heap_entry_buffer(read, resources, entry) {
                                 let size = bytes.clamp(16, 0x10000);
