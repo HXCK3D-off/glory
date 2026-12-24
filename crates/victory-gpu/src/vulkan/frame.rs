@@ -16671,14 +16671,25 @@ fn note_storage_contents(
         }
         let snapshotted = snapshot_elements(&pipeline.layout);
         let from_snapshot = !snapshotted.is_empty();
-        let mut elements = if from_snapshot { snapshotted } else { state.elements() };
+        // A console description is not the PC layout: its `+0x1EC` and `+0x1E4` are not an
+        // element count and an array pointer, and reading them as one yields unnamed elements
+        // that take the locations the guessed vertex stage's own signature names. The window
+        // that first ran the guessed layout showed exactly that: `el0:unnamed:loc0`,
+        // `el1:unnamed:loc1`, `el2:unnamed:loc2`, all `index-fallback`, all `reads0`.
+        let mut elements = if pieces.is_some() {
+            Vec::new()
+        } else if from_snapshot {
+            snapshotted
+        } else {
+            state.elements()
+        };
         // `input-layout-raw`: the 584-byte description's first eight bytes are a guest pointer, and
         // the eighteen records proposed at offset 8 are pointer-shaped garbage (window P4:
         // `valid=2 offsets_ordered=no`). The array is read where the pointer names it, and it is
         // judged by a test noise cannot pass: every `Format` a vertex format, `AlignedByteOffset`
         // non-decreasing, `InputClassification` 0 or 1.
         let mut layout_candidate: Option<Vec<(u32, u32, u32, u32)>> = None;
-        if elements.is_empty() && description.len() == 584 {
+        if elements.is_empty() && pieces.is_none() && description.len() == 584 {
             let array_at = u64::from_le_bytes(description[0..8].try_into().expect("eight bytes"));
             let mut array = [0u8; 576];
             let readable = array_at > 0x10000 && read(array_at, &mut array);
@@ -16932,7 +16943,9 @@ fn note_storage_contents(
             }
         }
         let mut sibling_at: u64 = 0;
-        if elements.is_empty() && description.len() == 0x248 && identity_on {
+        // A console description's payload is its own slots, not a PC input declaration: the
+        // three elements this path found for one were unnamed, `index-fallback`, `reads0`.
+        if elements.is_empty() && pieces.is_none() && description.len() == 0x248 && identity_on {
             for index in 0..13usize {
                 let at = state.quad(0x08 + index * 16);
                 let len = state.quad(0x10 + index * 16);
@@ -17244,11 +17257,10 @@ fn note_storage_contents(
         // keyed on the strides as well as the state.
         // The signature is the translated module's, not the container's: a synthesized console
         // container's `ISG1` is empty, and the `VB<kind><n>` elements are what the lowering
-        // declared when it turned each vertex buffer table load into a stage-in. The cache makes
-        // this the same translation the pipeline build below asks for.
+        // declared when it turned each vertex buffer table load into a stage-in.
         if attributes.is_empty()
             && let Some((vertex, _)) = &pieces
-            && let Ok(host) = crate::shader_cache::host_shader(vertex)
+            && let Ok(host) = victory_shader::emit::translate(vertex)
             && let Some((built, extents)) = vertex_fetch_layout(&host.inputs)
         {
             static GUESSED: AtomicU64 = AtomicU64::new(0);
