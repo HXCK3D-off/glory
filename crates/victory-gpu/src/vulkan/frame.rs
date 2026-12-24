@@ -21747,6 +21747,38 @@ fn note_storage_contents(
                                     at_180mi = %read_at(180 << 20),
                                     "texel-probe: the bound format, the range it covers, and the title's own dwords at eight offsets"
                                 );
+                                // The descriptor words and the first vertices at the view's own start: the
+                                // position descriptor at texel 0, the TEXCOORD descriptor at texel 3, and the
+                                // dwords each vertex's position and TEXCOORD are fetched from.
+                                {
+                                    let mut words = [0u8; 128];
+                                    let some = read(address + offset, &mut words);
+                                    let dump = if some {
+                                        (0..32)
+                                            .map(|i| {
+                                                format!(
+                                                    "{:08x}",
+                                                    u32::from_le_bytes([
+                                                        words[i * 4],
+                                                        words[i * 4 + 1],
+                                                        words[i * 4 + 2],
+                                                        words[i * 4 + 3],
+                                                    ])
+                                                )
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join(",")
+                                    } else {
+                                        "unreadable".to_owned()
+                                    };
+                                    tracing::warn!(
+                                        state = format_args!("0x{key:x}"),
+                                        slot = binding.binding,
+                                        offset = offset,
+                                        dwords = %dump,
+                                        "texel-vertex: the first 32 dwords at the view's start, the descriptor words and the first vertices"
+                                    );
+                                }
                                 // One pass over the resource in 4 KiB pages, each read whole: a page head is not a page,
                                 // and a record at +32 is invisible to a four-byte probe. The first page that holds
                                 // anything answers "empty heap" against "data further in" in one line, and a page this
