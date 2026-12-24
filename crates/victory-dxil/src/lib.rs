@@ -15,6 +15,7 @@ use std::slice;
 use anyhow::{Context, Result, anyhow, bail};
 
 mod aliases;
+mod bindless;
 mod console;
 mod standin;
 mod subgroup;
@@ -190,6 +191,7 @@ pub fn translate(container: &[u8]) -> Result<Translation> {
             "creating the converter",
         )?;
         let converter = Converter(converter);
+        bindless::install(converter.0);
 
         check(
             ffi::dxil_spv_converter_run(converter.0),
