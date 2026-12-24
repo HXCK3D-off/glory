@@ -190,6 +190,101 @@ pub fn ps_user_sgprs(image: &[u8]) -> Option<u8> {
     (n != 0).then_some(n)
 }
 
+/// One colour target's blend as a `CB_BLEND<n>_CONTROL` register names it, in D3D12's terms
+/// (`D3D12_BLEND` factors and `D3D12_BLEND_OP` operations).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlendControl {
+    pub enable: bool,
+    pub source_colour: u32,
+    pub destination_colour: u32,
+    pub operation_colour: u32,
+    pub source_alpha: u32,
+    pub destination_alpha: u32,
+    pub operation_alpha: u32,
+}
+
+impl BlendControl {
+    /// D3D12's default: blending off, `ONE`/`ZERO` with `ADD`.
+    pub const OFF: BlendControl = BlendControl {
+        enable: false,
+        source_colour: 2,
+        destination_colour: 1,
+        operation_colour: 1,
+        source_alpha: 2,
+        destination_alpha: 1,
+        operation_alpha: 1,
+    };
+}
+
+/// One `CB_BLEND<n>_CONTROL` register of a 0x1c8 description slot's register image, decoded.
+/// `None` for a factor or combine function D3D12 has no value for: the hardware's 11 and 12
+/// (`BOTH_SRC_ALPHA`, `BOTH_INV_SRC_ALPHA`), which have no D3D12 spelling.
+/// Guess (docs/native-host.md, "Guessed graphics pipelines"): the register is AMD's
+/// `CB_BLEND<n>_CONTROL` — bit 30 `ENABLE`, bit 29 `SEPARATE_ALPHA_BLEND`, source in 0-4, combine
+/// in 5-7, destination in 8-12, the alpha half at 16/21/24 — and its factors are D3D12's less one.
+/// The `SRC1_*` range is the reference's shortcut, kept as it is: it adds one where D3D12 leaves
+/// 12 and 13 unused, so its 13..=16 name D3D12's 14..=17 (`BLEND_FACTOR`..`INV_SRC1_COLOR`) where
+/// AMD's enum means `SRC1_COLOR`..`INV_SRC1_ALPHA` (D3D12's 16..=19). It is right for the values
+/// this title emits and wrong for the rest; the reference's range runs to 20, AMD's enum ends at
+/// 19, and 20 would name D3D12's `ALPHA_FACTOR`, so it stops at 19 here.
+pub fn blend_control(register: u32) -> Option<BlendControl> {
+    if register & 1 << 30 == 0 {
+        return Some(BlendControl::OFF);
+    }
+    let factor = |f: u32| match f {
+        0..=10 => Some(f + 1),
+        13..=19 => Some(f + 1),
+        _ => None,
+    };
+    // The hardware's combine functions: add, source minus destination, min, max, destination
+    // minus source. D3D12's: add, subtract, reverse subtract, min, max.
+    let operation = |o: u32| [1, 2, 4, 5, 3].get(o as usize).copied();
+    let (source, combine, destination) = (register & 0x1f, register >> 5 & 7, register >> 8 & 0x1f);
+    let (source_alpha, combine_alpha, destination_alpha) = if register & 1 << 29 != 0 {
+        (register >> 16 & 0x1f, register >> 21 & 7, register >> 24 & 0x1f)
+    } else {
+        (source, combine, destination)
+    };
+    Some(BlendControl {
+        enable: true,
+        source_colour: factor(source)?,
+        destination_colour: factor(destination)?,
+        operation_colour: operation(combine)?,
+        source_alpha: factor(source_alpha)?,
+        destination_alpha: factor(destination_alpha)?,
+        operation_alpha: operation(combine_alpha)?,
+    })
+}
+
+/// The eight colour targets' blend in a 0x1c8 description slot's register image (pair 0), or
+/// `None` when the image does not carry them.
+/// Guess (docs/native-host.md, "Guessed graphics pipelines"): decoded from 23,000 images of one
+/// title — word 1 is 4 or 6 (the sections that come before), and the eight
+/// `CB_BLEND<n>_CONTROL` registers start at byte 0xd0 or 0x124, with `DISABLE_ROP3` (bit 31) set
+/// in each and `0xffffffff` after them. Any other image keeps the guessed "no blend", and a
+/// register that does not decode keeps its target's default rather than failing the image.
+pub fn blend_targets(image: &[u8]) -> Option<[BlendControl; 8]> {
+    let at = match u32_at(image, 4).ok()? {
+        4 => 0xd0,
+        6 => 0x124,
+        _ => return None,
+    };
+    let mut registers = [0u32; 8];
+    for (n, register) in registers.iter_mut().enumerate() {
+        *register = u32_at(image, at + 4 * n).ok()?;
+    }
+    if u32_at(image, at + 32).ok()? != 0xffff_ffff || registers.iter().any(|r| r >> 31 == 0) {
+        return None;
+    }
+    let mut targets = [BlendControl::OFF; 8];
+    for (target, &register) in targets.iter_mut().zip(&registers) {
+        if let Some(control) = blend_control(register) {
+            *target = control;
+        }
+    }
+    Some(targets)
+}
+
 type Signatures = (Vec<SigElement>, Vec<SigElement>);
 
 fn element(name: &str, index: u32, kind: u8, row: u32, mask: u8) -> SigElement {
@@ -2881,5 +2976,136 @@ fn a_pixel_program_compares_with_dpp() {
         invalid_earlier_phi[10] = 0xBE94_0316; // s_mov_b32 s20, s22 (mask 1!)
         let e = mesh(&invalid_earlier_phi).unwrap_err();
         assert!(e.to_string().contains("lane mask"), "{e}");
+    }
+}
+
+/// The blend registers of a 0x1c8 description slot's register image. Live, unlike the module
+/// above: these are the values the reference project decoded from 23,000 images of this title
+/// (docs/native-host.md, "Guessed graphics pipelines"), and a wrong row here does not fail a
+/// build — it draws text as solid boxes.
+#[cfg(test)]
+mod blend_tests {
+    use super::*;
+
+    /// A register image of `kind` whose eight `CB_BLEND<n>_CONTROL` registers are `registers`,
+    /// with the `0xffffffff` the image carries after them.
+    fn image(kind: u32, registers: [u32; 8]) -> Vec<u8> {
+        let at = match kind {
+            6 => 0x124,
+            _ => 0xd0,
+        };
+        let mut bytes = vec![0u8; at + 36];
+        bytes[4..8].copy_from_slice(&kind.to_le_bytes());
+        for (n, register) in registers.iter().enumerate() {
+            bytes[at + 4 * n..at + 4 * n + 4].copy_from_slice(&register.to_le_bytes());
+        }
+        bytes[at + 32..at + 36].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        bytes
+    }
+
+    /// The five values the reference names, each against the D3D12 state it means. The failure
+    /// this test exists for is silent: a wrong shift draws a wrong picture and no build breaks.
+    #[test]
+    fn the_documented_registers_decode_to_their_d3d12_state() {
+        // `80000000`: off (bit 30 clear).
+        assert_eq!(blend_control(0x8000_0000), Some(BlendControl::OFF));
+        // `e5010504`: straight alpha — SRC_ALPHA/INV_SRC_ALPHA add, ONE/INV_SRC_ALPHA add.
+        assert_eq!(
+            blend_control(0xe501_0504),
+            Some(BlendControl {
+                enable: true,
+                source_colour: 5,
+                destination_colour: 6,
+                operation_colour: 1,
+                source_alpha: 2,
+                destination_alpha: 6,
+                operation_alpha: 1,
+            })
+        );
+        // `f1010f01`: dual source — ONE/SRC1_COLOR add on colour, ONE/INV_SRC1_ALPHA add on
+        // alpha. The alpha destination is 18 because the reference's `SRC1_*` range adds one
+        // where D3D12 leaves 12 and 13 unused (see `blend_control`'s doc comment).
+        assert_eq!(
+            blend_control(0xf101_0f01),
+            Some(BlendControl {
+                enable: true,
+                source_colour: 2,
+                destination_colour: 16,
+                operation_colour: 1,
+                source_alpha: 2,
+                destination_alpha: 18,
+                operation_alpha: 1,
+            })
+        );
+        // `e5040504`: SRC_ALPHA/INV_SRC_ALPHA for colour and alpha alike.
+        assert_eq!(
+            blend_control(0xe504_0504),
+            Some(BlendControl {
+                enable: true,
+                source_colour: 5,
+                destination_colour: 6,
+                operation_colour: 1,
+                source_alpha: 5,
+                destination_alpha: 6,
+                operation_alpha: 1,
+            })
+        );
+        // `e0010161`: max on colour (the hardware's 3), add on alpha (its 0), with the alpha
+        // destination ZERO — the top byte is `e0`, so bits 24-28 are 0.
+        assert_eq!(
+            blend_control(0xe001_0161),
+            Some(BlendControl {
+                enable: true,
+                source_colour: 2,
+                destination_colour: 2,
+                operation_colour: 5,
+                source_alpha: 2,
+                destination_alpha: 1,
+                operation_alpha: 1,
+            })
+        );
+    }
+
+    /// A factor D3D12 cannot spell fails the register rather than naming a wrong one: the
+    /// hardware's 11 and 12 are `BOTH_SRC_ALPHA` and `BOTH_INV_SRC_ALPHA`, and D3D12's 12 is
+    /// `BLEND_FACTOR`, a different thing.
+    #[test]
+    fn a_factor_d3d12_cannot_spell_is_refused() {
+        assert_eq!(blend_control(0xc000_000b), None);
+        assert_eq!(blend_control(0xc000_000c), None);
+    }
+
+    /// The image's own kind picks the offset, and both kinds are read.
+    #[test]
+    fn both_image_kinds_name_their_eight_targets() {
+        let straight = 0xe501_0504u32;
+        for kind in [4u32, 6] {
+            let targets = blend_targets(&image(kind, [straight; 8])).expect("eight targets");
+            assert!(targets.iter().all(|t| t.enable && t.source_colour == 5), "kind {kind}");
+        }
+    }
+
+    /// An image of another kind, or one whose registers do not all carry `DISABLE_ROP3`, or one
+    /// with no `0xffffffff` after them, keeps the guessed "no blend" — the reference's own rule.
+    #[test]
+    fn an_image_that_does_not_carry_them_has_no_blend() {
+        assert_eq!(blend_targets(&image(5, [0xe501_0504; 8])), None);
+        let mut no_rop3 = image(4, [0xe501_0504; 8]);
+        no_rop3[0xd0..0xd4].copy_from_slice(&0x6501_0504u32.to_le_bytes());
+        assert_eq!(blend_targets(&no_rop3), None);
+        let mut no_terminator = image(4, [0xe501_0504; 8]);
+        no_terminator[0xd0 + 32..0xd0 + 36].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(blend_targets(&no_terminator), None);
+    }
+
+    /// One register that does not decode leaves its own target off and the others as they were:
+    /// the reference applies each register on its own rather than failing the image.
+    #[test]
+    fn a_register_that_does_not_decode_leaves_only_its_target_off() {
+        let mut registers = [0xe501_0504u32; 8];
+        registers[3] = 0xc000_000b;
+        let targets = blend_targets(&image(4, registers)).expect("eight targets");
+        assert_eq!(targets[3], BlendControl::OFF);
+        assert!(targets[0].enable && targets[7].enable);
     }
 }
