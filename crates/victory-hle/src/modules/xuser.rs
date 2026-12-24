@@ -422,4 +422,155 @@ mod tests {
             FAILED_TO_GET_TOKEN
         );
     }
+
+    /// The lookup the title does after adding: the local id and the XUID name
+    /// the one user, a different id names nobody, and the XUID never moves.
+    #[test]
+    fn the_local_id_and_the_xuid_find_the_same_user() {
+        type FindByLocalId = extern "system" fn(This, u64, *mut Handle) -> HRESULT;
+        type FindById = extern "system" fn(This, u64, *mut Handle) -> HRESULT;
+        type GetLocalId = extern "system" fn(This, Handle, *mut u64) -> HRESULT;
+        type GetId = extern "system" fn(This, Handle, *mut u64) -> HRESULT;
+        let this: This = &OBJECT;
+        let handle = user();
+
+        let mut local = 0;
+        assert_eq!(
+            slot::<GetLocalId>(&OBJECT, 0x48)(this, handle, &mut local),
+            S_OK
+        );
+        assert_eq!(local, LOCAL_ID);
+
+        let mut found = std::ptr::null();
+        assert_eq!(
+            slot::<FindByLocalId>(&OBJECT, 0x50)(this, LOCAL_ID, &mut found),
+            S_OK
+        );
+        assert_eq!(found, handle, "the local id names the one user");
+
+        let mut by_xuid = std::ptr::null();
+        assert_eq!(
+            slot::<FindById>(&OBJECT, 0x60)(this, XUID, &mut by_xuid),
+            S_OK
+        );
+        assert_eq!(by_xuid, handle, "the XUID names the same user");
+
+        // Stable: the same XUID through both handles, read twice.
+        let mut first = 0;
+        let mut second = 0;
+        assert_eq!(
+            slot::<GetId>(&OBJECT, 0x58)(this, by_xuid, &mut first),
+            S_OK
+        );
+        assert_eq!(slot::<GetId>(&OBJECT, 0x58)(this, handle, &mut second), S_OK);
+        assert_eq!(first, XUID);
+        assert_eq!(second, first);
+
+        // Nobody else, and the out pointer is left alone.
+        let untouched = 0x1234 as *const User;
+        let mut out = untouched;
+        assert_eq!(
+            slot::<FindByLocalId>(&OBJECT, 0x50)(this, LOCAL_ID + 1, &mut out),
+            USER_NOT_FOUND
+        );
+        assert_eq!(out, untouched);
+        let mut out = untouched;
+        assert_eq!(
+            slot::<FindById>(&OBJECT, 0x60)(this, XUID + 1, &mut out),
+            USER_NOT_FOUND
+        );
+        assert_eq!(out, untouched);
+    }
+
+    /// Signed in, never a guest, every privilege granted with no deny reason:
+    /// what an offline local user answers.
+    #[test]
+    fn the_user_is_signed_in_with_every_privilege() {
+        type GetState = extern "system" fn(This, Handle, *mut u32) -> HRESULT;
+        type GetIsGuest = extern "system" fn(This, Handle, *mut bool) -> HRESULT;
+        type CheckPrivilege =
+            extern "system" fn(This, Handle, u32, u32, *mut bool, *mut u32) -> HRESULT;
+        let this: This = &OBJECT;
+        let handle = user();
+
+        let mut state = 0xff;
+        assert_eq!(
+            slot::<GetState>(&OBJECT, 0x70)(this, handle, &mut state),
+            S_OK
+        );
+        assert_eq!(state, 0, "0: signed in");
+
+        let mut guest = true;
+        assert_eq!(
+            slot::<GetIsGuest>(&OBJECT, 0x68)(this, handle, &mut guest),
+            S_OK
+        );
+        assert!(!guest);
+
+        let check = slot::<CheckPrivilege>(&OBJECT, 0xa0);
+        let (mut has, mut reason) = (false, 0xff);
+        assert_eq!(check(this, handle, 0, 254, &mut has, &mut reason), S_OK);
+        assert!(has);
+        assert_eq!(reason, 0, "deny reason 0: none");
+        // The reason pointer is optional.
+        assert_eq!(
+            check(this, handle, 0, 254, &mut has, std::ptr::null_mut()),
+            S_OK
+        );
+        assert!(has);
+    }
+
+    /// A duplicate is the same user, closing is free, and no input device
+    /// belongs to a user.
+    #[test]
+    fn a_duplicate_is_the_same_user_and_no_device_has_one() {
+        type Duplicate = extern "system" fn(This, Handle, *mut Handle) -> HRESULT;
+        type Close = extern "system" fn(This, Handle);
+        type Compare = extern "system" fn(This, Handle, Handle) -> i32;
+        type FindForDevice = extern "system" fn(This, *const c_void, *mut Handle) -> HRESULT;
+        let this: This = &OBJECT;
+        let handle = user();
+
+        let mut copy = std::ptr::null();
+        assert_eq!(
+            slot::<Duplicate>(&OBJECT, 0x18)(this, handle, &mut copy),
+            S_OK
+        );
+        assert_eq!(copy, handle);
+        slot::<Close>(&OBJECT, 0x20)(this, copy);
+        assert_eq!(slot::<Compare>(&OBJECT, 0x28)(this, handle, copy), 0);
+        assert_eq!(
+            slot::<Compare>(&OBJECT, 0x28)(this, handle, std::ptr::null()),
+            1
+        );
+
+        let untouched = 0x1234 as *const User;
+        let mut out = untouched;
+        assert_eq!(
+            slot::<FindForDevice>(&DEVICE_OBJECT, 0x18)(this, std::ptr::null(), &mut out),
+            USER_NOT_FOUND
+        );
+        assert_eq!(out, untouched);
+    }
+
+    /// Every privilege is granted, so resolving one completes at once with no
+    /// result to read.
+    #[test]
+    fn resolving_a_privilege_completes_with_no_result() {
+        type Resolve = extern "system" fn(This, Handle, u32, u32, *mut AsyncBlock) -> HRESULT;
+        type Result = extern "system" fn(This, *mut AsyncBlock) -> HRESULT;
+        let this: This = &OBJECT;
+        let mut block = AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        assert_eq!(
+            slot::<Resolve>(&OBJECT, 0xa8)(this, user(), 0, 254, &mut block),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut block, true), S_OK);
+        assert_eq!(slot::<Result>(&OBJECT, 0xb0)(this, &mut block), S_OK);
+    }
 }
