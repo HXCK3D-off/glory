@@ -65,6 +65,38 @@ impl Kind {
 /// inside them while the writer is being brought up.
 pub const UNBOUNDED_CAP: u32 = 8;
 
+/// The set and binding the bindless heap's runtime array is bound at, which is
+/// where `victory-dxil`'s remapper puts a global-heap reference
+/// (`bindless::HEAP_SET` and `bindless::HEAP_BINDING` there; the two crates do
+/// not depend on each other, so the numbers are named twice and the tests on
+/// both sides pin them).
+pub const HEAP_SET: u32 = 2;
+/// The binding of the resource heap, beside [`HEAP_SET`].
+pub const HEAP_BINDING: u32 = 0;
+
+/// How many descriptors the heap binding reserves.
+///
+/// A runtime array with no declared length is a table of the module's own and
+/// reserves [`UNBOUNDED_CAP`]. The heap is not that: the shader indexes it with
+/// the title's own heap index, which for the state that reads it is 372469, and
+/// a layout that names eight entries is a layout the shader indexes past. The
+/// frame sets this from the heap the loader reported and the index the state's
+/// table sits at, before any layout is built; zero means nothing has said, and
+/// the binding falls back to [`UNBOUNDED_CAP`].
+static HEAP_CAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Says how many descriptors the heap binding reserves, for the layouts built
+/// from here until the next call. The frame builds one state's layouts at a
+/// time on one thread, which is what makes one number enough.
+pub fn set_heap_cap(cap: u32) {
+    HEAP_CAP.store(cap, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The number [`set_heap_cap`] was last given (0: none).
+pub fn heap_cap() -> u32 {
+    HEAP_CAP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// One resource the module reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Binding {
@@ -84,13 +116,27 @@ pub struct Binding {
 
 impl Binding {
     /// How many descriptors the layout reserves, which is [`UNBOUNDED_CAP`]
-    /// when the module declared no length.
+    /// when the module declared no length, and the heap's own size when this is
+    /// the bindless heap.
     pub fn reserve(self) -> u32 {
+        if self.heap() {
+            let cap = heap_cap();
+            if cap > 0 {
+                return cap;
+            }
+        }
         if self.count == 0 {
             UNBOUNDED_CAP
         } else {
             self.count
         }
+    }
+
+    /// Whether this is the bindless heap's runtime array rather than a table of
+    /// the module's own: the remapper's set and binding, with no length
+    /// declared, which is the shape `dx.op.createHandleFromHeap` leaves behind.
+    pub fn heap(self) -> bool {
+        self.set == HEAP_SET && self.binding == HEAP_BINDING && self.count == 0
     }
 
     /// Whether this binding is an array rather than one descriptor.
@@ -821,6 +867,28 @@ mod tests {
         let single = Binding { count: 1, ..array };
         assert_eq!(single.reserve(), 1);
         assert!(!single.array());
+    }
+
+    #[test]
+    fn the_heap_reserves_what_the_frame_says_and_not_the_cap() {
+        let heap = Binding {
+            set: HEAP_SET,
+            binding: HEAP_BINDING,
+            kind: Kind::UniformBuffer,
+            count: 0,
+            format: 0,
+        };
+        assert!(heap.heap());
+        // Nothing has said how big the heap is: the cap is the fallback.
+        super::set_heap_cap(0);
+        assert_eq!(heap.reserve(), UNBOUNDED_CAP);
+        super::set_heap_cap(372_470);
+        assert_eq!(heap.reserve(), 372_470);
+        // A table of the module's own at another position is not the heap.
+        let table = Binding { binding: 1, ..heap };
+        assert!(!table.heap());
+        assert_eq!(table.reserve(), UNBOUNDED_CAP);
+        super::set_heap_cap(0);
     }
 
     /// The module half of [`super::module`] under a name the tests can call.

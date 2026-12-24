@@ -6283,6 +6283,9 @@ fn log_limits(instance: &ash::Instance, device: vk::PhysicalDevice) {
         max_per_stage_storage_buffers = limits.max_per_stage_descriptor_storage_buffers,
         max_set_sampled_images = limits.max_descriptor_set_sampled_images,
         max_set_samplers = limits.max_descriptor_set_samplers,
+        // The bindless heap is one runtime array of constant buffers, and these
+        // two are what a layout that names its length has to fit inside.
+        max_set_uniform_buffers = limits.max_descriptor_set_uniform_buffers,
         "Vulkan limits"
     );
     if lanes > 0 {
@@ -6530,6 +6533,18 @@ unsafe fn create_device(
         .runtime_descriptor_array(on(indexing.runtime_descriptor_array))
         .shader_sampled_image_array_non_uniform_indexing(on(
             indexing.shader_sampled_image_array_non_uniform_indexing,
+        ))
+        // The bindless heap is a runtime array of constant buffers indexed by the
+        // title's own heap index, and the index is read out of the title's root
+        // constants: uniform across a draw, but not a constant the compiler can
+        // see. A module that indexes a uniform-buffer array that way needs both
+        // bits, and a device that was never asked for one refuses the pipeline
+        // with "unknown error" and no hint which.
+        .shader_uniform_buffer_array_non_uniform_indexing(on(
+            indexing.shader_uniform_buffer_array_non_uniform_indexing,
+        ))
+        .descriptor_binding_uniform_buffer_update_after_bind(on(
+            indexing.descriptor_binding_uniform_buffer_update_after_bind,
         ));
     {
         // Supported beside enabled, field by field. `missing` is the answer to "a module needs it
@@ -6579,6 +6594,12 @@ unsafe fn create_device(
     }
     if core_features.shader_storage_buffer_array_dynamic_indexing == vk::TRUE {
         enable_core = enable_core.shader_storage_buffer_array_dynamic_indexing(true);
+    }
+    // The bindless heap's runtime array is a uniform-buffer array indexed at a
+    // value the shader computes, which is this core bit; the descriptor-indexing
+    // bit above covers the non-uniform form. Both are asked for when offered.
+    if core_features.shader_uniform_buffer_array_dynamic_indexing == vk::TRUE {
+        enable_core = enable_core.shader_uniform_buffer_array_dynamic_indexing(true);
     }
     // A storage image written from a shader with no format, and a storage image array indexed
     // dynamically: both are core features this port never asked for, and a compute module that

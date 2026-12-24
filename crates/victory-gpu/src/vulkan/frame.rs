@@ -9585,6 +9585,7 @@ fn note_storage_contents(
                                 root_cbv,
                                 root_srv,
                                 table,
+                                &user_data,
                                 &vertex_views,
                                 translate,
                                 stand_in,
@@ -9630,6 +9631,7 @@ fn note_storage_contents(
                                             root_cbv,
                                             root_srv,
                                             table,
+                                            &user_data,
                                             &vertex_views,
                                             translate,
                                             stand_in,
@@ -16431,6 +16433,7 @@ fn note_storage_contents(
         root_cbv: Option<u64>,
         root_srv: Option<u64>,
         table: Option<u64>,
+        user_data: &[u32; 32],
         vertex_views: &[(u32, u64, u64, u64)],
         translate: &Translator<'_>,
         stand_in: StandIn<'_>,
@@ -19359,6 +19362,14 @@ fn note_storage_contents(
             .join(" ");
         let borrowed: Vec<&super::reflect::Module> = reflections.iter().collect();
         let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
+        // The bindless heap's runtime array is indexed with the title's own heap
+        // index, so the layout has to name at least as many descriptors as the
+        // largest index this state can produce. That index is the state's table's
+        // index in the heap -- the shader computes it from the root constant the
+        // title fills with the table's offset -- so the array is sized to reach
+        // the table and the entries the table holds.
+        let heap_cap = heap_array_cap(table);
+        super::reflect::set_heap_cap(heap_cap);
         let layouts = unsafe { descriptor::layouts(device, &borrowed, stages) }?;
         // A state that binds both the table (`b2`) and the data (`b31`) is the painting stage the fill has to follow:
         // its table page names the page its data binding reads, and only the module's own arithmetic knows which.
@@ -20386,6 +20397,146 @@ fn note_storage_contents(
                         count = binding.count,
                         "filling a descriptor"
                     );
+                }
+                // The bindless heap: one runtime array indexed by the title's own
+                // heap index, so the descriptors this state can read are the
+                // entries of the table it named, and they go in at the index the
+                // shader will compute -- the table's index in the heap, which is
+                // what `heap_array_cap` sized the array to reach. Only a constant
+                // buffer is filled here: that is what the module that reads the
+                // heap declares its runtime array of, and an image in the same
+                // heap would need the entry's own type, which the descriptor does
+                // not carry.
+                if binding.heap() {
+                    let cap = binding.reserve();
+                    let mut filled = 0u32;
+                    let mut first = 0u64;
+                    let mut entries = 0u64;
+                    let mut at = None;
+                    let mut resolved = "none";
+                    if binding.kind == super::reflect::Kind::UniformBuffer {
+                        if let Some(table) = table {
+                            if let Some((heap, _, index)) = heap_containing(table) {
+                                first = index;
+                                entries = u64::from(cap)
+                                    .saturating_sub(index)
+                                    .min(HEAP_ENTRIES)
+                                    .min(heap.descriptors.saturating_sub(index));
+                                at = Some((table, heap_stride_at(table)));
+                            }
+                        }
+                    }
+                    if let Some((table, stride)) = at {
+                        for element in 0..entries {
+                            let entry = table.wrapping_add(element * stride);
+                            let Some((address, bytes, how)) = heap_entry_buffer(read, resources, entry)
+                            else {
+                                continue;
+                            };
+                            let size = bytes.clamp(16, 0x10000);
+                            let (buffer, allocated) =
+                                unsafe { self.uniform(device, memory, address, size)? };
+                            buffer_infos.push(
+                                vk::DescriptorBufferInfo::default()
+                                    .buffer(buffer)
+                                    .offset(0)
+                                    .range(size),
+                            );
+                            kinds.push((
+                                index,
+                                binding.binding,
+                                vk::DescriptorType::UNIFORM_BUFFER,
+                                (first + element) as u32,
+                            ));
+                            buffers.push((buffer, allocated));
+                            filled += 1;
+                            resolved = how;
+                        }
+                        // The index the shader computes is the title's root
+                        // constant, and this title sets no root constants at all
+                        // (`SetGraphicsRoot32BitConstant(s)` is called zero times
+                        // in every window), so the index reads zero. The table's
+                        // first entry is the descriptor the shader is after, so it
+                        // goes in at element zero as well: the draw reads the
+                        // descriptor its table names whether the index is the
+                        // table's own or zero.
+                        if first != 0 && cap > 0 {
+                            let entry = table;
+                            if let Some((address, bytes, how)) = heap_entry_buffer(read, resources, entry) {
+                                let size = bytes.clamp(16, 0x10000);
+                                let (buffer, allocated) =
+                                    unsafe { self.uniform(device, memory, address, size)? };
+                                buffer_infos.push(
+                                    vk::DescriptorBufferInfo::default()
+                                        .buffer(buffer)
+                                        .offset(0)
+                                        .range(size),
+                                );
+                                kinds.push((
+                                    index,
+                                    binding.binding,
+                                    vk::DescriptorType::UNIFORM_BUFFER,
+                                    0,
+                                ));
+                                buffers.push((buffer, allocated));
+                                filled += 1;
+                                resolved = how;
+                            }
+                        }
+                    }
+                    tracing::warn!(
+                        state = format_args!("0x{key:x}"),
+                        set = index,
+                        binding = binding.binding,
+                        kind = ?binding.kind,
+                        cap,
+                        first,
+                        entries,
+                        filled,
+                        resolved,
+                        table = table.map(|at| format!("0x{at:x}")).unwrap_or_else(|| "none".to_owned()),
+                        "heap-array: the bindless heap's runtime array, sized to the state's table and filled from it"
+                    );
+                    continue;
+                }
+                // Set 0 is the title's root constants: the lift writes the user
+                // data the list pushed as a constant buffer at `USER_DATA_SPACE`,
+                // so the block the shader reads is those dwords and not a buffer
+                // in memory. An unwritten descriptor is undefined behaviour in
+                // Vulkan, not a missing feature, so the block is always written.
+                if binding.kind == super::reflect::Kind::UniformBuffer && index == 0 {
+                    let mut block = [0u8; USER_DATA_BYTES];
+                    for (at, word) in user_data.iter().enumerate() {
+                        block[at * 4..at * 4 + 4].copy_from_slice(&word.to_le_bytes());
+                    }
+                    let (buffer, allocated) = unsafe {
+                        self.uniform(device, memory, block.as_ptr() as u64, USER_DATA_BYTES as u64)?
+                    };
+                    buffer_infos.push(
+                        vk::DescriptorBufferInfo::default()
+                            .buffer(buffer)
+                            .offset(0)
+                            .range(USER_DATA_BYTES as u64),
+                    );
+                    kinds.push((index, binding.binding, vk::DescriptorType::UNIFORM_BUFFER, 0));
+                    buffers.push((buffer, allocated));
+                    static SAID: AtomicU64 = AtomicU64::new(0);
+                    if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                        tracing::warn!(
+                            state = format_args!("0x{key:x}"),
+                            set = index,
+                            binding = binding.binding,
+                            bytes = USER_DATA_BYTES,
+                            dwords = format_args!(
+                                "{:08x},{:08x},{:08x},{:08x},{:08x},{:08x},{:08x},{:08x},{:08x},{:08x},{:08x},{:08x}",
+                                user_data[0], user_data[1], user_data[2], user_data[3],
+                                user_data[4], user_data[5], user_data[6], user_data[7],
+                                user_data[8], user_data[9], user_data[10], user_data[11]
+                            ),
+                            "user-data: the root constants this state's shader reads, bound as a constant buffer"
+                        );
+                    }
+                    continue;
                 }
                 match binding.kind {
                     super::reflect::Kind::UniformBuffer => {
@@ -25092,6 +25243,74 @@ pub fn heap_containing(address: u64) -> Option<(DescriptorHeap, u64, u64)> {
         (address >= heap.base && address < end)
             .then(|| (*heap, address - heap.base, (address - heap.base) / stride))
     })
+}
+
+/// How many entries of the bindless heap a state's table can reach: the table's
+/// own first descriptors, which is what a root descriptor table names.
+const HEAP_ENTRIES: u64 = 64;
+
+/// The bytes of the title's root constants the lift writes as a constant buffer
+/// at `USER_DATA_SPACE`: the console's 32 user-data dwords.
+const USER_DATA_BYTES: usize = 128;
+
+/// The largest heap array this host will ask a layout for, when nothing says
+/// where the state's table sits: the title's heap is 1,245,184 descriptors and a
+/// pool that size is 40 MB of descriptors for one state.
+const HEAP_CAP_MAX: u64 = 1 << 20;
+
+/// How many descriptors the bindless heap's runtime array reserves for a state
+/// whose root descriptor table is `table`.
+///
+/// The shader's index is the table's index in the title's heap, so the array has
+/// to reach it: `table`'s index plus the entries the table holds. A state with no
+/// table gets the largest heap the loader reported, because nothing says which
+/// index it will compute and an array that is too short is an index past the end.
+fn heap_array_cap(table: Option<u64>) -> u32 {
+    let heaps = descriptor_heaps();
+    let want = match table.and_then(heap_containing) {
+        Some((heap, _, index)) => index
+            .saturating_add(HEAP_ENTRIES)
+            .min(heap.descriptors),
+        None => heaps.iter().map(|heap| heap.descriptors).max().unwrap_or(0),
+    };
+    want.min(HEAP_CAP_MAX).min(u64::from(u32::MAX)) as u32
+}
+
+/// The buffer a heap entry names, and how it was resolved.
+///
+/// A descriptor carries an address in one of two words -- `+8` for the console's
+/// own form, `+16` for the other -- and the first that lands in something this
+/// host can name is the entry's resource. The three steps are the ones the
+/// storage bind uses: a handle the loader reported, a VA inside a recorded
+/// allocation, then a span the title mapped itself.
+fn heap_entry_buffer(
+    read: Reader<'_>,
+    resources: &HashMap<u64, Resource>,
+    at: u64,
+) -> Option<(u64, u64, &'static str)> {
+    let mut raw = [0u8; 32];
+    if !read(at, &mut raw) {
+        return None;
+    }
+    let word = |offset: usize| {
+        u64::from_le_bytes(raw[offset..offset + 8].try_into().expect("eight bytes"))
+    };
+    for (offset, how) in [(8usize, "+8"), (16, "+16")] {
+        let candidate = word(offset);
+        if candidate == 0 {
+            continue;
+        }
+        if let Some(entry) = resources.get(&candidate) {
+            return Some((entry.address, entry.bytes, how));
+        }
+        if let Some((_, entry)) = containing_id(resources, candidate) {
+            return Some((entry.address, entry.bytes, how));
+        }
+        if let Some((base, size)) = mapped_span_containing(candidate) {
+            return Some((base, size, how));
+        }
+    }
+    None
 }
 
 /// The record a heap entry names: an entry holds the address of a thirty-two-byte descriptor record in title
