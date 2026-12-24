@@ -46,6 +46,31 @@ fn probe_console_pixel() {
                 }
             }
         }
+        if std::env::var_os("PROBE_TRACK").is_some() {
+            for p in &programs {
+                match victory_shader::spill::build(p) {
+                    Ok(program) => {
+                        let live: Vec<String> = program
+                            .inputs
+                            .iter()
+                            .map(|(reg, _)| format!("{reg:?}"))
+                            .collect();
+                        eprintln!("  live-ins: {}", live.join(" "));
+                        let structured = victory_shader::structure::structure(&program).ok();
+                        match victory_shader::resource::track(&program, &p.layout, p.stage, structured.as_ref()) {
+                            Ok(r) => eprintln!(
+                                "  track ok descriptors={} scalar={} memory_inputs={:?}",
+                                r.descriptors.len(),
+                                r.scalar.len(),
+                                r.memory_inputs
+                            ),
+                            Err(e) => eprintln!("  track err {e:#}"),
+                        }
+                    }
+                    Err(e) => eprintln!("  spill err {e:#}"),
+                }
+            }
+        }
         match victory_shader::emit::translate(&bytes) {
             Ok(host) => eprintln!("PROBE {path} emit ok stage={:?} user_data={}", host.stage, host.user_data.len()),
             Err(error) => eprintln!("PROBE {path} emit err {error:#}"),

@@ -336,6 +336,14 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
         inputs: inputs.clone(),
         initialized_sgprs: match &native.io {
             StageIo::Cs(cs) => Some(cs.initialized_sgprs()),
+            // A guessed graphics description's vertex shader (`emit::graphics`): the vertex
+            // buffer table sits in two SGPRs (usually s0/s1), and the base vertex and instance
+            // after them read 0.
+            StageIo::Vs { .. } => native
+                .layout
+                .iter()
+                .find(|p| p.slot == crate::emit::graphics::VERTEX_TABLE)
+                .map(|p| p.user_data.saturating_add(2)),
             _ => None,
         },
         ..Io::default()

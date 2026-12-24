@@ -7524,7 +7524,15 @@ impl<'a> Lower<'a> {
     /// `ResourceHeap`): read from the host's table by heap slot in the
     /// current block.
     fn slot_stride(&mut self, src: &Source) -> Result<Option<V>, Why> {
-        let word = self.slot_word(src, false)?;
+        self.slot_stride_with(src, false)
+    }
+
+    /// [`Self::slot_stride`], also for a descriptor loaded from a `Table` when `allow_table`:
+    /// the metadata gives a used resource no stride, so an indexed access through a table's
+    /// entry takes the view's element size from the host's table, as one from the resource heap
+    /// does (the reference project's `view_stride`).
+    fn slot_stride_with(&mut self, src: &Source, allow_table: bool) -> Result<Option<V>, Why> {
+        let word = self.slot_word(src, allow_table)?;
         Ok(word.map(|word| {
             let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
             self.s.m.bin(self.cur, Bin::And, word, bits)
@@ -11705,10 +11713,13 @@ impl<'a> Lower<'a> {
         // element's byte. (Also tells the host this shader reads such
         // buffers.)
         let mut index = index;
-        if let Some(stride) = self.slot_stride(src)?
+        // `!typed` and an index first: `slot_stride_with` registers the table's root SRV, and a
+        // typed load, or one with no index, must not add one (its DXIL and pipeline cache key
+        // stay as they were).
+        if !typed
             && let Some(element) = index
-            && !typed
-            && used.is_none()
+            && let Some(stride) = self.slot_stride_with(src, true)?
+            && used.is_none_or(|u| u.stride == 0)
         {
             let at = self.s.m.bin(c, Bin::Mul, element, stride);
             off = self.s.m.bin(c, Bin::Add, at, off);
@@ -12130,7 +12141,9 @@ impl<'a> Lower<'a> {
             .exports
             .get(&(b, i))
             .ok_or("an export I/O raising did not see")?;
-        if e.compressed {
+        // Compressed exports are two 16-bit values per dword (FP16_ABGR, the colour format a
+        // graphics description's pixel shader is guessed to export), the halves path below.
+        if e.compressed && !matches!(e.target, Target::Color(_)) {
             return Err("a compressed export");
         }
         let guard = self.guard(b, i)?;
@@ -12204,11 +12217,28 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        if let (true, Target::Color(n)) = (e.compressed, e.target) {
+            let id = outputs.iter().position(|o| o.kind == 16 && o.row == Some(u32::from(n)));
+            // Compressed colour exports pack two 16-bit values per VGPR. Output `comp` is the
+            // DXIL ComponentType: 9 = F32 (FP16 halves), 5 = U32 (uint16 halves), 4 = I32
+            // (sint16 halves).
+            if id.is_some_and(|id| !matches!(outputs[id].comp, 4 | 5 | 9)) {
+                return Err("a compressed export to an integer target");
+            }
+            for ch in 0..4u8 {
+                if let (Some(id), Some(value)) = (id, e.values[usize::from(ch)])
+                    && ch >= outputs[id].col
+                    && ch < outputs[id].col + outputs[id].cols
+                {
+                    stores.push((id, ch - outputs[id].col, value, Some(ch & 1 == 1)));
+                }
+            }
+        }
         for ch in 0..4u8 {
             let Some(value) = e.values[usize::from(ch)] else {
                 continue;
             };
-            if halves.is_some() {
+            if halves.is_some() || e.compressed {
                 break;
             }
             let found = match e.target {
